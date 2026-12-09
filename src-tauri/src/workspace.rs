@@ -1,8 +1,8 @@
 use crate::blocking;
 use crate::error::{io_error, AppError, ErrorCode};
 use crate::filesystem_safety::{
-    conditional_atomic_replace, read_markdown, AtomicWriteRequest as SafeWriteRequest, NoFaults,
-    WriteFaultInjector,
+    conditional_atomic_replace, path_lock, read_markdown, sha256,
+    AtomicWriteRequest as SafeWriteRequest, NoFaults, WriteFaultInjector,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -357,7 +357,7 @@ pub async fn save_copy(
     bytes: Vec<u8>,
 ) -> Result<ExternalSaveResult, AppError> {
     let root = manager.root(&workspace_id)?;
-    blocking(move || write_copy(&root, path, &bytes)).await
+    blocking(move || write_copy(&root, path, &bytes, || {})).await
 }
 
 #[tauri::command]
@@ -467,7 +467,14 @@ fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
 }
 
 /// Writes a new Markdown file at `path`, an absolute path the user chose in a save dialog.
-fn write_copy(root: &Path, path: String, bytes: &[u8]) -> Result<ExternalSaveResult, AppError> {
+/// `on_created` runs once the file exists and before its bytes are written; tests use it to
+/// stand in for a slow write.
+fn write_copy(
+    root: &Path,
+    path: String,
+    bytes: &[u8],
+    on_created: impl FnOnce(),
+) -> Result<ExternalSaveResult, AppError> {
     let destination = PathBuf::from(&path);
     if !is_markdown(&destination) {
         return Err(AppError::new(
@@ -475,16 +482,26 @@ fn write_copy(root: &Path, path: String, bytes: &[u8]) -> Result<ExternalSaveRes
             "Copies must use the .md extension.",
         ));
     }
-    let mut file = {
-        let _shared = share_namespace();
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-            .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?
-    };
+    // A window with the destination's folder open can see the new file as soon as it exists.
+    // Holding the per-path save lock from before the file appears until its bytes are synced
+    // makes any save to it wait, then fail its hash check, instead of replacing the copy
+    // mid-write. Lock order: namespace, then path.
+    let namespace = share_namespace();
+    let path_lock = path_lock(&destination);
+    let _path_guard = path_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&destination)
+        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+    drop(namespace);
+    on_created();
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
+        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+    let modified = file
+        .metadata()
+        .map(|metadata| metadata_modified_ns(&metadata))
         .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
     let canonical_parent = destination
         .parent()
@@ -498,10 +515,16 @@ fn write_copy(root: &Path, path: String, bytes: &[u8]) -> Result<ExternalSaveRes
         let relative = canonical.strip_prefix(root).map_err(|_| {
             AppError::new(ErrorCode::InvalidPath, "The copy is outside the workspace.")
         })?;
-        let relative = transport_path(relative)?;
+        // Built from this write, like a save's result, never by reading the path again.
         return Ok(ExternalSaveResult {
             kind: "workspace".into(),
-            snapshot: Some(snapshot(&relative, &canonical)?),
+            snapshot: Some(FileSnapshot {
+                path: transport_path(relative)?,
+                bytes: bytes.to_vec(),
+                modified_ns: modified,
+                size_bytes: bytes.len() as u64,
+                content_hash: sha256(bytes).to_string(),
+            }),
             display_path: None,
         });
     }
@@ -1120,6 +1143,46 @@ mod tests {
             crate::filesystem_safety::sha256(b"this window").to_string()
         );
         assert_eq!(saved.size_bytes, 11);
+    }
+
+    #[test]
+    fn a_save_cannot_replace_a_copy_while_it_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let destination = root.join("Copy.md");
+        let mut saver = None;
+        // While the copy is still empty, another window opens it and saves over it, and gets
+        // time to finish unless something holds it back.
+        let on_created = || {
+            let root = root.clone();
+            saver = Some(thread::spawn(move || {
+                let request = AtomicWriteDto {
+                    workspace_id: "workspace".into(),
+                    path: "Copy.md".into(),
+                    bytes: b"other window".to_vec(),
+                    expected_hash: sha256(b"").to_string(),
+                    revision: 1,
+                };
+                replace_document(&root, &request, &mut NoFaults)
+            }));
+            thread::sleep(Duration::from_millis(200));
+        };
+
+        let saved = write_copy(
+            &root,
+            destination.to_string_lossy().into(),
+            b"rescued text",
+            on_created,
+        )
+        .unwrap();
+
+        let error = saver.unwrap().join().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::ExternalConflict);
+        assert_eq!(fs::read(&destination).unwrap(), b"rescued text");
+        let snapshot = saved.snapshot.unwrap();
+        assert_eq!(snapshot.path, "Copy.md");
+        assert_eq!(snapshot.bytes, b"rescued text");
+        assert_eq!(snapshot.content_hash, sha256(b"rescued text").to_string());
     }
 
     #[test]
