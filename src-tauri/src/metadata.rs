@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
@@ -433,23 +433,56 @@ fn migrate_workspace(root: &Path) -> Result<(), AppError> {
     let database = metadata_directory.join("workspace.db");
     match migrate_database(&database, WORKSPACE_SCHEMA) {
         Ok(()) => Ok(()),
-        // Only a database SQLite could not use is set aside. A newer schema is kept as it
-        // is, and a busy database is healthy: another connection held it too long.
-        Err(MigrationError::Unusable(first_error)) => {
-            if database.exists() {
-                let invalid = metadata_directory.join(format!(
-                    "workspace.db.invalid-{}",
-                    Utc::now().format("%Y%m%dT%H%M%S%.fZ")
-                ));
-                fs::rename(&database, invalid).map_err(|rename_error| {
-                    AppError::new(ErrorCode::DatabaseFailed, "Metadata migration failed.")
-                        .detail(format!("{first_error}; preserve failed: {rename_error}"))
-                })?;
-            }
+        // Only a database SQLite read and found corrupt is set aside and rebuilt. A newer
+        // schema is kept as it is. Any other failure, such as a busy or locked database, a
+        // full disk, or an I/O or permission error, says nothing about the file, which may
+        // hold the only copy of a recovery draft: it is reported and the file stays put.
+        Err(MigrationError::Corrupt(first_error)) => {
+            let invalid = metadata_directory.join(format!(
+                "workspace.db.invalid-{}",
+                Utc::now().format("%Y%m%dT%H%M%S%.fZ")
+            ));
+            quarantine(&database, &invalid).map_err(|rename_error| {
+                AppError::new(ErrorCode::DatabaseFailed, "Metadata migration failed.")
+                    .detail(format!("{first_error}; preserve failed: {rename_error}"))
+            })?;
             Ok(migrate_database(&database, WORKSPACE_SCHEMA)?)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Moves a corrupt database to `target` together with its WAL, shared-memory and rollback
+/// journal files. Each takes the name SQLite derives from `target`, so the set still opens
+/// as one database. Left behind, they would sit beside the fresh database created in its
+/// place, which deletes a stale WAL, and the recent writes in it, when it first opens.
+///
+/// The database moves last, and if any file cannot be moved, those already moved are put
+/// back: a database is set aside whole or not at all.
+fn quarantine(database: &Path, target: &Path) -> io::Result<()> {
+    let mut moved = Vec::new();
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        let from = suffixed(database, suffix);
+        let to = suffixed(target, suffix);
+        match fs::rename(&from, &to) {
+            Ok(()) => moved.push((from, to)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                for (from, to) in moved.into_iter().rev() {
+                    let _ = fs::rename(to, from);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `path` with `suffix` appended to its file name, as SQLite names a database's companions.
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// Why a metadata database could not be migrated.
@@ -457,19 +490,20 @@ fn migrate_workspace(root: &Path) -> Result<(), AppError> {
 enum MigrationError {
     /// A newer Wordyful created the database. It must be left intact.
     NewerSchema,
-    /// Another connection held the database past the busy timeout. The file is healthy.
-    Busy(rusqlite::Error),
-    /// SQLite could not use the database, which may be corrupt.
-    Unusable(rusqlite::Error),
+    /// SQLite read the file and found it corrupt, or not a database at all.
+    Corrupt(rusqlite::Error),
+    /// Any other failure: a busy or locked database, a full disk, an I/O or permission
+    /// error. The file may well be healthy, so it must be left intact.
+    Failed(rusqlite::Error),
 }
 
 impl From<rusqlite::Error> for MigrationError {
     fn from(error: rusqlite::Error) -> Self {
         match error.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-                Self::Busy(error)
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+                Self::Corrupt(error)
             }
-            _ => Self::Unusable(error),
+            _ => Self::Failed(error),
         }
     }
 }
@@ -481,7 +515,7 @@ impl From<MigrationError> for AppError {
                 ErrorCode::DatabaseFailed,
                 "Metadata was created by a newer Wordyful version.",
             ),
-            MigrationError::Busy(error) | MigrationError::Unusable(error) => database_error(error),
+            MigrationError::Corrupt(error) | MigrationError::Failed(error) => database_error(error),
         }
     }
 }
@@ -795,6 +829,165 @@ mod tests {
             });
         assert!(preserved);
         assert!(open_workspace(root.path()).is_ok());
+    }
+
+    #[test]
+    fn a_corrupt_database_is_set_aside_with_its_wal_and_recovery_drafts() {
+        let root = tempfile::tempdir().unwrap();
+        let metadata_directory = root.path().join(".wordyful");
+        let database = metadata_directory.join("workspace.db");
+        // A connection that stays open keeps its draft in the WAL, as a crash or another
+        // command would, and stops SQLite folding the WAL back into the database file.
+        let holder = open_workspace(root.path()).unwrap();
+        holder
+            .execute(
+                "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params!["Draft.md", "b".repeat(64), b"unsaved words", now(), now()],
+            )
+            .unwrap();
+        let wal = fs::read(suffixed(&database, "-wal")).unwrap();
+        assert!(!wal.is_empty(), "the draft is in the WAL");
+        let mut bytes = fs::read(&database).unwrap();
+        let header = bytes[..16].to_vec();
+        bytes[..16].copy_from_slice(b"not a database!!");
+        fs::write(&database, &bytes).unwrap();
+
+        migrate_workspace(root.path()).unwrap();
+
+        let mut set_aside: Vec<String> = fs::read_dir(&metadata_directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("workspace.db.invalid-"))
+            .collect();
+        set_aside.sort();
+        let invalid = set_aside[0].clone();
+        assert_eq!(
+            set_aside,
+            [
+                invalid.clone(),
+                format!("{invalid}-shm"),
+                format!("{invalid}-wal")
+            ]
+        );
+        let invalid = metadata_directory.join(invalid);
+        assert_eq!(fs::read(suffixed(&invalid, "-wal")).unwrap(), wal);
+
+        // With its header repaired, the set-aside database opens with its WAL and the draft.
+        let mut bytes = fs::read(&invalid).unwrap();
+        bytes[..16].copy_from_slice(&header);
+        fs::write(&invalid, &bytes).unwrap();
+        let recovered: Vec<u8> = Connection::open(&invalid)
+            .unwrap()
+            .query_row(
+                "SELECT markdown_bytes FROM recovery_drafts WHERE path = 'Draft.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recovered, b"unsaved words");
+
+        let drafts: i64 = open_workspace(root.path())
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM recovery_drafts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(drafts, 0, "the rebuilt database starts empty");
+        drop(holder);
+    }
+
+    #[test]
+    fn a_database_is_set_aside_whole_or_not_at_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("workspace.db");
+        let files = [("", "database"), ("-wal", "wal"), ("-shm", "shm")];
+        for (suffix, contents) in files {
+            fs::write(suffixed(&database, suffix), contents).unwrap();
+        }
+        let target = directory.path().join("workspace.db.invalid-test");
+        // The shared-memory file cannot move once the WAL has.
+        fs::create_dir(suffixed(&target, "-shm")).unwrap();
+
+        assert!(quarantine(&database, &target).is_err());
+
+        for (suffix, contents) in files {
+            assert_eq!(
+                fs::read_to_string(suffixed(&database, suffix)).unwrap(),
+                contents
+            );
+        }
+        assert!(!suffixed(&target, "-wal").exists());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn only_corruption_sets_a_database_aside() {
+        use rusqlite::ffi;
+        let classify = |code| {
+            MigrationError::from(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+        };
+        for code in [ffi::SQLITE_CORRUPT, ffi::SQLITE_NOTADB] {
+            assert!(
+                matches!(classify(code), MigrationError::Corrupt(_)),
+                "code {code}"
+            );
+        }
+        for code in [
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_LOCKED,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_CANTOPEN,
+            ffi::SQLITE_READONLY,
+            ffi::SQLITE_PERM,
+        ] {
+            assert!(
+                matches!(classify(code), MigrationError::Failed(_)),
+                "code {code}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_cannot_be_migrated_in_place_is_reported_and_never_set_aside() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        open_workspace(root.path())
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at)
+                 VALUES('Draft.md', 'base', x'00', 'then', 'then');
+                 DELETE FROM schema_migrations;",
+            )
+            .unwrap();
+        // An older database must be written to migrate, which a read-only file refuses as a
+        // full disk would.
+        let database = root.path().join(".wordyful/workspace.db");
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&database).is_ok() {
+            return; // File permissions do not bind this user, as for root.
+        }
+
+        let error = migrate_workspace(root.path()).unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::DatabaseFailed);
+        assert!(!fs::read_dir(root.path().join(".wordyful"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".invalid-")));
+        // SQLite gives the WAL it created the database's mode.
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::set_permissions(
+                suffixed(&database, suffix),
+                fs::Permissions::from_mode(0o644),
+            );
+        }
+        let drafts: i64 = open_workspace(root.path())
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM recovery_drafts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(drafts, 1, "the healthy database keeps its recovery draft");
     }
 
     #[test]
