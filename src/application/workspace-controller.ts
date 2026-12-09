@@ -81,6 +81,8 @@ export class WorkspaceController {
   private unsubscribeBlur: Unsubscribe = () => {}
   private unsubscribeClose: Unsubscribe = () => {}
   private scanQueued = false
+  private scansRequested = 0
+  private scanApplied = 0
   private mutationInProgress = false
 
   constructor(options: ControllerOptions) {
@@ -390,8 +392,13 @@ export class WorkspaceController {
   async refreshTree(): Promise<void> {
     const workspace = this.state.workspace
     if (!workspace) return
+    // Scans run concurrently and can finish out of order. A scan's result is dropped once a
+    // later-requested scan has been applied, because it may predate a change the later one saw.
+    const request = ++this.scansRequested
     try {
       const snapshot = await this.filesystem.scan(workspace.id)
+      if (request < this.scanApplied) return
+      this.scanApplied = request
       this.patch({
         entries: snapshot.entries,
         screen: this.state.activePath
@@ -402,6 +409,8 @@ export class WorkspaceController {
         error: undefined,
       })
     } catch (error) {
+      if (request < this.scanApplied) return
+      this.scanApplied = request
       this.patch({ screen: 'fatal-workspace-error', error: normalizeAppError(error) })
     }
   }

@@ -90,4 +90,26 @@ describe('WorkspaceController watcher events', () => {
     expect(controller.current.entries.map(({ path }) => path)).toContain('New.md')
     controller.dispose()
   })
+
+  it('keeps the newer tree when an older scan finishes last', async () => {
+    const { controller, filesystem, scan } = await openWorkspace()
+    const paths = () => controller.current.entries.map(({ path }) => path)
+    const staleSnapshot = await filesystem.scan(filesystem.descriptor.id)
+    let finishStaleScan = () => {}
+    scan.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishStaleScan = () => resolve(staleSnapshot)
+        }),
+    )
+    const staleRefresh = controller.refreshTree()
+
+    await filesystem.createDocument(filesystem.descriptor.id, 'New.md')
+    await vi.waitFor(() => expect(paths()).toContain('New.md'))
+    finishStaleScan()
+    await staleRefresh
+
+    expect(paths()).toContain('New.md')
+    controller.dispose()
+  })
 })

@@ -1,6 +1,8 @@
+use crate::blocking;
 use crate::error::{io_error, AppError, ErrorCode};
 use crate::filesystem_safety::{
-    conditional_atomic_replace, read_markdown, AtomicWriteRequest as SafeWriteRequest, NoFaults,
+    conditional_atomic_replace, path_lock, read_markdown, sha256,
+    AtomicWriteRequest as SafeWriteRequest, NoFaults, WriteFaultInjector,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -12,20 +14,14 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, State, Window};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
-
-#[cfg(not(unix))]
-use std::time::UNIX_EPOCH;
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 struct WorkspaceSession {
     root: PathBuf,
@@ -34,25 +30,40 @@ struct WorkspaceSession {
     generation: Arc<AtomicU64>,
 }
 
+/// The open workspaces of every window.
+///
+/// Commands run concurrently, so `sessions` is held only to look a session up or change it,
+/// never across filesystem work.
 #[derive(Default)]
 pub struct WorkspaceManager {
     sessions: Mutex<HashMap<String, WorkspaceSession>>,
 }
 
 impl WorkspaceManager {
-    pub fn root(&self, workspace_id: &str) -> Result<PathBuf, AppError> {
-        let sessions = self.sessions.lock().map_err(|_| {
-            AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable.")
+    fn sessions(&self) -> Result<MutexGuard<'_, HashMap<String, WorkspaceSession>>, AppError> {
+        self.sessions
+            .lock()
+            .map_err(|_| AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable."))
+    }
+
+    /// Looks up a session and copies what a command needs out of it.
+    fn with_session<T>(
+        &self,
+        workspace_id: &str,
+        read: impl FnOnce(&mut WorkspaceSession) -> T,
+    ) -> Result<T, AppError> {
+        let mut sessions = self.sessions()?;
+        let session = sessions.get_mut(workspace_id).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidPath,
+                "The workspace session is no longer valid.",
+            )
         })?;
-        sessions
-            .get(workspace_id)
-            .map(|session| session.root.clone())
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::InvalidPath,
-                    "The workspace session is no longer valid.",
-                )
-            })
+        Ok(read(session))
+    }
+
+    pub fn root(&self, workspace_id: &str) -> Result<PathBuf, AppError> {
+        self.with_session(workspace_id, |session| session.root.clone())
     }
 }
 
@@ -114,6 +125,8 @@ pub struct ExternalSaveResult {
 const WATCH_QUIET: Duration = Duration::from_millis(200);
 /// The longest a continuous stream of changes can delay a report.
 const WATCH_MAX_DELAY: Duration = Duration::from_secs(1);
+/// How old a write's temp file must be before opening the workspace removes it.
+const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -132,110 +145,115 @@ enum WorkspaceEvent {
 }
 
 #[tauri::command]
-pub fn register_workspace(
+pub async fn register_workspace(
     app: AppHandle,
     window: Window,
     manager: State<'_, WorkspaceManager>,
     path: String,
 ) -> Result<WorkspaceDescriptor, AppError> {
-    let root =
-        fs::canonicalize(&path).map_err(|error| io_error(error, &path, ErrorCode::InvalidPath))?;
-    let metadata =
-        fs::metadata(&root).map_err(|error| io_error(error, &path, ErrorCode::InvalidPath))?;
-    if !metadata.is_dir() {
-        return Err(AppError::new(
-            ErrorCode::InvalidPath,
-            "Choose a folder to open as a workspace.",
-        ));
-    }
-    let mut sessions = manager
-        .sessions
-        .lock()
-        .map_err(|_| AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable."))?;
-    if let Some(existing) = sessions
-        .values()
-        .find(|session| session.window_label == window.label())
-    {
-        if existing.root != root {
+    let root = blocking(move || {
+        let root = fs::canonicalize(&path)
+            .map_err(|error| io_error(error, &path, ErrorCode::InvalidPath))?;
+        let metadata =
+            fs::metadata(&root).map_err(|error| io_error(error, &path, ErrorCode::InvalidPath))?;
+        if !metadata.is_dir() {
             return Err(AppError::new(
                 ErrorCode::InvalidPath,
-                "Open another folder in a new Wordyful window.",
+                "Choose a folder to open as a workspace.",
             ));
         }
-    }
-    let id = Uuid::new_v4().to_string();
-    let display_name = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("Workspace")
-        .to_owned();
-    sessions.insert(
-        id.clone(),
-        WorkspaceSession {
-            root: root.clone(),
-            window_label: window.label().to_owned(),
-            watcher: None,
-            generation: Arc::new(AtomicU64::new(1)),
-        },
-    );
-    let descriptor = WorkspaceDescriptor {
-        id,
-        display_name,
-        display_path: root.to_string_lossy().into_owned(),
+        Ok(root)
+    })
+    .await?;
+    let descriptor = {
+        let mut sessions = manager.sessions()?;
+        if let Some(existing) = sessions
+            .values()
+            .find(|session| session.window_label == window.label())
+        {
+            if existing.root != root {
+                return Err(AppError::new(
+                    ErrorCode::InvalidPath,
+                    "Open another folder in a new Wordyful window.",
+                ));
+            }
+        }
+        let id = Uuid::new_v4().to_string();
+        sessions.insert(
+            id.clone(),
+            WorkspaceSession {
+                root: root.clone(),
+                window_label: window.label().to_owned(),
+                watcher: None,
+                generation: Arc::new(AtomicU64::new(1)),
+            },
+        );
+        WorkspaceDescriptor {
+            id,
+            display_name: root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Workspace")
+                .to_owned(),
+            display_path: root.to_string_lossy().into_owned(),
+        }
     };
-    cleanup_stale_temps(&root);
-    let _ = crate::metadata::record_recent(&app, &root, &descriptor.display_name);
+    // Best effort: the session is registered, so a failure here must not fail the command.
+    let display_name = descriptor.display_name.clone();
+    let _ = blocking(move || {
+        cleanup_stale_temps(&root, SystemTime::now());
+        let _ = crate::metadata::record_recent(&app, &root, &display_name);
+        Ok(())
+    })
+    .await;
     Ok(descriptor)
 }
 
 #[tauri::command]
-pub fn scan_workspace(
+pub async fn scan_workspace(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
 ) -> Result<TreeSnapshot, AppError> {
-    let (root, generation) = {
-        let sessions = manager.sessions.lock().map_err(|_| {
-            AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable.")
-        })?;
-        let session = sessions.get(&workspace_id).ok_or_else(|| {
-            AppError::new(
-                ErrorCode::InvalidPath,
-                "The workspace session is no longer valid.",
-            )
-        })?;
+    let (root, generation) = manager.with_session(&workspace_id, |session| {
         (
             session.root.clone(),
             session.generation.load(Ordering::Relaxed),
         )
-    };
-    let mut entries = Vec::new();
-    scan_directory(&root, &root, &mut entries)?;
-    entries.sort_by(|left, right| {
-        left.parent_path
-            .cmp(&right.parent_path)
-            .then_with(|| right.kind.cmp(&left.kind))
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    Ok(TreeSnapshot {
-        generation,
-        entries,
+    })?;
+    blocking(move || {
+        let mut entries = Vec::new();
+        scan_directory(&root, &root, &mut entries)?;
+        entries.sort_by(|left, right| {
+            left.parent_path
+                .cmp(&right.parent_path)
+                .then_with(|| right.kind.cmp(&left.kind))
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        Ok(TreeSnapshot {
+            generation,
+            entries,
+        })
     })
+    .await
 }
 
 #[tauri::command]
-pub fn read_document(
+pub async fn read_document(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
 ) -> Result<FileSnapshot, AppError> {
     let root = manager.root(&workspace_id)?;
-    let absolute = resolve_existing(&root, &path, true)?;
-    snapshot(&path, &absolute)
+    blocking(move || {
+        let absolute = resolve_existing(&root, &path, true)?;
+        snapshot(&path, &absolute)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn create_document(
+pub async fn create_document(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
@@ -248,48 +266,196 @@ pub fn create_document(
         .path(path));
     }
     let root = manager.root(&workspace_id)?;
-    let absolute = resolve_destination(&root, &path)?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&absolute)
-        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?
-        .sync_all()
-        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
-    snapshot(&path, &absolute)
+    blocking(move || {
+        let (absolute, file) = {
+            let _shared = share_namespace();
+            let absolute = resolve_destination(&root, &path)?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&absolute)
+                .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+            (absolute, file)
+        };
+        file.sync_all()
+            .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+        snapshot(&path, &absolute)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn create_directory(
+pub async fn create_directory(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
 ) -> Result<(), AppError> {
     let root = manager.root(&workspace_id)?;
-    let absolute = resolve_destination(&root, &path)?;
-    fs::create_dir(&absolute).map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))
+    blocking(move || {
+        let _shared = share_namespace();
+        let absolute = resolve_destination(&root, &path)?;
+        fs::create_dir(&absolute).map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn rename_entry(
-    manager: State<'_, WorkspaceManager>,
-    workspace_id: String,
-    from: String,
-    to: String,
-) -> Result<(), AppError> {
-    move_entry(manager, workspace_id, from, to)
-}
-
-#[tauri::command]
-pub fn move_entry(
+pub async fn rename_entry(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     from: String,
     to: String,
 ) -> Result<(), AppError> {
     let root = manager.root(&workspace_id)?;
-    let source = resolve_existing(&root, &from, false)?;
-    let destination = resolve_destination(&root, &to)?;
+    blocking(move || relocate(&root, &from, &to)).await
+}
+
+#[tauri::command]
+pub async fn move_entry(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    from: String,
+    to: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    blocking(move || relocate(&root, &from, &to)).await
+}
+
+#[tauri::command]
+pub async fn trash_entry(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    blocking(move || {
+        let _exclusive = own_namespace();
+        let absolute = resolve_existing(&root, &path, false)?;
+        trash::delete(&absolute).map_err(|error| {
+            AppError::from_code(ErrorCode::PlatformUnavailable)
+                .path(path)
+                .detail(error.to_string())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn atomic_write(
+    manager: State<'_, WorkspaceManager>,
+    request: AtomicWriteDto,
+) -> Result<FileSnapshot, AppError> {
+    let root = manager.root(&request.workspace_id)?;
+    blocking(move || replace_document(&root, &request, &mut NoFaults)).await
+}
+
+#[tauri::command]
+pub async fn save_copy(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+    bytes: Vec<u8>,
+) -> Result<ExternalSaveResult, AppError> {
+    let root = manager.root(&workspace_id)?;
+    blocking(move || write_copy(&root, path, &bytes, || {})).await
+}
+
+#[tauri::command]
+pub async fn watch_workspace(
+    app: AppHandle,
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+) -> Result<(), AppError> {
+    let target = manager.with_session(&workspace_id, |session| {
+        session.watcher.is_none().then(|| {
+            (
+                session.root.clone(),
+                session.window_label.clone(),
+                Arc::clone(&session.generation),
+            )
+        })
+    })?;
+    let Some((root, label, generation)) = target else {
+        return Ok(());
+    };
+    // A recursive watch can visit every file in the folder, so it starts outside the lock.
+    let event_workspace_id = workspace_id.clone();
+    let watcher =
+        blocking(move || start_watcher(app, event_workspace_id, root, label, generation)).await?;
+    // Another call for this workspace may have finished first. Keep its watcher and drop this
+    // one once the lock is released.
+    let _unused = manager.with_session(&workspace_id, |session| {
+        if session.watcher.is_none() {
+            session.watcher = Some(watcher);
+            None
+        } else {
+            Some(watcher)
+        }
+    })?;
+    Ok(())
+}
+
+/// Orders the commands that change which file sits at a path against everything that relies
+/// on that staying put.
+///
+/// Commands run concurrently. Renames, moves and trashing take the lock exclusively:
+/// `fs::rename` silently replaces an existing destination, so a move must not find a name
+/// free and then lose it to another command, and a save must not find its file renamed away
+/// and something else moved into its place before it replaces it. Saves and creates take it
+/// shared: they never replace another entry, so they can run alongside each other. It is
+/// held for the check and the change, never while a new file's bytes are written or synced.
+static NAMESPACE: RwLock<()> = RwLock::new(());
+
+fn share_namespace() -> RwLockReadGuard<'static, ()> {
+    NAMESPACE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn own_namespace() -> RwLockWriteGuard<'static, ()> {
+    NAMESPACE.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Replaces a document's bytes if they still hash to `request.expected_hash`.
+fn replace_document(
+    root: &Path,
+    request: &AtomicWriteDto,
+    injector: &mut impl WriteFaultInjector,
+) -> Result<FileSnapshot, AppError> {
+    // Held from resolving the path to the replacement, so no move can swap another file in
+    // under it. `conditional_atomic_replace` also serializes writes per path and checks the
+    // hash again under that lock, so the slower of two saves to one file conflicts.
+    let _shared = share_namespace();
+    let absolute = resolve_existing(root, &request.path, true)?;
+    let current = read_markdown(&absolute).map_err(AppError::from)?;
+    if current.hash.to_string() != request.expected_hash {
+        return Err(AppError::from_code(ErrorCode::ExternalConflict).path(&request.path));
+    }
+    let written = conditional_atomic_replace(
+        SafeWriteRequest {
+            path: &absolute,
+            expected_hash: current.hash,
+            bytes: &request.bytes,
+            revision: request.revision,
+        },
+        injector,
+    )
+    .map_err(AppError::from)?;
+    // Built from the write itself, never by reading the path again: once the per-path lock
+    // is released another save may replace the file, and this window must not adopt that
+    // save's hash as the base of text it never had.
+    Ok(FileSnapshot {
+        path: request.path.clone(),
+        size_bytes: written.snapshot.bytes.len() as u64,
+        modified_ns: modified_ns(written.modified),
+        content_hash: written.snapshot.hash.to_string(),
+        bytes: written.snapshot.bytes,
+    })
+}
+
+/// Renames or moves an entry within the workspace.
+fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
+    let _exclusive = own_namespace();
+    let source = resolve_existing(root, from, false)?;
+    let destination = resolve_destination(root, to)?;
     if destination.starts_with(&source) {
         return Err(AppError::new(
             ErrorCode::InvalidPath,
@@ -297,56 +463,18 @@ pub fn move_entry(
         )
         .path(to));
     }
-    fs::rename(source, destination).map_err(|error| io_error(error, &from, ErrorCode::WriteFailed))
+    fs::rename(source, destination).map_err(|error| io_error(error, from, ErrorCode::WriteFailed))
 }
 
-#[tauri::command]
-pub fn trash_entry(
-    manager: State<'_, WorkspaceManager>,
-    workspace_id: String,
+/// Writes a new Markdown file at `path`, an absolute path the user chose in a save dialog.
+/// `on_created` runs once the file exists and before its bytes are written; tests use it to
+/// stand in for a slow write.
+fn write_copy(
+    root: &Path,
     path: String,
-) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    let absolute = resolve_existing(&root, &path, false)?;
-    trash::delete(&absolute).map_err(|error| {
-        AppError::from_code(ErrorCode::PlatformUnavailable)
-            .path(path)
-            .detail(error.to_string())
-    })
-}
-
-#[tauri::command]
-pub fn atomic_write(
-    manager: State<'_, WorkspaceManager>,
-    request: AtomicWriteDto,
-) -> Result<FileSnapshot, AppError> {
-    let root = manager.root(&request.workspace_id)?;
-    let absolute = resolve_existing(&root, &request.path, true)?;
-    let current = read_markdown(&absolute).map_err(AppError::from)?;
-    if current.hash.to_string() != request.expected_hash {
-        return Err(AppError::from_code(ErrorCode::ExternalConflict).path(request.path));
-    }
-    conditional_atomic_replace(
-        SafeWriteRequest {
-            path: &absolute,
-            expected_hash: current.hash,
-            bytes: &request.bytes,
-            revision: request.revision,
-        },
-        &mut NoFaults,
-    )
-    .map_err(AppError::from)?;
-    snapshot(&request.path, &absolute)
-}
-
-#[tauri::command]
-pub fn save_copy(
-    manager: State<'_, WorkspaceManager>,
-    workspace_id: String,
-    path: String,
-    bytes: Vec<u8>,
+    bytes: &[u8],
+    on_created: impl FnOnce(),
 ) -> Result<ExternalSaveResult, AppError> {
-    let root = manager.root(&workspace_id)?;
     let destination = PathBuf::from(&path);
     if !is_markdown(&destination) {
         return Err(AppError::new(
@@ -354,30 +482,53 @@ pub fn save_copy(
             "Copies must use the .md extension.",
         ));
     }
+    // A window with the destination's folder open can see the new file as soon as it exists.
+    // Both locks are held from before the file appears until its bytes are synced: the path
+    // lock makes a save to it wait, then fail its hash check, and the namespace lock keeps it
+    // from being renamed to a name whose saves that path lock would not stop. Either way the
+    // copy cannot be replaced mid-write. Lock order: namespace, then path.
+    //
+    // Writing a temp file and moving it into place without replacing would avoid holding the
+    // namespace, but FAT and exFAT drives, a likely place for a rescued copy, support neither
+    // an exclusive rename nor hard links.
+    let _namespace = share_namespace();
+    let path_lock = path_lock(&destination);
+    let _path_guard = path_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&destination)
         .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
-    file.write_all(&bytes)
+    on_created();
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
+        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+    let modified = file
+        .metadata()
+        .map(|metadata| metadata_modified_ns(&metadata))
         .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
     let canonical_parent = destination
         .parent()
         .and_then(|parent| fs::canonicalize(parent).ok());
     if canonical_parent
         .as_ref()
-        .is_some_and(|parent| parent.starts_with(&root))
+        .is_some_and(|parent| parent.starts_with(root))
     {
         let canonical = fs::canonicalize(&destination)
             .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
-        let relative = canonical.strip_prefix(&root).map_err(|_| {
+        let relative = canonical.strip_prefix(root).map_err(|_| {
             AppError::new(ErrorCode::InvalidPath, "The copy is outside the workspace.")
         })?;
-        let relative = transport_path(relative)?;
+        // Built from this write, like a save's result, never by reading the path again.
         return Ok(ExternalSaveResult {
             kind: "workspace".into(),
-            snapshot: Some(snapshot(&relative, &canonical)?),
+            snapshot: Some(FileSnapshot {
+                path: transport_path(relative)?,
+                bytes: bytes.to_vec(),
+                modified_ns: modified,
+                size_bytes: bytes.len() as u64,
+                content_hash: sha256(bytes).to_string(),
+            }),
             display_path: None,
         });
     }
@@ -388,31 +539,16 @@ pub fn save_copy(
     })
 }
 
-#[tauri::command]
-pub fn watch_workspace(
+/// Starts a recursive watch of `root` and the thread that turns its events into
+/// `workspace-event`s for the window `label`.
+fn start_watcher(
     app: AppHandle,
-    manager: State<'_, WorkspaceManager>,
     workspace_id: String,
-) -> Result<(), AppError> {
-    let mut sessions = manager
-        .sessions
-        .lock()
-        .map_err(|_| AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable."))?;
-    let session = sessions.get_mut(&workspace_id).ok_or_else(|| {
-        AppError::new(
-            ErrorCode::InvalidPath,
-            "The workspace session is no longer valid.",
-        )
-    })?;
-    if session.watcher.is_some() {
-        return Ok(());
-    }
-    let root = session.root.clone();
+    root: PathBuf,
+    label: String,
+    generation: Arc<AtomicU64>,
+) -> Result<RecommendedWatcher, AppError> {
     let event_root = root.clone();
-    let label = session.window_label.clone();
-    let event_workspace_id = workspace_id.clone();
-    let event_app = app.clone();
-    let generation = Arc::clone(&session.generation);
     let (sender, receiver) = mpsc::channel::<notify::Result<notify::Event>>();
     // The coalescer thread ends on its own once the watcher, and with it `sender`, is dropped.
     thread::Builder::new()
@@ -420,13 +556,13 @@ pub fn watch_workspace(
         .spawn(move || {
             let mut emit = |event: WorkspaceEvent, detail: Option<String>| {
                 let mut payload = serde_json::json!({
-                    "workspaceId": event_workspace_id,
+                    "workspaceId": workspace_id,
                     "event": event,
                 });
                 if let Some(detail) = detail {
                     payload["detail"] = detail.into();
                 }
-                let _ = event_app.emit_to(&label, "workspace-event", payload);
+                let _ = app.emit_to(&label, "workspace-event", payload);
             };
             coalesce_watch_events(
                 &event_root,
@@ -463,8 +599,7 @@ pub fn watch_workspace(
             )
             .detail(error.to_string())
         })?;
-    session.watcher = Some(watcher);
-    Ok(())
+    Ok(watcher)
 }
 
 /// The changes seen during one burst of watcher events.
@@ -507,7 +642,7 @@ impl WatchBatch {
     fn flush(&mut self, emit: &mut impl FnMut(WorkspaceEvent, Option<String>)) {
         for (path, absolute) in std::mem::take(&mut self.markdown) {
             let (modified_ns, size_bytes) = fs::metadata(&absolute)
-                .map(|metadata| (modified_ns(&metadata), metadata.len()))
+                .map(|metadata| (metadata_modified_ns(&metadata), metadata.len()))
                 .unwrap_or_else(|_| ("0".into(), 0));
             emit(
                 WorkspaceEvent::ContentChanged {
@@ -640,7 +775,10 @@ fn scan_directory(
     Ok(())
 }
 
-fn cleanup_stale_temps(directory: &Path) {
+/// Removes temp files that interrupted writes left behind. A temp file younger than
+/// `STALE_TEMP_AGE` may belong to a write still in progress, in another window of the same
+/// folder, so it stays until a later open.
+fn cleanup_stale_temps(directory: &Path, now: SystemTime) {
     let Ok(children) = fs::read_dir(directory) else {
         return;
     };
@@ -654,9 +792,17 @@ fn cleanup_stale_temps(directory: &Path) {
         let name = child.file_name();
         let name = name.to_string_lossy();
         if file_type.is_file() && name.starts_with(".wordyful-write-") && name.ends_with(".tmp") {
-            let _ = fs::remove_file(child.path());
+            let stale = child
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= STALE_TEMP_AGE);
+            if stale {
+                let _ = fs::remove_file(child.path());
+            }
         } else if file_type.is_dir() && !name.starts_with('.') {
-            cleanup_stale_temps(&child.path());
+            cleanup_stale_temps(&child.path(), now);
         }
     }
 }
@@ -782,26 +928,26 @@ fn snapshot(relative: &str, absolute: &Path) -> Result<FileSnapshot, AppError> {
     Ok(FileSnapshot {
         path: relative.into(),
         bytes: safe.bytes,
-        modified_ns: modified_ns(&metadata),
+        modified_ns: metadata_modified_ns(&metadata),
         size_bytes: metadata.len(),
         content_hash: safe.hash.to_string(),
     })
 }
 
-#[cfg(unix)]
-fn modified_ns(metadata: &fs::Metadata) -> String {
-    (i128::from(metadata.mtime()) * 1_000_000_000_i128 + i128::from(metadata.mtime_nsec()))
-        .to_string()
+/// Nanoseconds since the Unix epoch, negative before it.
+fn modified_ns(modified: SystemTime) -> String {
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos().to_string(),
+        Err(before) => format!("-{}", before.duration().as_nanos()),
+    }
 }
 
-#[cfg(not(unix))]
-fn modified_ns(metadata: &fs::Metadata) -> String {
+/// A file's modification time as `modified_ns`, or "0" where the platform has none.
+fn metadata_modified_ns(metadata: &fs::Metadata) -> String {
     metadata
         .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos().to_string())
-        .unwrap_or_else(|| "0".into())
+        .map(modified_ns)
+        .unwrap_or_else(|_| "0".into())
 }
 
 fn is_markdown(path: &Path) -> bool {
@@ -907,6 +1053,215 @@ mod tests {
         assert!(!paths.iter().any(|path| path.contains("hidden")
             || path.contains("wordyful")
             || path.ends_with(".txt")));
+    }
+
+    #[test]
+    fn concurrent_moves_to_one_destination_never_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let movers: Vec<_> = (0..16)
+            .map(|index| {
+                fs::write(root.join(format!("{index}.md")), index.to_string()).unwrap();
+                let root = root.clone();
+                thread::spawn(move || relocate(&root, &format!("{index}.md"), "Taken.md"))
+            })
+            .collect();
+        let results: Vec<_> = movers
+            .into_iter()
+            .map(|mover| mover.join().unwrap())
+            .collect();
+
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .all(|error| error.code == ErrorCode::AlreadyExists));
+        let documents = fs::read_dir(&root).unwrap().count();
+        assert_eq!(
+            documents, 16,
+            "every file survives, one of them as Taken.md"
+        );
+    }
+
+    #[test]
+    fn a_move_cannot_swap_a_file_under_a_save_in_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("A.md"), b"old A").unwrap();
+        fs::write(root.join("C.md"), b"C").unwrap();
+        let request = AtomicWriteDto {
+            workspace_id: "workspace".into(),
+            path: "A.md".into(),
+            bytes: b"saved A".to_vec(),
+            expected_hash: crate::filesystem_safety::sha256(b"old A").to_string(),
+            revision: 1,
+        };
+        let mut mover = None;
+        // Once the save has made its final check, another window moves A away and C into its
+        // place, and gets time to finish unless something holds it back.
+        let mut injector = |checkpoint| {
+            if checkpoint == crate::filesystem_safety::WriteCheckpoint::AfterFinalValidation {
+                let root = root.clone();
+                mover = Some(thread::spawn(move || {
+                    relocate(&root, "A.md", "B.md")?;
+                    relocate(&root, "C.md", "A.md")
+                }));
+                thread::sleep(Duration::from_millis(200));
+            }
+            Ok(())
+        };
+
+        replace_document(&root, &request, &mut injector).unwrap();
+        mover.unwrap().join().unwrap().unwrap();
+
+        assert_eq!(fs::read(root.join("B.md")).unwrap(), b"saved A");
+        assert_eq!(fs::read(root.join("A.md")).unwrap(), b"C", "C must survive");
+    }
+
+    #[test]
+    fn a_save_reports_its_own_write_even_if_another_lands_right_after() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("A.md"), b"base").unwrap();
+        let request = AtomicWriteDto {
+            workspace_id: "workspace".into(),
+            path: "A.md".into(),
+            bytes: b"this window".to_vec(),
+            expected_hash: crate::filesystem_safety::sha256(b"base").to_string(),
+            revision: 1,
+        };
+        // Once the write is in place, another window's save replaces the file.
+        let mut injector = |checkpoint| {
+            if checkpoint == crate::filesystem_safety::WriteCheckpoint::AfterDirectorySync {
+                fs::write(root.join("other.tmp"), b"other window").unwrap();
+                fs::rename(root.join("other.tmp"), root.join("A.md")).unwrap();
+            }
+            Ok(())
+        };
+
+        let saved = replace_document(&root, &request, &mut injector).unwrap();
+
+        assert_eq!(saved.bytes, b"this window");
+        assert_eq!(
+            saved.content_hash,
+            crate::filesystem_safety::sha256(b"this window").to_string()
+        );
+        assert_eq!(saved.size_bytes, 11);
+    }
+
+    #[test]
+    fn a_save_cannot_replace_a_copy_while_it_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let destination = root.join("Copy.md");
+        let mut saver = None;
+        // While the copy is still empty, another window opens it and saves over it, and gets
+        // time to finish unless something holds it back.
+        let on_created = || {
+            let root = root.clone();
+            saver = Some(thread::spawn(move || {
+                let request = AtomicWriteDto {
+                    workspace_id: "workspace".into(),
+                    path: "Copy.md".into(),
+                    bytes: b"other window".to_vec(),
+                    expected_hash: sha256(b"").to_string(),
+                    revision: 1,
+                };
+                replace_document(&root, &request, &mut NoFaults)
+            }));
+            thread::sleep(Duration::from_millis(200));
+        };
+
+        let saved = write_copy(
+            &root,
+            destination.to_string_lossy().into(),
+            b"rescued text",
+            on_created,
+        )
+        .unwrap();
+
+        let error = saver.unwrap().join().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::ExternalConflict);
+        assert_eq!(fs::read(&destination).unwrap(), b"rescued text");
+        let snapshot = saved.snapshot.unwrap();
+        assert_eq!(snapshot.path, "Copy.md");
+        assert_eq!(snapshot.bytes, b"rescued text");
+        assert_eq!(snapshot.content_hash, sha256(b"rescued text").to_string());
+    }
+
+    #[test]
+    fn a_copy_cannot_be_moved_and_saved_over_while_it_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let destination = root.join("Copy.md");
+        let mut other_window = None;
+        // While the copy is still empty, another window renames it and saves to its new name,
+        // and gets time to finish unless something holds it back.
+        let on_created = || {
+            let root = root.clone();
+            other_window = Some(thread::spawn(move || {
+                relocate(&root, "Copy.md", "Moved.md")?;
+                let request = AtomicWriteDto {
+                    workspace_id: "workspace".into(),
+                    path: "Moved.md".into(),
+                    bytes: b"other window".to_vec(),
+                    expected_hash: sha256(b"").to_string(),
+                    revision: 1,
+                };
+                replace_document(&root, &request, &mut NoFaults)
+            }));
+            thread::sleep(Duration::from_millis(200));
+        };
+
+        write_copy(
+            &root,
+            destination.to_string_lossy().into(),
+            b"rescued text",
+            on_created,
+        )
+        .unwrap();
+
+        let error = other_window.unwrap().join().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::ExternalConflict);
+        assert_eq!(fs::read(root.join("Moved.md")).unwrap(), b"rescued text");
+    }
+
+    #[test]
+    fn modification_times_count_nanoseconds_from_the_epoch() {
+        assert_eq!(modified_ns(UNIX_EPOCH + Duration::new(1, 2)), "1000000002");
+        assert_eq!(
+            modified_ns(UNIX_EPOCH - Duration::from_millis(500)),
+            "-500000000"
+        );
+        assert_eq!(modified_ns(UNIX_EPOCH), "0");
+    }
+
+    #[test]
+    fn cleanup_removes_only_stale_temps() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("Parts")).unwrap();
+        let stale = root.path().join("Parts/.wordyful-write-old.tmp");
+        let fresh = root.path().join(".wordyful-write-new.tmp");
+        let document = root.path().join("Draft.md");
+        for path in [&stale, &fresh, &document] {
+            fs::write(path, b"bytes").unwrap();
+        }
+        let now = SystemTime::now();
+        fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(now - STALE_TEMP_AGE - Duration::from_secs(1))
+            .unwrap();
+
+        cleanup_stale_temps(root.path(), now);
+
+        assert!(!stale.exists());
+        assert!(
+            fresh.exists(),
+            "a temp file in use by a running write must stay"
+        );
+        assert!(document.exists());
     }
 
     fn change(path: PathBuf) -> notify::Event {

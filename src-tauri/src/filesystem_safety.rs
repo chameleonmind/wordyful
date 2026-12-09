@@ -7,6 +7,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
 };
 use tempfile::Builder;
 use thiserror::Error;
@@ -130,6 +131,9 @@ pub struct PendingWrite {
 pub struct AtomicWriteResult {
     pub snapshot: FileSnapshot,
     pub write: PendingWrite,
+    /// The written file's modification time, read from the written file itself, so it stays
+    /// true to `snapshot` even if the path is replaced again once the write lock is released.
+    pub modified: SystemTime,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -201,6 +205,21 @@ fn path_locks() -> &'static PathLocks {
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The lock that serializes writes to one file. `conditional_atomic_replace` holds it from
+/// its first check through the replacement; anything else that writes a file a save may
+/// target holds it too. Take it after any coarser lock, never before.
+#[must_use]
+pub fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    let mut locks = path_locks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        locks
+            .entry(lock_key(path))
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> ContentHash {
     ContentHash::digest(bytes)
@@ -217,17 +236,7 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
 ) -> Result<AtomicWriteResult, PersistenceError> {
     validate_markdown_path(request.path)?;
 
-    let lock_key = lock_key(request.path);
-    let path_lock = {
-        let mut locks = path_locks()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(
-            locks
-                .entry(lock_key)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
-    };
+    let path_lock = path_lock(request.path);
     let _guard = path_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -404,14 +413,23 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
     )?;
 
     let candidate_hash = sha256(request.bytes);
-    let identity = file_identity(&persisted.metadata().map_err(|source| {
+    let persisted_metadata = persisted.metadata().map_err(|source| {
         write_error(
             request.path,
             WriteCheckpoint::AfterReplacement,
             true,
             source,
         )
-    })?);
+    })?;
+    let identity = file_identity(&persisted_metadata);
+    let modified = persisted_metadata.modified().map_err(|source| {
+        write_error(
+            request.path,
+            WriteCheckpoint::AfterReplacement,
+            true,
+            source,
+        )
+    })?;
     let write = PendingWrite {
         path: request.path.to_path_buf(),
         expected_old_hash: request.expected_hash,
@@ -426,6 +444,7 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
             identity,
         },
         write,
+        modified,
     })
 }
 
