@@ -1,3 +1,10 @@
 allowBuilds:
   '@parcel/watcher': true
   esbuild: true
+
+overrides:
+  # Paste XSS fix landed in 1.42.3 (CHA-332); Milkdown's own range (^1.41.3) still allows older
+  # releases. Capped below 1.43: 1.43.x breaks Safari/WebKit composition confirmed with Enter, and
+  # 1.44.x drops caret moves made right before Backspace (fails "Backspace at the start of the
+  # first list item" in tests/browser/editor.spec.ts). Revisit when upgrading Milkdown.
+  prosemirror-view: ~1.42.3
