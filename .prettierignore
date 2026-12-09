@@ -1,0 +1,2 @@
+# Byte-exact Markdown inputs for the safe-editing tests; formatting them would change what they test.
+tests/fixtures/

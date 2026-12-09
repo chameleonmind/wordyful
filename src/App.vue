@@ -1,0 +1,209 @@
+<script setup lang="ts">
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+
+import { MilkdownEditorAdapter } from './adapters/milkdown/milkdown-adapter'
+import { createApplicationRuntime } from './application/runtime'
+import { WorkspaceController } from './application/workspace-controller'
+import ConflictDialog from './components/ConflictDialog.vue'
+import DocumentStatus from './components/DocumentStatus.vue'
+import RecoveryDialog from './components/RecoveryDialog.vue'
+import ReloadConfirmDialog from './components/ReloadConfirmDialog.vue'
+import SaveErrorPanel from './components/SaveErrorPanel.vue'
+import WelcomeState from './components/WelcomeState.vue'
+import WorkspaceNavigator from './components/WorkspaceNavigator.vue'
+
+import type { ApplicationState } from './application/workspace-controller'
+
+const emptyState: ApplicationState = {
+  screen: 'welcome',
+  entries: [],
+  recentWorkspaces: [],
+  diagnostics: [],
+  saveState: 'clean',
+  metadataDegraded: false,
+  closeBlocked: false,
+  conflictDialogOpen: false,
+  externalReloaded: false,
+}
+
+const editorRoot = ref<HTMLElement>()
+const navigatorButton = ref<HTMLButtonElement>()
+const workspaceNavigator = ref<InstanceType<typeof WorkspaceNavigator>>()
+const state = ref<ApplicationState>(emptyState)
+const navigatorOpen = ref(false)
+const reloadConfirmation = ref(false)
+
+const port = new MilkdownEditorAdapter()
+const runtime = createApplicationRuntime()
+// The constructor has no side effects; start() runs once the editor is mounted.
+const controller = markRaw(
+  new WorkspaceController({
+    ...runtime,
+    editor: port,
+    getScrollTop: () => port.getScrollTop(),
+    setScrollTop: (value) => port.restoreScrollTop(value),
+    autoOpen: runtime.autoOpen,
+  }),
+)
+let unsubscribeState = () => {}
+
+const activeDocument = computed(() =>
+  state.value.entries.find(({ path }) => path === state.value.activePath),
+)
+
+function restoreNavigatorFocus() {
+  void nextTick(() => navigatorButton.value?.focus())
+}
+
+function onWindowKeydown(event: KeyboardEvent) {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+    event.preventDefault()
+    void controller.manualSave()
+    return
+  }
+  if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'o') {
+    event.preventDefault()
+    workspaceNavigator.value?.toggle()
+  }
+}
+
+async function confirmReload() {
+  reloadConfirmation.value = false
+  await controller.reloadFromDisk()
+}
+
+onMounted(async () => {
+  await port.mount(editorRoot.value!)
+  port.setTypewriterMode(true)
+  unsubscribeState = controller.subscribe((next) => {
+    state.value = next
+  })
+  window.addEventListener('keydown', onWindowKeydown)
+  await controller.start()
+  workspaceNavigator.value?.expandFirstFolders()
+})
+
+onBeforeUnmount(async () => {
+  unsubscribeState()
+  controller.dispose()
+  window.removeEventListener('keydown', onWindowKeydown)
+  await port.destroy()
+})
+</script>
+
+<template>
+  <main class="editor-shell">
+    <WelcomeState
+      v-if="state.screen === 'welcome'"
+      :recent-workspaces="state.recentWorkspaces"
+      @open-workspace="(path) => void controller.openWorkspace(path)"
+      @forget-workspace="(path) => void controller.forgetRecentWorkspace(path)"
+    />
+
+    <div v-show="state.screen !== 'welcome'" class="workspace-surface">
+      <button
+        ref="navigatorButton"
+        class="navigator-trigger"
+        type="button"
+        aria-label="Browse files"
+        :aria-expanded="navigatorOpen"
+        aria-controls="workspace-navigator"
+        @click="workspaceNavigator?.show()"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3.75 6.75h5l1.5 1.5h10v9a1.5 1.5 0 0 1-1.5 1.5h-15v-12Z" />
+          <path d="M3.75 8.25v-3h5l1.5 1.5" />
+        </svg>
+        <span>{{ activeDocument?.name ?? 'Choose a document' }}</span>
+      </button>
+
+      <DocumentStatus
+        :screen="state.screen"
+        :save-state="state.saveState"
+        :metadata-degraded="state.metadataDegraded"
+        :conflict-dialog-open="state.conflictDialogOpen"
+        @resolve="controller.showConflict()"
+      />
+
+      <section class="writing-stage" aria-label="Document editor" data-typewriter-scroll-viewport>
+        <div v-if="state.screen === 'workspace-empty'" class="empty-workspace">
+          <h1>This folder is ready.</h1>
+          <p>Create a Markdown document to begin writing.</p>
+          <button type="button" @click="workspaceNavigator?.startCreateDocument()">
+            New Document
+          </button>
+        </div>
+        <div ref="editorRoot" class="editor-root" data-testid="editor-root" />
+
+        <section v-if="state.diagnostics.length" class="unsupported-diagnostics" aria-live="polite">
+          <h2>This document is protected</h2>
+          <p>Editing is off because saving could change syntax Wordyful does not support.</p>
+          <ul>
+            <li v-for="item in state.diagnostics" :key="item.category">
+              {{ item.message }}
+              <span v-if="item.position">
+                Line {{ item.position.line }}, column {{ item.position.column }}
+              </span>
+            </li>
+          </ul>
+        </section>
+
+        <p v-if="state.externalReloaded" class="reload-notice" role="status">
+          Reloaded the version saved on disk.
+        </p>
+        <section
+          v-if="state.screen === 'fatal-workspace-error'"
+          class="workspace-error"
+          role="alert"
+        >
+          <h2>The writing folder is unavailable</h2>
+          <p>{{ state.error?.message }} Your open text remains in this window.</p>
+          <div>
+            <button type="button" @click="controller.refreshTree()">Retry</button>
+            <button v-if="state.activePath" type="button" @click="controller.saveLocalCopy()">
+              Save Copy…
+            </button>
+          </div>
+        </section>
+      </section>
+
+      <WorkspaceNavigator
+        ref="workspaceNavigator"
+        v-model:open="navigatorOpen"
+        :state="state"
+        :controller="controller"
+        @document-opened="port.focus()"
+        @restore-focus="restoreNavigatorFocus"
+      />
+    </div>
+
+    <Teleport to="body">
+      <ConflictDialog
+        v-if="state.saveState === 'conflicted' && state.conflictDialogOpen"
+        @keep-editing="controller.keepEditing()"
+        @save-copy="controller.saveLocalCopy()"
+        @reload="reloadConfirmation = true"
+      />
+      <ReloadConfirmDialog
+        v-if="reloadConfirmation"
+        :document-name="activeDocument?.name"
+        @cancel="reloadConfirmation = false"
+        @confirm="confirmReload"
+      />
+      <RecoveryDialog
+        v-if="state.recoveryDraft"
+        :draft="state.recoveryDraft"
+        @discard="controller.discardRecovery()"
+        @restore="controller.restoreRecoveryAsCopy()"
+      />
+      <SaveErrorPanel
+        v-if="state.saveState === 'failed' || state.closeBlocked"
+        :message="state.error?.message"
+        :close-blocked="state.closeBlocked"
+        @cancel-close="controller.dismissCloseBlocked()"
+        @save-copy="controller.saveLocalCopy()"
+        @retry="controller.retrySave()"
+      />
+    </Teleport>
+  </main>
+</template>

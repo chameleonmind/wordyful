@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+*.tsbuildinfo
+.vite/
+
+# Test and coverage output
+coverage/
+test-results/
+playwright-report/
+blob-report/
+
+# Tool caches
+.eslintcache
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Editors and OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Original font downloads; only the files in src/assets/fonts/ ship with the app
+src/assets/fonts source/
+
+# Rust build output (also ignored by src-tauri/.gitignore)
+src-tauri/target/
+docs/

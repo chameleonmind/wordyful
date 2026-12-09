@@ -1,0 +1,189 @@
+.writing-stage {
+  height: 100%;
+  overflow: auto;
+  padding: 5.5rem clamp(1.25rem, 8vw, 8rem) 16vh;
+  scrollbar-gutter: stable;
+}
+
+.writing-stage[data-typewriter-active='true'] {
+  scroll-behavior: auto;
+}
+
+.writing-stage[data-typewriter-active='true'] .editor-root .ProseMirror {
+  padding-top: var(--typewriter-padding-top, 0);
+  padding-bottom: var(--typewriter-padding-bottom, 0);
+}
+
+.editor-root {
+  width: min(100%, 72ch);
+  min-height: 70vh;
+  margin: 0 auto;
+}
+
+.editor-root .milkdown,
+.editor-root .ProseMirror {
+  min-height: 70vh;
+}
+
+.editor-root .ProseMirror {
+  color: var(--ink);
+  caret-color: var(--primary);
+  font-family: var(--font-editor);
+  font-size: 1.16rem;
+  line-height: 1.72;
+  font-optical-sizing: auto;
+  text-wrap: wrap;
+}
+
+.editor-root .ProseMirror:focus {
+  outline: none;
+}
+
+.editor-root .ProseMirror > * + * {
+  margin-top: 1.08em;
+}
+
+.editor-root .ProseMirror h1,
+.editor-root .ProseMirror h2,
+.editor-root .ProseMirror h3 {
+  color: oklch(0.18 0.02 140);
+  font-family: inherit;
+  font-weight: 650;
+  line-height: 1.2;
+  text-wrap: wrap;
+}
+
+.editor-root .ProseMirror h1 {
+  margin-top: 0;
+  font-size: 2.15rem;
+  letter-spacing: -0.025em;
+}
+
+.editor-root .ProseMirror h2 {
+  margin-top: 1.8em;
+  font-size: 1.55rem;
+  letter-spacing: -0.018em;
+}
+
+.editor-root .ProseMirror h3 {
+  margin-top: 1.55em;
+  font-size: 1.24rem;
+}
+
+.editor-root .ProseMirror blockquote {
+  margin-inline: 0;
+  padding: 0.7rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: oklch(0.34 0.035 140);
+  background: oklch(0.965 0.008 140);
+}
+
+.editor-root .ProseMirror ul,
+.editor-root .ProseMirror ol {
+  padding-left: 1.6em;
+}
+
+.editor-root .ProseMirror ul {
+  list-style: disc;
+}
+
+.editor-root .ProseMirror ol {
+  list-style: decimal;
+}
+
+.editor-root .ProseMirror li + li {
+  margin-top: 0.25em;
+}
+
+.editor-root .ProseMirror code {
+  border-radius: 4px;
+  padding: 0.08em 0.28em;
+  background: var(--surface);
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 0.82em;
+}
+
+.editor-root .ProseMirror pre {
+  overflow: auto;
+  border-radius: 10px;
+  padding: 1rem 1.1rem;
+  color: oklch(0.9 0.012 140);
+  background: oklch(0.19 0.018 140);
+  line-height: 1.55;
+}
+
+.editor-root .ProseMirror pre code {
+  padding: 0;
+  color: inherit;
+  background: none;
+}
+
+.editor-root .ProseMirror a {
+  color: var(--primary);
+  text-decoration-color: oklch(0.65 0.08 140);
+  text-underline-offset: 0.16em;
+}
+
+.editor-root .ProseMirror hr {
+  width: 4rem;
+  margin-block: 2.5rem;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.unsupported-source {
+  min-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  color: oklch(0.33 0.025 38);
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 0.88rem;
+  line-height: 1.65;
+}
+
+.unsupported-diagnostics {
+  width: min(100%, 72ch);
+  margin: 2.5rem auto 0;
+  border-radius: 10px;
+  padding: 1rem 1.1rem;
+  color: oklch(0.31 0.055 38);
+  background: var(--warning-soft);
+}
+
+.unsupported-diagnostics h2 {
+  font-size: 0.92rem;
+  font-weight: 700;
+}
+
+.unsupported-diagnostics p,
+.unsupported-diagnostics li {
+  margin-top: 0.35rem;
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.unsupported-diagnostics ul {
+  margin-top: 0.55rem;
+  padding-left: 1.1rem;
+  list-style: disc;
+}
+
+.unsupported-diagnostics li span {
+  display: block;
+  color: oklch(0.43 0.04 38);
+}
+
+@media (max-width: 700px) {
+  .writing-stage {
+    padding: 5rem 1rem 12vh;
+  }
+
+  .editor-root .ProseMirror {
+    font-size: 1.08rem;
+  }
+
+  .editor-root .ProseMirror h1 {
+    font-size: 1.85rem;
+  }
+}

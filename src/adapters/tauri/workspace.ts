@@ -1,0 +1,122 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { open, save } from '@tauri-apps/plugin-dialog'
+
+import type {
+  AtomicWriteRequest,
+  ExternalSaveResult,
+  FileSnapshot,
+  RelativePath,
+  TreeSnapshot,
+  WorkspaceDescriptor,
+  WorkspaceEvent,
+  WorkspaceFilesystem,
+  WorkspaceId,
+} from '../../domain/contracts'
+import { normalizeAppError } from '../../domain/contracts'
+
+interface WireSnapshot extends Omit<FileSnapshot, 'bytes'> {
+  bytes: number[] | Uint8Array
+}
+
+const snapshot = (value: WireSnapshot): FileSnapshot => ({
+  ...value,
+  bytes: value.bytes instanceof Uint8Array ? value.bytes : new Uint8Array(value.bytes),
+})
+
+async function command<T>(name: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(name, args)
+  } catch (error) {
+    throw normalizeAppError(error)
+  }
+}
+
+export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
+  private watchReady?: Promise<void>
+  async openWorkspace(): Promise<WorkspaceDescriptor | null> {
+    const selected = await open({ directory: true, multiple: false, title: 'Open writing folder' })
+    if (!selected) return null
+    return command('register_workspace', { path: selected })
+  }
+
+  async reopenWorkspace(path: string): Promise<WorkspaceDescriptor> {
+    return command('register_workspace', { path })
+  }
+
+  async scan(workspaceId: WorkspaceId): Promise<TreeSnapshot> {
+    await this.watchReady
+    return command('scan_workspace', { workspaceId })
+  }
+
+  async readDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
+    return snapshot(await command<WireSnapshot>('read_document', { workspaceId, path }))
+  }
+
+  async createDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
+    return snapshot(await command<WireSnapshot>('create_document', { workspaceId, path }))
+  }
+
+  async createDirectory(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
+    await command('create_directory', { workspaceId, path })
+  }
+
+  async renameEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void> {
+    await command('rename_entry', { workspaceId, from, to })
+  }
+
+  async moveEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void> {
+    await command('move_entry', { workspaceId, from, to })
+  }
+
+  async trashEntry(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
+    await command('trash_entry', { workspaceId, path })
+  }
+
+  async atomicWrite(request: AtomicWriteRequest): Promise<FileSnapshot> {
+    return snapshot(
+      await command<WireSnapshot>('atomic_write', {
+        request: { ...request, bytes: Array.from(request.bytes) },
+      }),
+    )
+  }
+
+  async saveCopy(
+    workspaceId: WorkspaceId,
+    bytes: Uint8Array,
+    suggestedName: string,
+  ): Promise<ExternalSaveResult | null> {
+    const path = await save({
+      title: 'Save a copy',
+      defaultPath: suggestedName,
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    })
+    if (!path) return null
+    const result = await command<
+      { kind: 'workspace'; snapshot: WireSnapshot } | { kind: 'external'; displayPath: string }
+    >('save_copy', { workspaceId, path, bytes: Array.from(bytes) })
+    return result.kind === 'workspace'
+      ? { kind: 'workspace', snapshot: snapshot(result.snapshot) }
+      : result
+  }
+
+  watch(workspaceId: WorkspaceId, listener: (event: WorkspaceEvent) => void): () => void {
+    let disposed = false
+    let stop = () => {}
+    void listen<{ workspaceId: string; event: WorkspaceEvent }>(
+      'workspace-event',
+      ({ payload }) => {
+        if (!disposed && payload.workspaceId === workspaceId) listener(payload.event)
+      },
+    ).then((unlisten) => {
+      if (disposed) unlisten()
+      else stop = unlisten
+    })
+    this.watchReady = command('watch_workspace', { workspaceId })
+    void this.watchReady.catch(() => {})
+    return () => {
+      disposed = true
+      stop()
+    }
+  }
+}

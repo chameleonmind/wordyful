@@ -1,0 +1,187 @@
+# Wordyful
+
+Wordyful is a quiet, local-first desktop Markdown editor. It shows Markdown as styled prose with no visible syntax, while your ordinary `.md` files stay the canonical, portable format. There is no proprietary format, no account, and no network connection.
+
+It is built for writers working alone on prose in a folder they control: open a folder, write, and trust that it saves. It favors sustained, distraction-free writing over collaboration or page-layout features.
+
+## Status
+
+Pre-MVP and under active development. macOS is the primary target; Windows and Linux builds are not supported yet.
+
+Against the [delivery roadmap](docs/02-delivery-roadmap.md):
+
+| Slice                                        | State                                                            |
+| -------------------------------------------- | ---------------------------------------------------------------- |
+| 1. Technical prototype                       | P-01–P-04 recorded in [`docs/prototypes/`](docs/prototypes); P-05 (WKWebView spelling) not yet |
+| 2. Application and platform foundation       | In code                                                          |
+| 3. Workspace and file lifecycle              | In code                                                          |
+| 4. Safe Markdown editor                      | In code                                                          |
+| 5. Autosave, metadata, and external changes  | In code                                                          |
+| 6. Typewriter mode and formatting controls   | Partial: typewriter mode and shortcuts; no formatting toolbar    |
+| 7. macOS hardening and MVP release           | Not started                                                      |
+| 8. Clipboard, export, and broader platforms  | Not started                                                      |
+
+"In code" means the slice's behavior is implemented and covered by automated tests. It has not yet been signed off against every acceptance scenario in `docs/`.
+
+## What it does today
+
+- **Folder workspaces.** Open a folder (or a recent one) and browse its `.md` files in an overlay navigator. You can create, rename, move, and trash documents and folders. One workspace per window.
+- **Prose-first editing.** A custom Milkdown/ProseMirror editor with no block handles, slash menus, or visible Markdown punctuation.
+- **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why, so Wordyful never rewrites syntax it does not understand.
+- **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, or the window closes. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten.
+- **Conflict handling and recovery.** Clean files reload automatically when they change on disk. If you have unsaved edits when that happens, autosave pauses and you choose to keep editing, save a copy, or reload. A recovery draft is kept until each write succeeds, and Wordyful offers it back if it differs from the file on disk.
+- **Typewriter mode.** Keeps the line you are typing at a fixed height in the window.
+- **Restored context.** Remembers the cursor and scroll position for each document, and the last document open in each workspace.
+
+## Supported Markdown
+
+| Editable                                                   | Opens read-only                                         |
+| ---------------------------------------------------------- | ------------------------------------------------------- |
+| Paragraphs and hard line breaks                            | Headings level 4–6                                      |
+| Headings level 1–3                                         | Images                                                  |
+| Bold, italic, inline code                                  | Tables, task lists, strikethrough                       |
+| Inline links                                               | Reference-style links and definitions                   |
+| Blockquotes                                                | Footnotes, math, directives, custom containers          |
+| Bullet and ordered lists, including nested lists           | Raw HTML                                                |
+| Fenced code blocks, with info string                       | Indented code blocks, definition lists                  |
+| Thematic breaks                                            | Invalid UTF-8, unclosed frontmatter, mixed line endings |
+| YAML frontmatter, preserved byte-for-byte                  |                                                         |
+
+A UTF-8 byte-order mark and the file's line-ending style (LF or CRLF) are also preserved on save. The full contract is in [`docs/06-editor-and-markdown.md`](docs/06-editor-and-markdown.md).
+
+## Keyboard shortcuts
+
+On Windows and Linux, use Ctrl in place of ⌘.
+
+| Shortcut  | Action                                         |
+| --------- | ---------------------------------------------- |
+| ⌘S        | Save now (and check the file on disk)          |
+| ⌘⇧O       | Open or close the file navigator (Esc closes)  |
+| ⌘B / ⌘I   | Bold / italic                                  |
+| ⌘\`       | Inline code                                    |
+| ⌘K        | Link the selected text                         |
+| ⌘⇧7 / ⌘⇧8 | Ordered list / bullet list                     |
+| ⌘⌥0       | Paragraph                                      |
+| ⌘⌥1–3     | Heading 1–3                                    |
+
+Markdown input rules also work as you type: `# `–`### `, `> `, `- `, `1. `, ` ``` `, `---`, `*italic*`, `**bold**`, and `` `code` ``.
+
+## Getting started
+
+### Prerequisites
+
+- Node.js 22 LTS or newer, and [pnpm](https://pnpm.io) 9 or newer
+- For the desktop app: a stable Rust toolchain (via [rustup](https://rustup.rs)) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform (on macOS, the Xcode Command Line Tools)
+- For browser tests: a Playwright Chromium build (`pnpm exec playwright install chromium`)
+
+### Install
+
+```sh
+pnpm install
+```
+
+pnpm 10 and later block dependency build scripts by default. The two this project needs, `esbuild` and `@parcel/watcher`, are approved in `pnpm-workspace.yaml`.
+
+### Run
+
+```sh
+pnpm dev        # Frontend only, at http://localhost:1420
+pnpm dev:app    # Full desktop app (Tauri)
+```
+
+`pnpm dev` runs entirely in the browser against in-memory adapters. It opens a sample workspace (Drafts, Research, Archive) containing supported, unsupported, frontmatter, and 100,000-word fixture documents. Nothing touches your disk, so this is the fastest loop for UI and editor work.
+
+### Build
+
+```sh
+pnpm build                               # Typecheck (app, tests, configs) and production frontend bundle
+pnpm tauri build --debug --bundles app   # Debug macOS .app in src-tauri/target/debug/bundle/
+```
+
+## Commands
+
+```sh
+pnpm dev              # Vite dev server only (browser, in-memory adapters)
+pnpm dev:app          # Full Tauri app (tauri dev)
+pnpm build            # pnpm typecheck && vite build
+pnpm typecheck        # vue-tsc over the app, the tests, and the tool configs
+
+pnpm test             # Vitest (jsdom), tests/*.spec.ts
+pnpm test:watch       # Vitest in watch mode
+pnpm test:browser     # Playwright, tests/browser/**, against the dev server on 127.0.0.1:1420
+
+pnpm lint             # oxlint --fix, then eslint --fix
+pnpm format           # Prettier (src/, tests/, root configs) and cargo fmt
+
+cargo test --manifest-path src-tauri/Cargo.toml     # Rust unit and integration tests
+```
+
+Run a single test file or test:
+
+```sh
+pnpm vitest run tests/persistence-coordinator.spec.ts -t "test name"
+pnpm playwright test tests/browser/typewriter.spec.ts
+```
+
+## How it's built
+
+A Vue 3 + TypeScript frontend runs inside a Tauri 2 (Rust) shell. Dependencies point one way:
+
+```
+Vue views ──► application services ──► domain types
+Milkdown adapter ──► editor port ──────────▲
+Tauri client adapters ──► ports ───────────┘
+Rust commands ──► filesystem / SQLite / native platform
+```
+
+```
+src/
+├── App.vue                    Shell: wires components to the workspace controller, global shortcuts
+├── components/                Navigator, dialogs, status, welcome screen
+├── application/               Workflow orchestration: workspace controller, autosave coordinator, runtime wiring
+├── domain/
+│   ├── contracts.ts           Shared types and port interfaces, including EditorPort (read this first)
+│   └── markdown.ts            Envelope split, supported-subset validation, reassembly, hashing
+└── adapters/
+    ├── tauri/                 Real ports backed by Tauri IPC (the only frontend code that imports @tauri-apps/*)
+    ├── milkdown/              The Milkdown/ProseMirror editor behind EditorPort, safe paste, typewriter mode
+    └── in-memory/             Deterministic fakes and sample documents used by `pnpm dev` and the tests
+src-tauri/src/
+├── workspace.rs               Workspace sessions, path containment, scanning, file operations, watcher
+├── filesystem_safety.rs       Hash-conditional atomic replacement with fault-injection checkpoints
+├── metadata.rs                Per-workspace and global SQLite stores, migrations
+└── error.rs                   AppError and the ErrorCode enum shared by every command
+```
+
+Key invariants (full list with requirement IDs in [`docs/04-system-architecture.md`](docs/04-system-architecture.md)):
+
+- **Local-only.** No network requests, no remote assets, no telemetry.
+- **The `.md` file is canonical.** SQLite holds only disposable state. Losing or corrupting it must never block recovering a document.
+- **Conditional atomic writes.** Every write carries the content hash it expects to replace. If the file has changed since, the write is rejected with `EXTERNAL_CONFLICT`. Content hashes are the authority; timestamps are only hints.
+- **Rust owns paths.** The frontend sends workspace-relative paths. Rust resolves them, rejects traversal and symlinks, and enforces containment.
+- **Ports, not platform calls.** Components never call `@tauri-apps/*` directly, and Milkdown/ProseMirror objects never cross `EditorPort`.
+
+## Where data lives
+
+| Data                       | Location                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------- |
+| Your documents             | The `.md` files in the folder you opened                                                          |
+| Per-workspace metadata     | `<workspace>/.wordyful/workspace.db`: cursor, scroll, word counts, recovery drafts. Safe to delete. |
+| Recent workspaces          | `app.db` in the app data directory (macOS: `~/Library/Application Support/com.protolith-labs.wordyful/`) |
+
+The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries and symbolic links are skipped. If the workspace database can't be opened, it is renamed to `workspace.db.invalid-<timestamp>` and rebuilt.
+
+## Testing
+
+- `tests/*.spec.ts` (Vitest, jsdom) exercise domain and application logic against the in-memory adapters, with no Tauri and no real filesystem.
+- `tests/browser/*.spec.ts` (Playwright) drive the Vite-served app through the real editor and DOM, including a 100,000-word load-and-edit benchmark and typewriter alignment measurements.
+- `tests/fixtures/markdown/` holds the supported and unsupported Markdown fixtures that define the safe-editing subset.
+- `src-tauri/tests/filesystem_safety.rs` covers atomic replacement, stale-hash rejection, symlink refusal, and a failure injected at every write checkpoint.
+
+The browser suites run against in-memory adapters, so they do not measure the Tauri IPC or disk path. Check those in `pnpm dev:app`.
+
+## Documentation
+
+- [`PRODUCT.md`](PRODUCT.md): who it is for, design principles, and accessibility baseline
+- [`docs/`](docs/README.md): the approved specification and the source of truth for behavior. [`docs/README.md`](docs/README.md) is the index and sets the order of precedence.
+- [`PRODUCT_PLAN.md`](PRODUCT_PLAN.md): the original concept note, kept for history

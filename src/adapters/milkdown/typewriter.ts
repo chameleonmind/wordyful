@@ -1,0 +1,458 @@
+import { TextSelection } from '@milkdown/kit/prose/state'
+
+import type { EditorState } from '@milkdown/kit/prose/state'
+import type { EditorView } from '@milkdown/kit/prose/view'
+
+export const TYPEWRITER_TARGET_RATIO = 0.42
+export const TYPEWRITER_TOLERANCE_PX = 2
+
+export function calculateTypewriterTarget(viewportTop: number, viewportHeight: number): number {
+  return viewportTop + viewportHeight * TYPEWRITER_TARGET_RATIO
+}
+
+export function clampTypewriterScroll(
+  currentScrollTop: number,
+  delta: number,
+  maximumScrollTop: number,
+): number {
+  return Math.min(Math.max(currentScrollTop + delta, 0), Math.max(0, maximumScrollTop))
+}
+
+export function isWithinTypewriterTolerance(delta: number): boolean {
+  return Math.abs(delta) <= TYPEWRITER_TOLERANCE_PX
+}
+
+export function isTypewriterInsertion(inputType: string): boolean {
+  return [
+    'insertText',
+    'insertCompositionText',
+    'insertReplacementText',
+    'insertParagraph',
+    'insertLineBreak',
+  ].includes(inputType)
+}
+
+export function calculateBoundaryPadding(input: {
+  viewportHeight: number
+  firstNaturalTop: number
+  trailingAfterLast: number
+}): { top: number; bottom: number } {
+  const targetOffset = input.viewportHeight * TYPEWRITER_TARGET_RATIO
+  return {
+    top: Math.max(0, targetOffset - input.firstNaturalTop),
+    bottom: Math.max(0, input.viewportHeight - targetOffset - input.trailingAfterLast),
+  }
+}
+
+type ViewportBox = { top: number; height: number; scale: number }
+
+function viewportBox(viewport: HTMLElement): ViewportBox {
+  const rect = viewport.getBoundingClientRect()
+  const scale = viewport.offsetHeight > 0 ? rect.height / viewport.offsetHeight : 1
+  return {
+    top: rect.top + viewport.clientTop * scale,
+    height: viewport.clientHeight * scale,
+    scale: measurable(scale) && scale > 0 ? scale : 1,
+  }
+}
+
+function measurable(value: number): boolean {
+  return Number.isFinite(value)
+}
+
+export class TypewriterController {
+  private view?: EditorView
+  private viewport?: HTMLElement
+  private enabled = false
+  private restoring = true
+  private suspended = false
+  private composing = false
+  private pendingTextInsertion = false
+  private positionRequested = false
+  private paddingDirty = true
+  private topPadding = 0
+  private bottomPadding = 0
+  private frame?: number
+  private verificationFrame?: number
+  private programmaticScrollUntil = 0
+  private adjustmentCount = 0
+  private resizeObserver?: ResizeObserver
+
+  private readonly onWheel = () => this.suspendForManualScroll()
+  private readonly onTouchMove = () => this.suspendForManualScroll()
+  private readonly onScroll = () => {
+    if (!this.enabled || this.restoring) return
+    if (
+      performance.now() <= this.programmaticScrollUntil ||
+      this.frame !== undefined ||
+      this.verificationFrame !== undefined
+    )
+      return
+    this.suspendForManualScroll()
+  }
+  private readonly onViewportPointerDown = (event: PointerEvent) => {
+    const viewport = this.viewport
+    if (!viewport || this.view?.dom.contains(event.target as Node)) return
+    const rect = viewport.getBoundingClientRect()
+    const scrollbarWidth = viewport.offsetWidth - viewport.clientWidth
+    if (scrollbarWidth > 0 && event.clientX >= rect.right - scrollbarWidth)
+      this.suspendForManualScroll()
+  }
+  private readonly onFontLayout = () => this.invalidateLayout()
+
+  setEnabled(enabled: boolean): void {
+    if (this.enabled === enabled) return
+    this.enabled = enabled
+    this.suspended = false
+    this.paddingDirty = true
+    if (!enabled) {
+      this.cancelFrames()
+      this.clearPresentation()
+      return
+    }
+    this.applyActivePresentation()
+    this.schedule(false)
+  }
+
+  setRestoring(restoring: boolean): void {
+    this.restoring = restoring
+    if (restoring) {
+      this.suspended = false
+      this.composing = false
+      this.pendingTextInsertion = false
+      this.cancelFrames()
+      return
+    }
+    this.paddingDirty = true
+    this.schedule(false)
+  }
+
+  attach(view: EditorView): void {
+    this.detach()
+    this.view = view
+    this.viewport = view.dom.closest<HTMLElement>('[data-typewriter-scroll-viewport]') ?? undefined
+    const viewport = this.viewport
+    if (!viewport) return
+
+    viewport.addEventListener('wheel', this.onWheel, { passive: true })
+    viewport.addEventListener('touchmove', this.onTouchMove, { passive: true })
+    viewport.addEventListener('scroll', this.onScroll, { passive: true })
+    viewport.addEventListener('pointerdown', this.onViewportPointerDown, true)
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.invalidateLayout())
+      this.resizeObserver.observe(viewport)
+      this.resizeObserver.observe(view.dom)
+    }
+
+    window.addEventListener('resize', this.onFontLayout)
+    window.visualViewport?.addEventListener('resize', this.onFontLayout)
+    document.fonts?.addEventListener('loadingdone', this.onFontLayout)
+    void document.fonts?.ready.then(() => {
+      if (this.view === view) this.invalidateLayout()
+    })
+
+    this.paddingDirty = true
+    this.applyActivePresentation()
+    this.schedule(false)
+  }
+
+  detach(): void {
+    this.cancelFrames()
+    const viewport = this.viewport
+    if (viewport) {
+      viewport.removeEventListener('wheel', this.onWheel)
+      viewport.removeEventListener('touchmove', this.onTouchMove)
+      viewport.removeEventListener('scroll', this.onScroll)
+      viewport.removeEventListener('pointerdown', this.onViewportPointerDown, true)
+    }
+    this.resizeObserver?.disconnect()
+    this.resizeObserver = undefined
+    window.removeEventListener('resize', this.onFontLayout)
+    window.visualViewport?.removeEventListener('resize', this.onFontLayout)
+    document.fonts?.removeEventListener('loadingdone', this.onFontLayout)
+    this.clearPresentation()
+    this.view = undefined
+    this.viewport = undefined
+    this.topPadding = 0
+    this.bottomPadding = 0
+    this.suspended = false
+    this.composing = false
+    this.pendingTextInsertion = false
+  }
+
+  update(view: EditorView, previousState: EditorState): void {
+    if (view !== this.view || !this.enabled) return
+    const documentChanged = !view.state.doc.eq(previousState.doc)
+    const selectionChanged = !view.state.selection.eq(previousState.selection)
+
+    if (documentChanged) {
+      this.paddingDirty = true
+      const shouldPosition = this.pendingTextInsertion && !this.composing
+      if (!this.composing) this.pendingTextInsertion = false
+      if (shouldPosition) {
+        this.suspended = false
+      }
+      this.schedule(shouldPosition)
+      return
+    }
+
+    if (!selectionChanged) return
+    this.suspendForManualScroll()
+  }
+
+  handleScrollToSelection(): boolean {
+    return false
+  }
+
+  onBeforeInput(event: InputEvent): void {
+    this.pendingTextInsertion = isTypewriterInsertion(event.inputType)
+    if (!this.pendingTextInsertion || event.isComposing) return
+    this.clearPendingInsertionAfterEvent()
+  }
+
+  onCompositionStart(): void {
+    this.composing = true
+    this.cancelPositionFrames()
+  }
+
+  onCompositionEnd(view: EditorView): void {
+    this.composing = false
+    window.setTimeout(() => {
+      if (this.view !== view) return
+      const shouldPosition = this.pendingTextInsertion
+      this.pendingTextInsertion = false
+      if (shouldPosition) this.suspended = false
+      this.paddingDirty = true
+      this.schedule(shouldPosition)
+    }, 0)
+  }
+
+  onPointerStart(): void {
+    this.pendingTextInsertion = false
+    this.suspendForManualScroll()
+  }
+
+  onKeyDown(event: KeyboardEvent): void {
+    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      this.pendingTextInsertion = true
+      this.clearPendingInsertionAfterEvent()
+      return
+    }
+
+    if (
+      ![
+        'ArrowUp',
+        'ArrowDown',
+        'ArrowLeft',
+        'ArrowRight',
+        'Home',
+        'End',
+        'PageUp',
+        'PageDown',
+      ].includes(event.key)
+    )
+      return
+    this.pendingTextInsertion = false
+    this.suspendForManualScroll()
+  }
+
+  private clearPendingInsertionAfterEvent(): void {
+    window.setTimeout(() => {
+      if (!this.composing) this.pendingTextInsertion = false
+    }, 0)
+  }
+
+  private invalidateLayout(): void {
+    if (!this.enabled) return
+    this.programmaticScrollUntil = performance.now() + 200
+    this.paddingDirty = true
+    this.schedule(false)
+  }
+
+  private schedule(shouldPosition: boolean): void {
+    if (!this.enabled) return
+    if (shouldPosition) this.positionRequested = true
+    if (this.frame !== undefined) return
+    this.frame = requestAnimationFrame(() => {
+      this.frame = undefined
+      const positionRequested = this.positionRequested
+      this.positionRequested = false
+      if (this.paddingDirty) this.recalculatePadding()
+      if (positionRequested) this.positionCaret()
+    })
+  }
+
+  private recalculatePadding(): void {
+    this.paddingDirty = false
+    const view = this.view
+    const viewport = this.viewport
+    if (!view || !viewport || !viewport.isConnected || viewport.clientHeight <= 0) return
+
+    try {
+      const box = viewportBox(viewport)
+      const firstPosition = TextSelection.atStart(view.state.doc).head
+      const lastPosition = TextSelection.atEnd(view.state.doc).head
+      const first = view.coordsAtPos(firstPosition, 1)
+      const last = view.coordsAtPos(lastPosition, -1)
+      const firstContentTop = (first.top - box.top) / box.scale + viewport.scrollTop
+      const lastContentTop = (last.top - box.top) / box.scale + viewport.scrollTop
+      const firstNaturalTop = firstContentTop - this.topPadding
+      const naturalScrollHeight = viewport.scrollHeight - this.topPadding - this.bottomPadding
+      const lastNaturalTop = lastContentTop - this.topPadding
+      const trailingAfterLast = naturalScrollHeight - lastNaturalTop
+      const padding = calculateBoundaryPadding({
+        viewportHeight: box.height / box.scale,
+        firstNaturalTop,
+        trailingAfterLast,
+      })
+
+      if (
+        Math.abs(padding.top - this.topPadding) <= 0.5 &&
+        Math.abs(padding.bottom - this.bottomPadding) <= 0.5
+      )
+        return
+
+      this.topPadding = padding.top
+      this.bottomPadding = padding.bottom
+      this.programmaticScrollUntil = performance.now() + 200
+      view.dom.style.setProperty('--typewriter-padding-top', `${padding.top}px`)
+      view.dom.style.setProperty('--typewriter-padding-bottom', `${padding.bottom}px`)
+      viewport.dataset.typewriterTopPadding = padding.top.toFixed(2)
+      viewport.dataset.typewriterBottomPadding = padding.bottom.toFixed(2)
+    } catch {
+      // Layout can be temporarily unavailable while Milkdown updates its DOM.
+    }
+  }
+
+  private positionCaret(): void {
+    if (!this.isEligible()) return
+    const measurement = this.measureCaret()
+    if (!measurement) return
+    const delta = measurement.caretTop - measurement.targetY
+    this.recordMeasurement(measurement.caretTop, measurement.targetY, delta)
+    if (this.suspended || isWithinTypewriterTolerance(delta)) return
+
+    this.applyScrollDelta(delta)
+    this.verificationFrame = requestAnimationFrame(() => {
+      this.verificationFrame = undefined
+      this.verifyPosition()
+    })
+  }
+
+  private verifyPosition(): void {
+    if (!this.isEligible()) return
+    let measurement = this.measureCaret()
+    if (!measurement) return
+    let delta = measurement.caretTop - measurement.targetY
+    if (!isWithinTypewriterTolerance(delta)) {
+      this.applyScrollDelta(delta)
+      const corrected = this.measureCaret()
+      if (corrected) {
+        measurement = corrected
+        delta = corrected.caretTop - corrected.targetY
+      }
+    }
+    this.recordMeasurement(measurement.caretTop, measurement.targetY, delta)
+  }
+
+  private isEligible(): boolean {
+    const view = this.view
+    const viewport = this.viewport
+    return Boolean(
+      this.enabled &&
+      !this.restoring &&
+      !this.suspended &&
+      !this.composing &&
+      view &&
+      viewport &&
+      viewport.isConnected &&
+      view.editable &&
+      view.hasFocus() &&
+      view.state.selection.empty &&
+      !view.composing,
+    )
+  }
+
+  private measureCaret(): { caretTop: number; targetY: number } | undefined {
+    const view = this.view
+    const viewport = this.viewport
+    if (!view || !viewport) return undefined
+    try {
+      const caret = view.coordsAtPos(view.state.selection.head, 1)
+      const box = viewportBox(viewport)
+      const targetY = calculateTypewriterTarget(box.top, box.height)
+      if (box.height <= 0 || !measurable(caret.top) || !measurable(targetY)) return undefined
+      return { caretTop: caret.top, targetY }
+    } catch {
+      return undefined
+    }
+  }
+
+  private applyScrollDelta(delta: number): void {
+    const viewport = this.viewport
+    if (!viewport) return
+    const maximum = viewport.scrollHeight - viewport.clientHeight
+    const scale = viewportBox(viewport).scale
+    const next = clampTypewriterScroll(viewport.scrollTop, delta / scale, maximum)
+    if (Math.abs(next - viewport.scrollTop) < 0.01) return
+    this.programmaticScrollUntil = performance.now() + 100
+    viewport.scrollTop = next
+    this.adjustmentCount += 1
+    viewport.dataset.typewriterAdjustments = String(this.adjustmentCount)
+  }
+
+  private recordMeasurement(caretTop: number, targetY: number, delta: number): void {
+    const viewport = this.viewport
+    if (!viewport) return
+    viewport.dataset.typewriterCaretY = caretTop.toFixed(2)
+    viewport.dataset.typewriterTargetY = targetY.toFixed(2)
+    viewport.dataset.typewriterError = Math.abs(delta).toFixed(2)
+    viewport.dataset.typewriterStatus = this.suspended ? 'suspended' : 'positioned'
+  }
+
+  private suspendForManualScroll(): void {
+    if (!this.enabled) return
+    this.suspended = true
+    this.cancelPositionFrames()
+    if (this.viewport) this.viewport.dataset.typewriterStatus = 'suspended'
+  }
+
+  private cancelPositionFrames(): void {
+    if (this.frame !== undefined) cancelAnimationFrame(this.frame)
+    if (this.verificationFrame !== undefined) cancelAnimationFrame(this.verificationFrame)
+    this.frame = undefined
+    this.verificationFrame = undefined
+    this.positionRequested = false
+  }
+
+  private cancelFrames(): void {
+    this.cancelPositionFrames()
+  }
+
+  private applyActivePresentation(): void {
+    const viewport = this.viewport
+    if (!viewport || !this.enabled) return
+    viewport.dataset.typewriterActive = 'true'
+    viewport.dataset.typewriterTargetRatio = String(TYPEWRITER_TARGET_RATIO)
+    viewport.dataset.typewriterAdjustments = String(this.adjustmentCount)
+  }
+
+  private clearPresentation(): void {
+    const viewport = this.viewport
+    const view = this.view
+    if (viewport) {
+      delete viewport.dataset.typewriterActive
+      delete viewport.dataset.typewriterTargetRatio
+      delete viewport.dataset.typewriterTopPadding
+      delete viewport.dataset.typewriterBottomPadding
+      delete viewport.dataset.typewriterCaretY
+      delete viewport.dataset.typewriterTargetY
+      delete viewport.dataset.typewriterError
+      delete viewport.dataset.typewriterStatus
+      delete viewport.dataset.typewriterAdjustments
+    }
+    view?.dom.style.removeProperty('--typewriter-padding-top')
+    view?.dom.style.removeProperty('--typewriter-padding-bottom')
+  }
+}

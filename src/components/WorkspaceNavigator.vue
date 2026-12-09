@@ -1,0 +1,536 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+
+import type { ApplicationState, WorkspaceController } from '../application/workspace-controller'
+import type { TreeEntry } from '../domain/contracts'
+
+type FileOperation = 'create-document' | 'create-folder' | 'rename' | 'move' | 'trash'
+
+interface VisibleEntry extends TreeEntry {
+  level: number
+}
+
+const props = defineProps<{
+  state: ApplicationState
+  controller: WorkspaceController
+}>()
+
+const emit = defineEmits<{
+  /** A document was opened from the tree; the editor should take focus. */
+  'document-opened': []
+  /** The navigator closed and focus should return to its trigger. */
+  'restore-focus': []
+}>()
+
+const open = defineModel<boolean>('open', { required: true })
+
+const moreButton = ref<HTMLButtonElement>()
+const entryMenu = ref<HTMLElement>()
+const expandedFolders = ref(new Set<string>())
+const selectedEntryPath = ref<string>()
+const entryActionsOpen = ref(false)
+const activeOperation = ref<FileOperation>()
+const entryMenuStyle = ref({ top: '0px', left: '0px' })
+const operationName = ref('')
+const operationDestination = ref('root')
+const operationError = ref('')
+
+const selectedEntry = computed(() =>
+  props.state.entries.find(({ path }) => path === selectedEntryPath.value),
+)
+
+const visibleEntries = computed<VisibleEntry[]>(() => {
+  const visible: VisibleEntry[] = []
+  const appendChildren = (parentPath: string | null, level: number) => {
+    const children = props.state.entries
+      .filter((entry) => entry.parentPath === parentPath)
+      .sort((left, right) => {
+        if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1
+        return left.name.localeCompare(right.name, undefined, { sensitivity: 'base' })
+      })
+    for (const child of children) {
+      visible.push({ ...child, level })
+      if (child.kind === 'directory' && expandedFolders.value.has(child.path))
+        appendChildren(child.path, level + 1)
+    }
+  }
+  appendChildren(null, 1)
+  return visible
+})
+
+const moveDestinations = computed(() => {
+  const selected = selectedEntry.value
+  return props.state.entries
+    .filter(
+      ({ path, kind }) =>
+        kind === 'directory' &&
+        path !== selected?.path &&
+        !path.startsWith(`${selected?.path ?? ''}/`),
+    )
+    .sort((left, right) => left.name.localeCompare(right.name))
+})
+
+// Select the open document whenever nothing else is selected.
+watch(
+  () => props.state,
+  (next) => {
+    if (!selectedEntryPath.value) selectedEntryPath.value = next.activePath
+  },
+  { immediate: true },
+)
+
+function joinPath(parent: string | null, name: string): string {
+  return parent ? `${parent}/${name}` : name
+}
+
+function toggleFolder(path: string) {
+  const next = new Set(expandedFolders.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  expandedFolders.value = next
+}
+
+async function chooseEntry(entry: TreeEntry) {
+  selectedEntryPath.value = entry.path
+  closeEntryMenu()
+  cancelOperation()
+  if (entry.kind === 'directory') {
+    toggleFolder(entry.path)
+    return
+  }
+  if (await props.controller.openDocument(entry.path, false)) {
+    close(false)
+    emit('document-opened')
+  }
+}
+
+async function show() {
+  open.value = true
+  await nextTick()
+  const path = selectedEntryPath.value ?? props.state.activePath
+  if (path) {
+    document.querySelector<HTMLElement>(`[data-entry-path="${CSS.escape(path)}"]`)?.focus()
+  }
+}
+
+function close(restoreTrigger = true) {
+  open.value = false
+  closeEntryMenu()
+  cancelOperation()
+  if (restoreTrigger) emit('restore-focus')
+}
+
+function toggle() {
+  if (open.value) close()
+  else void show()
+}
+
+function startCreateDocument() {
+  open.value = true
+  beginOperation('create-document')
+}
+
+/** Expands the first two top-level folders, as on first launch. */
+function expandFirstFolders() {
+  expandedFolders.value = new Set(
+    props.state.entries
+      .filter(({ kind }) => kind === 'directory')
+      .slice(0, 2)
+      .map(({ path }) => path),
+  )
+}
+
+function selectedParentPath(): string | null {
+  const selected = selectedEntry.value
+  if (!selected) return null
+  return selected.kind === 'directory' ? selected.path : selected.parentPath
+}
+
+function beginOperation(operation: FileOperation) {
+  closeEntryMenu()
+  activeOperation.value = operation
+  operationError.value = ''
+  operationName.value = operation === 'rename' ? (selectedEntry.value?.name ?? '') : ''
+  operationDestination.value = selectedEntry.value?.parentPath ?? 'root'
+  void nextTick(() => document.querySelector<HTMLElement>('[data-operation-focus]')?.focus())
+}
+
+function cancelOperation() {
+  activeOperation.value = undefined
+  operationError.value = ''
+  operationName.value = ''
+}
+
+function validatedName(rawName: string, kind: TreeEntry['kind']): string | null {
+  let name = rawName.trim().normalize('NFC')
+  if (!name) return null
+  const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/iu
+  if (
+    /[\\/:*?"<>|]/u.test(name) ||
+    [...name].some((character) => character.charCodeAt(0) < 32) ||
+    /[. ]$/u.test(name) ||
+    name === '.' ||
+    name === '..' ||
+    reserved.test(name)
+  )
+    return null
+  if (kind === 'document') {
+    if (!name.includes('.')) name += '.md'
+    else if (!/\.md$/iu.test(name)) return null
+  }
+  return name
+}
+
+async function submitNamedOperation() {
+  const operation = activeOperation.value
+  if (!operation || operation === 'move' || operation === 'trash') return
+  const kind: TreeEntry['kind'] = operation === 'create-folder' ? 'directory' : 'document'
+  const name = validatedName(operationName.value, kind)
+  if (!name) {
+    operationError.value =
+      'Choose a portable name without reserved characters or trailing punctuation.'
+    return
+  }
+  const parent =
+    operation === 'rename' ? (selectedEntry.value?.parentPath ?? null) : selectedParentPath()
+  const destination = joinPath(parent, name)
+  const collision = props.state.entries.some(
+    ({ path }) =>
+      path !== selectedEntry.value?.path &&
+      path.localeCompare(destination, undefined, { sensitivity: 'accent' }) === 0,
+  )
+  if (collision) {
+    operationError.value = 'An item with this name already exists here.'
+    return
+  }
+  const succeeded =
+    operation === 'rename' && selectedEntry.value
+      ? await props.controller.renameEntry(selectedEntry.value.path, destination)
+      : kind === 'document'
+        ? await props.controller.createDocument(destination)
+        : await props.controller.createDirectory(destination)
+  if (!succeeded) {
+    operationError.value = props.state.error?.message ?? 'The operation could not be completed.'
+    return
+  }
+  selectedEntryPath.value = destination
+  if (parent) expandedFolders.value = new Set([...expandedFolders.value, parent])
+  cancelOperation()
+  if (kind === 'document' && operation !== 'rename') close(false)
+}
+
+async function submitMove() {
+  const entry = selectedEntry.value
+  if (!entry) return
+  const parent = operationDestination.value === 'root' ? null : operationDestination.value
+  const destination = joinPath(parent, entry.name)
+  if (!(await props.controller.moveEntry(entry.path, destination))) {
+    operationError.value = props.state.error?.message ?? 'The item could not be moved.'
+    return
+  }
+  selectedEntryPath.value = destination
+  if (parent) expandedFolders.value = new Set([...expandedFolders.value, parent])
+  cancelOperation()
+}
+
+async function confirmTrash() {
+  const entry = selectedEntry.value
+  if (!entry) return
+  if (!(await props.controller.trashEntry(entry.path))) {
+    operationError.value = props.state.error?.message ?? 'The item could not be moved to Trash.'
+    return
+  }
+  selectedEntryPath.value = props.state.activePath
+  cancelOperation()
+  closeEntryMenu()
+}
+
+function positionEntryMenu() {
+  const trigger = moreButton.value
+  if (!trigger || !entryActionsOpen.value) return
+  const triggerRect = trigger.getBoundingClientRect()
+  const menuWidth = entryMenu.value?.offsetWidth ?? 212
+  const menuHeight = entryMenu.value?.offsetHeight ?? 148
+  const left = Math.min(
+    Math.max(triggerRect.right - menuWidth, 8),
+    window.innerWidth - menuWidth - 8,
+  )
+  const preferredTop = triggerRect.bottom + 6
+  const top =
+    preferredTop + menuHeight <= window.innerHeight - 8
+      ? preferredTop
+      : Math.max(8, triggerRect.top - menuHeight - 6)
+  entryMenuStyle.value = { top: `${Math.round(top)}px`, left: `${Math.round(left)}px` }
+}
+
+function onEntryMenuPointerDown(event: PointerEvent) {
+  const target = event.target as Node
+  if (entryMenu.value?.contains(target) || moreButton.value?.contains(target)) return
+  closeEntryMenu()
+}
+
+function closeEntryMenu(restoreFocus = false) {
+  if (!entryActionsOpen.value) return
+  entryActionsOpen.value = false
+  document.removeEventListener('pointerdown', onEntryMenuPointerDown, true)
+  document.removeEventListener('scroll', positionEntryMenu, true)
+  window.removeEventListener('resize', positionEntryMenu)
+  if (restoreFocus) void nextTick(() => moreButton.value?.focus())
+}
+
+async function toggleEntryActions() {
+  if (entryActionsOpen.value) {
+    closeEntryMenu(true)
+    return
+  }
+  cancelOperation()
+  entryActionsOpen.value = true
+  await nextTick()
+  positionEntryMenu()
+  document.addEventListener('pointerdown', onEntryMenuPointerDown, true)
+  document.addEventListener('scroll', positionEntryMenu, true)
+  window.addEventListener('resize', positionEntryMenu)
+  entryMenu.value?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
+}
+
+function onTreeKeydown(event: KeyboardEvent, index: number) {
+  const entry = visibleEntries.value[index]
+  if (!entry) return
+  const focusAt = (nextIndex: number) => {
+    const buttons = document.querySelectorAll<HTMLElement>('[data-entry-path]')
+    buttons[Math.max(0, Math.min(buttons.length - 1, nextIndex))]?.focus()
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    focusAt(index + 1)
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    focusAt(index - 1)
+  } else if (event.key === 'ArrowRight' && entry.kind === 'directory') {
+    event.preventDefault()
+    if (!expandedFolders.value.has(entry.path)) toggleFolder(entry.path)
+    else focusAt(index + 1)
+  } else if (event.key === 'ArrowLeft' && entry.kind === 'directory') {
+    event.preventDefault()
+    if (expandedFolders.value.has(entry.path)) toggleFolder(entry.path)
+  }
+}
+
+// Escape unwinds one layer at a time: the entry menu, then an operation, then the navigator.
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !open.value) return
+  event.preventDefault()
+  if (entryActionsOpen.value) closeEntryMenu(true)
+  else if (activeOperation.value) cancelOperation()
+  else close()
+}
+
+onMounted(() => window.addEventListener('keydown', onWindowKeydown))
+
+onBeforeUnmount(() => {
+  closeEntryMenu()
+  window.removeEventListener('keydown', onWindowKeydown)
+})
+
+defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
+</script>
+
+<template>
+  <button
+    v-if="open"
+    class="navigator-backdrop"
+    type="button"
+    aria-label="Close file browser"
+    @click="close()"
+  />
+
+  <aside
+    v-if="open"
+    id="workspace-navigator"
+    class="workspace-navigator"
+    aria-label="Files and folders"
+  >
+    <div class="navigator-heading">
+      <div>
+        <p class="workspace-name">{{ state.workspace?.displayName }}</p>
+        <p class="workspace-path">{{ state.workspace?.displayPath }}</p>
+      </div>
+      <button class="icon-button" type="button" aria-label="Close file browser" @click="close()">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m6.75 6.75 10.5 10.5m0-10.5-10.5 10.5" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="create-actions" aria-label="Create">
+      <button type="button" class="primary-action" @click="beginOperation('create-document')">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M6 3.75h8.25L18 7.5v12.75H6V3.75Z" />
+          <path d="M14.25 3.75V7.5H18M9 13.5h6m-3-3v6" />
+        </svg>
+        New document
+      </button>
+      <button type="button" class="secondary-action" @click="beginOperation('create-folder')">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3.75 6.75h5l1.5 1.5h10v10.5H3.75v-12Z" />
+          <path d="M12 11.25v4.5m-2.25-2.25h4.5" />
+        </svg>
+        New folder
+      </button>
+    </div>
+
+    <div class="tree-region">
+      <div class="tree-heading">
+        <span>Files</span>
+        <button
+          v-if="selectedEntry"
+          ref="moreButton"
+          class="more-button"
+          type="button"
+          aria-label="File management options"
+          :aria-expanded="entryActionsOpen"
+          @click="toggleEntryActions"
+        >
+          <span aria-hidden="true">•••</span>
+        </button>
+      </div>
+      <div role="tree" :aria-label="`${state.workspace?.displayName} files`">
+        <button
+          v-for="(entry, index) in visibleEntries"
+          :key="entry.path"
+          class="tree-entry"
+          :class="{
+            'is-selected': selectedEntryPath === entry.path,
+            'is-active': state.activePath === entry.path,
+          }"
+          type="button"
+          role="treeitem"
+          :aria-level="entry.level"
+          :aria-selected="selectedEntryPath === entry.path"
+          :aria-expanded="entry.kind === 'directory' ? expandedFolders.has(entry.path) : undefined"
+          :style="{ '--entry-level': entry.level }"
+          :data-entry-path="entry.path"
+          @click="chooseEntry(entry)"
+          @keydown="onTreeKeydown($event, index)"
+        >
+          <span
+            v-if="entry.kind === 'directory'"
+            class="entry-chevron"
+            :class="{ 'is-expanded': expandedFolders.has(entry.path) }"
+            aria-hidden="true"
+            >›</span
+          >
+          <span v-else class="entry-chevron" aria-hidden="true" />
+          <svg v-if="entry.kind === 'directory'" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3.75 6.75h5l1.5 1.5h10v10.5H3.75v-12Z" />
+          </svg>
+          <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6 3.75h8.25L18 7.5v12.75H6V3.75Z" />
+            <path d="M14.25 3.75V7.5H18" />
+          </svg>
+          <span>{{ entry.name }}</span>
+          <span
+            v-if="state.activePath === entry.path"
+            class="active-indicator"
+            aria-label="Open document"
+          />
+        </button>
+      </div>
+    </div>
+
+    <form
+      v-if="
+        activeOperation === 'create-document' ||
+        activeOperation === 'create-folder' ||
+        activeOperation === 'rename'
+      "
+      class="operation-panel"
+      @submit.prevent="submitNamedOperation"
+    >
+      <label for="entry-name">{{
+        activeOperation === 'rename'
+          ? 'Rename'
+          : activeOperation === 'create-folder'
+            ? 'New folder'
+            : 'New document'
+      }}</label>
+      <input
+        id="entry-name"
+        v-model="operationName"
+        data-operation-focus
+        type="text"
+        :placeholder="activeOperation === 'create-folder' ? 'Folder name' : 'Document name'"
+        autocomplete="off"
+      />
+      <p v-if="operationError" class="operation-error" role="alert">{{ operationError }}</p>
+      <div class="operation-buttons">
+        <button type="button" @click="cancelOperation">Cancel</button>
+        <button type="submit" class="confirm-action">
+          {{ activeOperation === 'rename' ? 'Save' : 'Create' }}
+        </button>
+      </div>
+    </form>
+
+    <form
+      v-else-if="activeOperation === 'move'"
+      class="operation-panel"
+      @submit.prevent="submitMove"
+    >
+      <label for="move-destination">Move “{{ selectedEntry?.name }}” to</label>
+      <select id="move-destination" v-model="operationDestination" data-operation-focus>
+        <option value="root">{{ state.workspace?.displayName }}</option>
+        <option v-for="folder in moveDestinations" :key="folder.path" :value="folder.path">
+          {{ folder.path }}
+        </option>
+      </select>
+      <p v-if="operationError" class="operation-error" role="alert">{{ operationError }}</p>
+      <div class="operation-buttons">
+        <button type="button" @click="cancelOperation">Cancel</button>
+        <button type="submit" class="confirm-action">Move</button>
+      </div>
+    </form>
+
+    <section
+      v-else-if="activeOperation === 'trash'"
+      class="operation-panel"
+      aria-labelledby="trash-title"
+    >
+      <h2 id="trash-title">Move “{{ selectedEntry?.name }}” to Trash?</h2>
+      <p>
+        {{
+          selectedEntry?.kind === 'directory'
+            ? 'Everything inside this folder will move with it.'
+            : 'You can recover it from the system Trash.'
+        }}
+      </p>
+      <p v-if="operationError" class="operation-error" role="alert">{{ operationError }}</p>
+      <div class="operation-buttons">
+        <button data-operation-focus type="button" @click="cancelOperation">Cancel</button>
+        <button type="button" class="trash-confirm" @click="confirmTrash">Move to Trash</button>
+      </div>
+    </section>
+
+    <button type="button" class="new-workspace-window" @click="controller.openWorkspaceWindow()">
+      Open Workspace in New Window
+    </button>
+    <p class="navigator-shortcut">⌘⇧O to open · Esc to close</p>
+  </aside>
+
+  <Teleport to="body">
+    <div
+      v-if="entryActionsOpen && selectedEntry"
+      ref="entryMenu"
+      class="entry-actions-menu"
+      :style="entryMenuStyle"
+      role="menu"
+      aria-label="File management"
+    >
+      <p>Manage “{{ selectedEntry.name }}”</p>
+      <button role="menuitem" type="button" @click="beginOperation('rename')">Rename</button>
+      <button role="menuitem" type="button" @click="beginOperation('move')">Move…</button>
+      <button role="menuitem" type="button" class="danger-action" @click="beginOperation('trash')">
+        Move to Trash
+      </button>
+    </div>
+  </Teleport>
+</template>

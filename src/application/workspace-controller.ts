@@ -1,0 +1,592 @@
+import { PersistenceCoordinator } from './persistence-coordinator'
+import { hashBytes, prepareDocument, reassembleDocument } from '../domain/markdown'
+
+import type {
+  AppError,
+  EditorPort,
+  FileSnapshot,
+  MetadataRepository,
+  RecentWorkspace,
+  RecoveryDraft,
+  SaveState,
+  TreeEntry,
+  Unsubscribe,
+  WindowAdapter,
+  WorkspaceDescriptor,
+  WorkspaceEvent,
+  WorkspaceFilesystem,
+} from '../domain/contracts'
+import type { MarkdownDiagnostic, PreparedDocument } from '../domain/markdown'
+import { normalizeAppError } from '../domain/contracts'
+
+export type ApplicationScreen =
+  | 'welcome'
+  | 'workspace-empty'
+  | 'document-loading'
+  | 'document-editable'
+  | 'document-read-only'
+  | 'document-conflicted'
+  | 'fatal-workspace-error'
+
+export interface ApplicationState {
+  screen: ApplicationScreen
+  workspace?: WorkspaceDescriptor
+  entries: TreeEntry[]
+  recentWorkspaces: RecentWorkspace[]
+  activePath?: string
+  diagnostics: MarkdownDiagnostic[]
+  saveState: SaveState
+  metadataDegraded: boolean
+  error?: AppError
+  recoveryDraft?: RecoveryDraft
+  closeBlocked: boolean
+  conflictDialogOpen: boolean
+  externalReloaded: boolean
+}
+
+interface ControllerOptions {
+  filesystem: WorkspaceFilesystem
+  metadata: MetadataRepository
+  window: WindowAdapter
+  editor: EditorPort
+  getScrollTop: () => number
+  setScrollTop: (value: number) => void
+  autoOpen?: boolean
+}
+
+export class WorkspaceController {
+  private readonly filesystem: WorkspaceFilesystem
+  private readonly metadata: MetadataRepository
+  private readonly window: WindowAdapter
+  private readonly editor: EditorPort
+  private readonly setScrollTop: (value: number) => void
+  private readonly autoOpen: boolean
+  private readonly listeners = new Set<(state: ApplicationState) => void>()
+  private readonly coordinator: PersistenceCoordinator
+  private state: ApplicationState = {
+    screen: 'welcome',
+    entries: [],
+    recentWorkspaces: [],
+    diagnostics: [],
+    saveState: 'clean',
+    metadataDegraded: false,
+    closeBlocked: false,
+    conflictDialogOpen: false,
+    externalReloaded: false,
+  }
+  private prepared?: PreparedDocument
+  private snapshot?: FileSnapshot
+  private unsubscribeEditor: Unsubscribe = () => {}
+  private unsubscribeWatch: Unsubscribe = () => {}
+  private unsubscribeBlur: Unsubscribe = () => {}
+  private unsubscribeClose: Unsubscribe = () => {}
+  private scanQueued = false
+  private mutationInProgress = false
+
+  constructor(options: ControllerOptions) {
+    this.filesystem = options.filesystem
+    this.metadata = options.metadata
+    this.window = options.window
+    this.editor = options.editor
+    this.setScrollTop = options.setScrollTop
+    this.autoOpen = options.autoOpen ?? false
+    this.coordinator = new PersistenceCoordinator({
+      filesystem: this.filesystem,
+      metadata: this.metadata,
+      editor: this.editor,
+      getScrollTop: options.getScrollTop,
+      onStateChange: (persistence) => {
+        this.patch({
+          saveState: persistence.saveState,
+          metadataDegraded: persistence.metadataDegraded,
+          error: persistence.error,
+          screen:
+            persistence.saveState === 'conflicted'
+              ? 'document-conflicted'
+              : this.state.screen === 'document-conflicted'
+                ? 'document-editable'
+                : this.state.screen,
+          conflictDialogOpen:
+            persistence.saveState === 'conflicted'
+              ? true
+              : persistence.saveState === 'clean'
+                ? false
+                : this.state.conflictDialogOpen,
+        })
+      },
+    })
+  }
+
+  subscribe(listener: (state: ApplicationState) => void): Unsubscribe {
+    this.listeners.add(listener)
+    listener(this.current)
+    return () => this.listeners.delete(listener)
+  }
+
+  get current(): ApplicationState {
+    return {
+      ...this.state,
+      entries: [...this.state.entries],
+      recentWorkspaces: [...this.state.recentWorkspaces],
+    }
+  }
+
+  async start(): Promise<void> {
+    this.unsubscribeEditor = this.editor.onChange(({ revision }) => {
+      this.coordinator.documentChanged(revision)
+    })
+    this.unsubscribeBlur = this.window.onBlur(() => void this.coordinator.flush('blur'))
+    this.unsubscribeClose = this.window.requestClose(async () => {
+      const saved = await this.coordinator.flush('close')
+      if (!saved) this.patch({ closeBlocked: true })
+      return saved ? 'close' : 'cancel'
+    })
+    try {
+      this.patch({ recentWorkspaces: await this.metadata.listRecentWorkspaces() })
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
+    if (this.autoOpen) await this.openWorkspace()
+  }
+
+  async openWorkspace(path?: string): Promise<void> {
+    try {
+      const workspace = path
+        ? await this.filesystem.reopenWorkspace(path)
+        : await this.filesystem.openWorkspace()
+      if (!workspace) return
+      this.patch({ workspace, screen: 'workspace-empty', error: undefined })
+      try {
+        await this.metadata.migrate(workspace.id)
+      } catch (error) {
+        this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+      }
+      this.unsubscribeWatch()
+      this.unsubscribeWatch = this.filesystem.watch(workspace.id, (event) => {
+        void this.handleWorkspaceEvent(event)
+      })
+      await this.refreshTree()
+      let preferred: string | null = null
+      try {
+        preferred = (await this.metadata.getWorkspaceState(workspace.id)).lastDocumentPath
+      } catch {
+        this.patch({ metadataDegraded: true })
+      }
+      const document =
+        this.state.entries.find(({ path: candidate }) => candidate === preferred)?.path ??
+        this.state.entries.find(({ kind }) => kind === 'document')?.path
+      if (document) await this.openDocument(document, false)
+      else this.patch({ screen: 'workspace-empty' })
+      await this.window.setTitle(`${workspace.displayName} — Wordyful`)
+    } catch (error) {
+      this.patch({
+        screen: 'fatal-workspace-error',
+        error: normalizeAppError(error, 'INVALID_PATH'),
+      })
+    }
+  }
+
+  async openWorkspaceWindow(): Promise<void> {
+    try {
+      await this.window.openWorkspaceWindow()
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error, 'PLATFORM_UNAVAILABLE') })
+    }
+  }
+
+  async forgetRecentWorkspace(path: string): Promise<void> {
+    try {
+      await this.metadata.forgetRecentWorkspace(path)
+      this.patch({
+        recentWorkspaces: this.state.recentWorkspaces.filter(
+          ({ canonicalPath }) => canonicalPath !== path,
+        ),
+      })
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error, 'DATABASE_FAILED') })
+    }
+  }
+
+  async openDocument(path: string, focus = true): Promise<boolean> {
+    if (!this.state.workspace) return false
+    if (this.state.activePath && !(await this.coordinator.flush('switch'))) return false
+    return this.loadDocument(path, focus)
+  }
+
+  async manualSave(): Promise<boolean> {
+    if (this.coordinator.snapshot.saveState === 'clean' && this.state.activePath) {
+      const reconciliation = await this.coordinator.reconcileExternalChange()
+      if (reconciliation.kind === 'reload') {
+        await this.loadSnapshot(reconciliation.snapshot, false)
+        this.patch({ externalReloaded: true })
+        return true
+      }
+      if (reconciliation.kind === 'conflict') return false
+    }
+    return this.coordinator.flush('manual')
+  }
+
+  async retrySave(): Promise<boolean> {
+    const saved = await this.coordinator.retry()
+    if (saved && this.state.closeBlocked) await this.window.close()
+    return saved
+  }
+
+  async createDocument(path: string): Promise<boolean> {
+    const workspace = this.state.workspace
+    if (!workspace) return false
+    if (this.state.activePath && !(await this.coordinator.flush('switch'))) return false
+    try {
+      const snapshot = await this.filesystem.createDocument(workspace.id, path)
+      await this.refreshTree()
+      return this.loadSnapshot(snapshot, true)
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+      return false
+    }
+  }
+
+  async createDirectory(path: string): Promise<boolean> {
+    const workspace = this.state.workspace
+    if (!workspace) return false
+    try {
+      await this.filesystem.createDirectory(workspace.id, path)
+      await this.refreshTree()
+      return true
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+      return false
+    }
+  }
+
+  async renameEntry(from: string, to: string): Promise<boolean> {
+    return this.relocateEntry('rename', from, to)
+  }
+
+  async moveEntry(from: string, to: string): Promise<boolean> {
+    return this.relocateEntry('move', from, to)
+  }
+
+  async trashEntry(path: string): Promise<boolean> {
+    const workspace = this.state.workspace
+    if (!workspace) return false
+    const affectsActive = this.pathContains(path, this.state.activePath)
+    if (affectsActive && !(await this.coordinator.flush('trash'))) return false
+    try {
+      this.mutationInProgress = true
+      await this.filesystem.trashEntry(workspace.id, path)
+      try {
+        await this.metadata.deleteEntryState(workspace.id, path)
+      } catch (error) {
+        this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+      }
+      if (affectsActive) {
+        this.coordinator.deactivate()
+        this.prepared = undefined
+        this.snapshot = undefined
+        this.patch({ activePath: undefined, screen: 'workspace-empty', diagnostics: [] })
+      }
+      await this.refreshTree()
+      return true
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+      return false
+    } finally {
+      this.mutationInProgress = false
+    }
+  }
+
+  async reloadFromDisk(): Promise<boolean> {
+    const path = this.state.activePath
+    if (!path || !this.state.workspace) return false
+    await this.coordinator.discardRecoveryDraft()
+    try {
+      return this.loadSnapshot(
+        await this.filesystem.readDocument(this.state.workspace.id, path),
+        true,
+      )
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+      return false
+    }
+  }
+
+  keepEditing(): void {
+    this.patch({ closeBlocked: false, conflictDialogOpen: false })
+    this.editor.focus()
+  }
+
+  showConflict(): void {
+    if (this.state.saveState === 'conflicted') this.patch({ conflictDialogOpen: true })
+  }
+
+  async saveLocalCopy(bytes?: Uint8Array): Promise<boolean> {
+    const workspace = this.state.workspace
+    const path = this.state.activePath
+    if (!workspace || !path) return false
+    let candidate = bytes
+    if (!candidate) {
+      const serialized = this.editor.serialize()
+      if (!serialized.ok || this.prepared?.mode !== 'editable') return false
+      candidate = reassembleDocument(serialized.markdown, this.prepared.envelope)
+    }
+    const stem = path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/iu, '')
+    const closing = this.state.closeBlocked
+    try {
+      const result = await this.filesystem.saveCopy(
+        workspace.id,
+        candidate,
+        `${stem} (Wordyful copy).md`,
+      )
+      if (!result) return false
+      if (result.kind === 'workspace') {
+        try {
+          await this.metadata.discardRecoveryDraft(workspace.id, path)
+        } catch (error) {
+          this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+        }
+        await this.refreshTree()
+        const loaded = await this.loadSnapshot(result.snapshot, true)
+        if (loaded && closing) await this.window.close()
+        return loaded
+      }
+      this.patch({ closeBlocked: false })
+      if (closing) {
+        this.coordinator.deactivate()
+        await this.window.close()
+      }
+      return true
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+      return false
+    }
+  }
+
+  async restoreRecoveryAsCopy(): Promise<boolean> {
+    const draft = this.state.recoveryDraft
+    const workspace = this.state.workspace
+    if (!draft || !workspace) return false
+    const saved = await this.saveLocalCopy(draft.markdownBytes)
+    if (saved) {
+      try {
+        await this.metadata.discardRecoveryDraft(workspace.id, draft.path)
+      } catch (error) {
+        this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+      }
+      this.patch({ recoveryDraft: undefined })
+    }
+    return saved
+  }
+
+  async discardRecovery(): Promise<void> {
+    await this.coordinator.discardRecoveryDraft()
+    this.patch({ recoveryDraft: undefined })
+  }
+
+  dismissCloseBlocked(): void {
+    this.patch({ closeBlocked: false })
+  }
+
+  async refreshTree(): Promise<void> {
+    const workspace = this.state.workspace
+    if (!workspace) return
+    try {
+      const snapshot = await this.filesystem.scan(workspace.id)
+      this.patch({
+        entries: snapshot.entries,
+        screen: this.state.activePath
+          ? this.prepared?.mode === 'read-only-unsupported'
+            ? 'document-read-only'
+            : 'document-editable'
+          : 'workspace-empty',
+        error: undefined,
+      })
+    } catch (error) {
+      this.patch({ screen: 'fatal-workspace-error', error: normalizeAppError(error) })
+    }
+  }
+
+  dispose(): void {
+    this.unsubscribeEditor()
+    this.unsubscribeWatch()
+    this.unsubscribeBlur()
+    this.unsubscribeClose()
+    this.coordinator.dispose()
+  }
+
+  private async loadDocument(path: string, focus: boolean): Promise<boolean> {
+    const workspace = this.state.workspace
+    if (!workspace) return false
+    this.patch({
+      screen: 'document-loading',
+      activePath: path,
+      diagnostics: [],
+      externalReloaded: false,
+    })
+    try {
+      return await this.loadSnapshot(await this.filesystem.readDocument(workspace.id, path), focus)
+    } catch (error) {
+      this.patch({
+        screen: 'fatal-workspace-error',
+        error: normalizeAppError(error),
+        activePath: path,
+      })
+      return false
+    }
+  }
+
+  private async loadSnapshot(snapshot: FileSnapshot, focus: boolean): Promise<boolean> {
+    const workspace = this.state.workspace
+    if (!workspace) return false
+    const prepared = await prepareDocument(snapshot.bytes)
+    this.snapshot = snapshot
+    this.prepared = prepared
+    let metadata
+    try {
+      metadata = await this.metadata.getDocumentState(workspace.id, snapshot.path)
+    } catch (error) {
+      this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+    }
+    if (prepared.mode === 'editable') {
+      await this.editor.load({
+        mode: 'editable',
+        documentId: snapshot.path,
+        markdown: prepared.body,
+        selection: metadata
+          ? { anchor: metadata.cursorAnchor, head: metadata.cursorHead }
+          : undefined,
+      })
+      this.coordinator.activate({
+        workspaceId: workspace.id,
+        path: snapshot.path,
+        envelope: prepared.envelope,
+        baseSnapshot: snapshot,
+        revision: 0,
+      })
+      if (metadata) requestAnimationFrame(() => this.setScrollTop(metadata.scrollTop))
+      this.patch({
+        screen: 'document-editable',
+        activePath: snapshot.path,
+        diagnostics: [],
+        error: undefined,
+        externalReloaded: false,
+        conflictDialogOpen: false,
+      })
+      await this.checkRecoveryDraft(snapshot)
+      try {
+        await this.metadata.setWorkspaceState(workspace.id, { lastDocumentPath: snapshot.path })
+      } catch {
+        this.patch({ metadataDegraded: true })
+      }
+      if (focus) this.editor.focus()
+    } else {
+      this.coordinator.deactivate()
+      await this.editor.load({
+        mode: 'read-only-unsupported',
+        source: prepared.source,
+        diagnostics: prepared.diagnostics,
+      })
+      this.patch({
+        screen: 'document-read-only',
+        activePath: snapshot.path,
+        diagnostics: prepared.diagnostics,
+        saveState: 'clean',
+        error: undefined,
+      })
+    }
+    await this.window.setTitle(
+      `${snapshot.path.slice(snapshot.path.lastIndexOf('/') + 1)} — ${workspace.displayName} — Wordyful`,
+    )
+    return true
+  }
+
+  private async checkRecoveryDraft(snapshot: FileSnapshot): Promise<void> {
+    const workspace = this.state.workspace
+    if (!workspace) return
+    try {
+      const draft = await this.metadata.getRecoveryDraft(workspace.id, snapshot.path)
+      if (!draft) return
+      if ((await hashBytes(draft.markdownBytes)) === snapshot.contentHash) {
+        await this.metadata.discardRecoveryDraft(workspace.id, snapshot.path)
+      } else {
+        this.patch({ recoveryDraft: draft })
+      }
+    } catch (error) {
+      this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+    }
+  }
+
+  private async relocateEntry(kind: 'rename' | 'move', from: string, to: string): Promise<boolean> {
+    const workspace = this.state.workspace
+    if (!workspace) return false
+    const affectsActive = this.pathContains(from, this.state.activePath)
+    if (affectsActive && !(await this.coordinator.flush(kind))) return false
+    try {
+      this.mutationInProgress = true
+      if (kind === 'rename') await this.filesystem.renameEntry(workspace.id, from, to)
+      else await this.filesystem.moveEntry(workspace.id, from, to)
+      try {
+        await this.metadata.moveDocumentState(workspace.id, from, to)
+      } catch (error) {
+        this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+      }
+      if (affectsActive && this.state.activePath) {
+        const path = `${to}${this.state.activePath.slice(from.length)}`
+        this.coordinator.updatePath(path)
+        if (this.snapshot) this.snapshot.path = path
+        this.patch({ activePath: path })
+      }
+      await this.refreshTree()
+      return true
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+      return false
+    } finally {
+      this.mutationInProgress = false
+    }
+  }
+
+  private async handleWorkspaceEvent(event: WorkspaceEvent): Promise<void> {
+    if (event.type === 'root-unavailable') {
+      this.patch({
+        screen: 'fatal-workspace-error',
+        error: {
+          code: event.reason === 'permission' ? 'PERMISSION_DENIED' : 'NOT_FOUND',
+          message: 'The writing folder is unavailable. Your open text is still in memory.',
+        },
+      })
+      return
+    }
+    if (
+      !this.mutationInProgress &&
+      event.type === 'content-changed' &&
+      event.path === this.state.activePath
+    ) {
+      try {
+        const reconciliation = await this.coordinator.reconcileExternalChange()
+        if (reconciliation.kind === 'reload') {
+          await this.loadSnapshot(reconciliation.snapshot, false)
+          this.patch({ externalReloaded: true })
+        }
+      } catch (error) {
+        this.patch({ error: normalizeAppError(error) })
+      }
+    }
+    if (!this.scanQueued) {
+      this.scanQueued = true
+      queueMicrotask(() => {
+        this.scanQueued = false
+        void this.refreshTree()
+      })
+    }
+  }
+
+  private pathContains(parent: string, child?: string): boolean {
+    return child === parent || Boolean(child?.startsWith(`${parent}/`))
+  }
+
+  private patch(patch: Partial<ApplicationState>): void {
+    this.state = { ...this.state, ...patch }
+    this.listeners.forEach((listener) => listener(this.current))
+  }
+}

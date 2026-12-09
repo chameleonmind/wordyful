@@ -1,0 +1,3 @@
+---
+name: no closing delimiter
+

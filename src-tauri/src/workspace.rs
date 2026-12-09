@@ -1,0 +1,803 @@
+use crate::error::{io_error, AppError, ErrorCode};
+use crate::filesystem_safety::{
+    conditional_atomic_replace, read_markdown, AtomicWriteRequest as SafeWriteRequest, NoFaults,
+};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+use tauri::{AppHandle, Emitter, State, Window};
+use unicode_normalization::UnicodeNormalization;
+use uuid::Uuid;
+
+#[cfg(not(unix))]
+use std::time::UNIX_EPOCH;
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+struct WorkspaceSession {
+    root: PathBuf,
+    window_label: String,
+    watcher: Option<RecommendedWatcher>,
+    generation: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+pub struct WorkspaceManager {
+    sessions: Mutex<HashMap<String, WorkspaceSession>>,
+}
+
+impl WorkspaceManager {
+    pub fn root(&self, workspace_id: &str) -> Result<PathBuf, AppError> {
+        let sessions = self.sessions.lock().map_err(|_| {
+            AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable.")
+        })?;
+        sessions
+            .get(workspace_id)
+            .map(|session| session.root.clone())
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidPath,
+                    "The workspace session is no longer valid.",
+                )
+            })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDescriptor {
+    pub id: String,
+    pub display_name: String,
+    pub display_path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeEntry {
+    pub path: String,
+    pub kind: String,
+    pub name: String,
+    pub parent_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeSnapshot {
+    pub generation: u64,
+    pub entries: Vec<TreeEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSnapshot {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub modified_ns: String,
+    pub size_bytes: u64,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtomicWriteDto {
+    pub workspace_id: String,
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub expected_hash: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSaveResult {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<FileSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum WorkspaceEvent {
+    RescanRequired,
+    RootUnavailable {
+        reason: String,
+    },
+    ContentChanged {
+        path: String,
+        #[serde(rename = "modifiedNs")]
+        modified_ns: String,
+        #[serde(rename = "sizeBytes")]
+        size_bytes: u64,
+    },
+}
+
+#[tauri::command]
+pub fn register_workspace(
+    app: AppHandle,
+    window: Window,
+    manager: State<'_, WorkspaceManager>,
+    path: String,
+) -> Result<WorkspaceDescriptor, AppError> {
+    let root =
+        fs::canonicalize(&path).map_err(|error| io_error(error, &path, ErrorCode::InvalidPath))?;
+    let metadata =
+        fs::metadata(&root).map_err(|error| io_error(error, &path, ErrorCode::InvalidPath))?;
+    if !metadata.is_dir() {
+        return Err(AppError::new(
+            ErrorCode::InvalidPath,
+            "Choose a folder to open as a workspace.",
+        ));
+    }
+    let mut sessions = manager
+        .sessions
+        .lock()
+        .map_err(|_| AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable."))?;
+    if let Some(existing) = sessions
+        .values()
+        .find(|session| session.window_label == window.label())
+    {
+        if existing.root != root {
+            return Err(AppError::new(
+                ErrorCode::InvalidPath,
+                "Open another folder in a new Wordyful window.",
+            ));
+        }
+    }
+    let id = Uuid::new_v4().to_string();
+    let display_name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Workspace")
+        .to_owned();
+    sessions.insert(
+        id.clone(),
+        WorkspaceSession {
+            root: root.clone(),
+            window_label: window.label().to_owned(),
+            watcher: None,
+            generation: Arc::new(AtomicU64::new(1)),
+        },
+    );
+    let descriptor = WorkspaceDescriptor {
+        id,
+        display_name,
+        display_path: root.to_string_lossy().into_owned(),
+    };
+    cleanup_stale_temps(&root);
+    let _ = crate::metadata::record_recent(&app, &root, &descriptor.display_name);
+    Ok(descriptor)
+}
+
+#[tauri::command]
+pub fn scan_workspace(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+) -> Result<TreeSnapshot, AppError> {
+    let (root, generation) = {
+        let sessions = manager.sessions.lock().map_err(|_| {
+            AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable.")
+        })?;
+        let session = sessions.get(&workspace_id).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidPath,
+                "The workspace session is no longer valid.",
+            )
+        })?;
+        (
+            session.root.clone(),
+            session.generation.load(Ordering::Relaxed),
+        )
+    };
+    let mut entries = Vec::new();
+    scan_directory(&root, &root, &mut entries)?;
+    entries.sort_by(|left, right| {
+        left.parent_path
+            .cmp(&right.parent_path)
+            .then_with(|| right.kind.cmp(&left.kind))
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(TreeSnapshot {
+        generation,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub fn read_document(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<FileSnapshot, AppError> {
+    let root = manager.root(&workspace_id)?;
+    let absolute = resolve_existing(&root, &path, true)?;
+    snapshot(&path, &absolute)
+}
+
+#[tauri::command]
+pub fn create_document(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<FileSnapshot, AppError> {
+    if !is_markdown(Path::new(&path)) {
+        return Err(AppError::new(
+            ErrorCode::InvalidPath,
+            "Documents must use the .md extension.",
+        )
+        .path(path));
+    }
+    let root = manager.root(&workspace_id)?;
+    let absolute = resolve_destination(&root, &path)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&absolute)
+        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?
+        .sync_all()
+        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+    snapshot(&path, &absolute)
+}
+
+#[tauri::command]
+pub fn create_directory(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let absolute = resolve_destination(&root, &path)?;
+    fs::create_dir(&absolute).map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))
+}
+
+#[tauri::command]
+pub fn rename_entry(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    from: String,
+    to: String,
+) -> Result<(), AppError> {
+    move_entry(manager, workspace_id, from, to)
+}
+
+#[tauri::command]
+pub fn move_entry(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    from: String,
+    to: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let source = resolve_existing(&root, &from, false)?;
+    let destination = resolve_destination(&root, &to)?;
+    if destination.starts_with(&source) {
+        return Err(AppError::new(
+            ErrorCode::InvalidPath,
+            "A folder cannot be moved inside itself.",
+        )
+        .path(to));
+    }
+    fs::rename(source, destination).map_err(|error| io_error(error, &from, ErrorCode::WriteFailed))
+}
+
+#[tauri::command]
+pub fn trash_entry(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let absolute = resolve_existing(&root, &path, false)?;
+    trash::delete(&absolute).map_err(|error| {
+        AppError::from_code(ErrorCode::PlatformUnavailable)
+            .path(path)
+            .detail(error.to_string())
+    })
+}
+
+#[tauri::command]
+pub fn atomic_write(
+    manager: State<'_, WorkspaceManager>,
+    request: AtomicWriteDto,
+) -> Result<FileSnapshot, AppError> {
+    let root = manager.root(&request.workspace_id)?;
+    let absolute = resolve_existing(&root, &request.path, true)?;
+    let current = read_markdown(&absolute).map_err(AppError::from)?;
+    if current.hash.to_string() != request.expected_hash {
+        return Err(AppError::from_code(ErrorCode::ExternalConflict).path(request.path));
+    }
+    conditional_atomic_replace(
+        SafeWriteRequest {
+            path: &absolute,
+            expected_hash: current.hash,
+            bytes: &request.bytes,
+            revision: request.revision,
+        },
+        &mut NoFaults,
+    )
+    .map_err(AppError::from)?;
+    snapshot(&request.path, &absolute)
+}
+
+#[tauri::command]
+pub fn save_copy(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+    bytes: Vec<u8>,
+) -> Result<ExternalSaveResult, AppError> {
+    let root = manager.root(&workspace_id)?;
+    let destination = PathBuf::from(&path);
+    if !is_markdown(&destination) {
+        return Err(AppError::new(
+            ErrorCode::InvalidPath,
+            "Copies must use the .md extension.",
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&destination)
+        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+    let canonical_parent = destination
+        .parent()
+        .and_then(|parent| fs::canonicalize(parent).ok());
+    if canonical_parent
+        .as_ref()
+        .is_some_and(|parent| parent.starts_with(&root))
+    {
+        let canonical = fs::canonicalize(&destination)
+            .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+        let relative = canonical.strip_prefix(&root).map_err(|_| {
+            AppError::new(ErrorCode::InvalidPath, "The copy is outside the workspace.")
+        })?;
+        let relative = transport_path(relative)?;
+        return Ok(ExternalSaveResult {
+            kind: "workspace".into(),
+            snapshot: Some(snapshot(&relative, &canonical)?),
+            display_path: None,
+        });
+    }
+    Ok(ExternalSaveResult {
+        kind: "external".into(),
+        snapshot: None,
+        display_path: Some(path),
+    })
+}
+
+#[tauri::command]
+pub fn watch_workspace(
+    app: AppHandle,
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+) -> Result<(), AppError> {
+    let mut sessions = manager
+        .sessions
+        .lock()
+        .map_err(|_| AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable."))?;
+    let session = sessions.get_mut(&workspace_id).ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidPath,
+            "The workspace session is no longer valid.",
+        )
+    })?;
+    if session.watcher.is_some() {
+        return Ok(());
+    }
+    let root = session.root.clone();
+    let event_root = root.clone();
+    let label = session.window_label.clone();
+    let event_workspace_id = workspace_id.clone();
+    let event_app = app.clone();
+    let generation = Arc::clone(&session.generation);
+    let mut watcher =
+        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
+            Ok(event) => {
+                generation.fetch_add(1, Ordering::Relaxed);
+                for changed in &event.paths {
+                    if let Ok(relative) = changed.strip_prefix(&event_root) {
+                        if ignored_path(relative) {
+                            continue;
+                        }
+                        if is_markdown(relative) {
+                            let (modified_ns, size_bytes) = fs::metadata(changed)
+                                .map(|metadata| (modified_ns(&metadata), metadata.len()))
+                                .unwrap_or_else(|_| ("0".into(), 0));
+                            let _ = event_app.emit_to(
+                                &label,
+                                "workspace-event",
+                                serde_json::json!({
+                                    "workspaceId": event_workspace_id,
+                                    "event": WorkspaceEvent::ContentChanged {
+                                        path: transport_path(relative).unwrap_or_default(),
+                                        modified_ns,
+                                        size_bytes,
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                }
+                let _ = event_app.emit_to(
+                    &label,
+                    "workspace-event",
+                    serde_json::json!({
+                        "workspaceId": event_workspace_id,
+                        "event": WorkspaceEvent::RescanRequired,
+                    }),
+                );
+            }
+            Err(error) => {
+                let _ = event_app.emit_to(
+                    &label,
+                    "workspace-event",
+                    serde_json::json!({
+                        "workspaceId": event_workspace_id,
+                        "event": WorkspaceEvent::RootUnavailable { reason: "watcher-error".into() },
+                        "detail": error.to_string(),
+                    }),
+                );
+            }
+        })
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::PlatformUnavailable,
+                "The workspace could not be watched.",
+            )
+            .detail(error.to_string())
+        })?;
+    watcher
+        .watch(&root, RecursiveMode::Recursive)
+        .map_err(|error| {
+            AppError::new(
+                ErrorCode::PlatformUnavailable,
+                "The workspace could not be watched.",
+            )
+            .detail(error.to_string())
+        })?;
+    session.watcher = Some(watcher);
+    Ok(())
+}
+
+fn scan_directory(
+    root: &Path,
+    directory: &Path,
+    entries: &mut Vec<TreeEntry>,
+) -> Result<(), AppError> {
+    let children = fs::read_dir(directory)
+        .map_err(|error| io_error(error, &directory.to_string_lossy(), ErrorCode::WriteFailed))?;
+    for child in children {
+        let child = child.map_err(|error| io_error(error, "", ErrorCode::WriteFailed))?;
+        let name = child.file_name();
+        let name_string = name.to_string_lossy().into_owned();
+        if name_string.starts_with('.') || name_string == ".wordyful" {
+            continue;
+        }
+        let file_type = child
+            .file_type()
+            .map_err(|error| io_error(error, &name_string, ErrorCode::WriteFailed))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let relative = child
+            .path()
+            .strip_prefix(root)
+            .map_err(|_| {
+                AppError::new(
+                    ErrorCode::InvalidPath,
+                    "A scanned path escaped the workspace.",
+                )
+            })?
+            .to_path_buf();
+        let relative_string = transport_path(&relative)?;
+        let parent_path = relative.parent().and_then(|parent| {
+            if parent.as_os_str().is_empty() {
+                None
+            } else {
+                transport_path(parent).ok()
+            }
+        });
+        if file_type.is_dir() {
+            entries.push(TreeEntry {
+                path: relative_string,
+                kind: "directory".into(),
+                name: name_string,
+                parent_path,
+            });
+            scan_directory(root, &child.path(), entries)?;
+        } else if file_type.is_file() && is_markdown(&child.path()) {
+            entries.push(TreeEntry {
+                path: relative_string,
+                kind: "document".into(),
+                name: name_string,
+                parent_path,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_stale_temps(directory: &Path) {
+    let Ok(children) = fs::read_dir(directory) else {
+        return;
+    };
+    for child in children.flatten() {
+        let Ok(file_type) = child.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = child.file_name();
+        let name = name.to_string_lossy();
+        if file_type.is_file() && name.starts_with(".wordyful-write-") && name.ends_with(".tmp") {
+            let _ = fs::remove_file(child.path());
+        } else if file_type.is_dir() && !name.starts_with('.') {
+            cleanup_stale_temps(&child.path());
+        }
+    }
+}
+
+fn validate_relative(path: &str) -> Result<Vec<String>, AppError> {
+    let candidate = Path::new(path);
+    if path.is_empty() || candidate.is_absolute() || path.contains('\\') || path.contains('\0') {
+        return Err(AppError::from_code(ErrorCode::InvalidPath).path(path));
+    }
+    let mut parts = Vec::new();
+    for component in candidate.components() {
+        let Component::Normal(value) = component else {
+            return Err(AppError::from_code(ErrorCode::InvalidPath).path(path));
+        };
+        let value = value
+            .to_str()
+            .ok_or_else(|| AppError::from_code(ErrorCode::InvalidPath).path(path))?;
+        if value.is_empty()
+            || value == "."
+            || value == ".."
+            || value.chars().any(char::is_control)
+            || value == ".wordyful"
+        {
+            return Err(AppError::from_code(ErrorCode::InvalidPath).path(path));
+        }
+        parts.push(value.to_owned());
+    }
+    if parts.is_empty() {
+        return Err(AppError::from_code(ErrorCode::InvalidPath).path(path));
+    }
+    Ok(parts)
+}
+
+fn resolve_existing(
+    root: &Path,
+    relative: &str,
+    require_document: bool,
+) -> Result<PathBuf, AppError> {
+    let parts = validate_relative(relative)?;
+    let mut current = root.to_path_buf();
+    for part in parts {
+        current.push(part);
+        let metadata = fs::symlink_metadata(&current)
+            .map_err(|error| io_error(error, relative, ErrorCode::InvalidPath))?;
+        if metadata.file_type().is_symlink() {
+            return Err(
+                AppError::new(ErrorCode::InvalidPath, "Symbolic links cannot be opened.")
+                    .path(relative),
+            );
+        }
+    }
+    let canonical = fs::canonicalize(&current)
+        .map_err(|error| io_error(error, relative, ErrorCode::InvalidPath))?;
+    if !canonical.starts_with(root) {
+        return Err(AppError::from_code(ErrorCode::InvalidPath).path(relative));
+    }
+    if require_document && (!canonical.is_file() || !is_markdown(&canonical)) {
+        return Err(
+            AppError::new(ErrorCode::InvalidPath, "Choose a Markdown document.").path(relative),
+        );
+    }
+    Ok(canonical)
+}
+
+fn resolve_destination(root: &Path, relative: &str) -> Result<PathBuf, AppError> {
+    let parts = validate_relative(relative)?;
+    let final_name: String = parts
+        .last()
+        .expect("validated path has a final component")
+        .nfc()
+        .collect();
+    validate_portable_name(&final_name, relative)?;
+    let parent_relative = parts[..parts.len() - 1].join("/");
+    let parent = if parent_relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        resolve_existing(root, &parent_relative, false)?
+    };
+    if !parent.is_dir() {
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "The destination folder no longer exists.",
+        )
+        .path(relative));
+    }
+    let destination = parent.join(final_name);
+    if destination.exists() {
+        return Err(AppError::from_code(ErrorCode::AlreadyExists).path(relative));
+    }
+    Ok(destination)
+}
+
+fn validate_portable_name(name: &str, path: &str) -> Result<(), AppError> {
+    let normalized: String = name.nfc().collect();
+    let stem = normalized
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if normalized.ends_with([' ', '.'])
+        || normalized
+            .chars()
+            .any(|character| character.is_control() || "/\\:*?\"<>|".contains(character))
+        || reserved.contains(&stem.as_str())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidPath,
+            "Choose a portable file or folder name.",
+        )
+        .path(path));
+    }
+    Ok(())
+}
+
+fn snapshot(relative: &str, absolute: &Path) -> Result<FileSnapshot, AppError> {
+    let safe = read_markdown(absolute).map_err(AppError::from)?;
+    let metadata = fs::metadata(absolute)
+        .map_err(|error| io_error(error, relative, ErrorCode::WriteFailed))?;
+    Ok(FileSnapshot {
+        path: relative.into(),
+        bytes: safe.bytes,
+        modified_ns: modified_ns(&metadata),
+        size_bytes: metadata.len(),
+        content_hash: safe.hash.to_string(),
+    })
+}
+
+#[cfg(unix)]
+fn modified_ns(metadata: &fs::Metadata) -> String {
+    (i128::from(metadata.mtime()) * 1_000_000_000_i128 + i128::from(metadata.mtime_nsec()))
+        .to_string()
+}
+
+#[cfg(not(unix))]
+fn modified_ns(metadata: &fs::Metadata) -> String {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().to_string())
+        .unwrap_or_else(|| "0".into())
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+fn ignored_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        component.as_os_str().to_string_lossy().starts_with('.')
+            || component.as_os_str() == ".wordyful"
+    })
+}
+
+fn transport_path(path: &Path) -> Result<String, AppError> {
+    let parts: Result<Vec<_>, _> = path
+        .components()
+        .map(|component| match component {
+            Component::Normal(value) => value.to_str().map(ToOwned::to_owned).ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidPath,
+                    "A filename could not be represented safely.",
+                )
+            }),
+            _ => Err(AppError::from_code(ErrorCode::InvalidPath)),
+        })
+        .collect();
+    Ok(parts?.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths_reject_traversal_controls_and_metadata_directory() {
+        for path in [
+            "",
+            "/tmp/outside.md",
+            "../outside.md",
+            "A/../outside.md",
+            ".wordyful/workspace.db",
+            "bad\0name.md",
+        ] {
+            assert!(validate_relative(path).is_err(), "{path} must be rejected");
+        }
+        assert_eq!(
+            validate_relative("Parts/Chapter.md").unwrap(),
+            ["Parts", "Chapter.md"]
+        );
+    }
+
+    #[test]
+    fn destinations_are_exclusive_portable_and_nfc_normalized() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("Parts")).unwrap();
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        let decomposed = "Parts/Cafe\u{301}.md";
+        let destination = resolve_destination(&canonical_root, decomposed).unwrap();
+        assert_eq!(destination.file_name().unwrap(), "Café.md");
+        assert!(resolve_destination(&canonical_root, "CON.md").is_err());
+        assert!(resolve_destination(&canonical_root, "bad:name.md").is_err());
+        fs::write(root.path().join("exists.md"), b"").unwrap();
+        assert_eq!(
+            resolve_destination(&canonical_root, "exists.md")
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyExists
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_resolution_rejects_a_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.md"), b"secret").unwrap();
+        symlink(outside.path(), root.path().join("linked")).unwrap();
+        assert_eq!(
+            resolve_existing(root.path(), "linked/secret.md", true)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidPath
+        );
+    }
+
+    #[test]
+    fn scanning_keeps_markdown_and_empty_folders_only() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("Empty")).unwrap();
+        fs::create_dir(root.path().join(".hidden")).unwrap();
+        fs::create_dir(root.path().join(".wordyful")).unwrap();
+        fs::write(root.path().join("Draft.MD"), b"draft").unwrap();
+        fs::write(root.path().join("notes.txt"), b"notes").unwrap();
+        fs::write(root.path().join(".hidden.md"), b"hidden").unwrap();
+        let mut entries = Vec::new();
+        scan_directory(root.path(), root.path(), &mut entries).unwrap();
+        let paths: Vec<_> = entries.into_iter().map(|entry| entry.path).collect();
+        assert!(paths.contains(&"Empty".into()));
+        assert!(paths.contains(&"Draft.MD".into()));
+        assert!(!paths.iter().any(|path| path.contains("hidden")
+            || path.contains("wordyful")
+            || path.ends_with(".txt")));
+    }
+}

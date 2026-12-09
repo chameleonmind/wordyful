@@ -1,0 +1,739 @@
+use crate::error::{AppError, ErrorCode};
+use crate::workspace::WorkspaceManager;
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+use tauri::{AppHandle, Manager, State};
+
+const SCHEMA_VERSION: i64 = 1;
+
+const WORKSPACE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version       INTEGER PRIMARY KEY,
+  applied_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspace_state (
+  singleton             INTEGER PRIMARY KEY CHECK (singleton = 1),
+  last_document_path    TEXT,
+  typewriter_enabled    INTEGER NOT NULL DEFAULT 0 CHECK (typewriter_enabled IN (0, 1)),
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS documents (
+  path                  TEXT PRIMARY KEY,
+  cursor_anchor         INTEGER NOT NULL DEFAULT 0 CHECK (cursor_anchor >= 0),
+  cursor_head           INTEGER NOT NULL DEFAULT 0 CHECK (cursor_head >= 0),
+  scroll_top            REAL NOT NULL DEFAULT 0 CHECK (scroll_top >= 0),
+  word_count            INTEGER NOT NULL DEFAULT 0 CHECK (word_count >= 0),
+  reading_time_minutes  INTEGER NOT NULL DEFAULT 0 CHECK (reading_time_minutes >= 0),
+  last_known_hash       TEXT NOT NULL,
+  last_modified_ns      TEXT NOT NULL,
+  size_bytes            INTEGER NOT NULL CHECK (size_bytes >= 0),
+  last_opened_at        TEXT NOT NULL,
+  updated_at             TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recovery_drafts (
+  path           TEXT PRIMARY KEY,
+  base_hash      TEXT NOT NULL,
+  markdown_bytes BLOB NOT NULL,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+"#;
+
+const GLOBAL_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version       INTEGER PRIMARY KEY,
+  applied_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recent_workspaces (
+  canonical_path TEXT PRIMARY KEY,
+  bookmark       BLOB,
+  display_name   TEXT NOT NULL,
+  last_opened_at TEXT NOT NULL
+);
+"#;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceStateDto {
+    pub last_document_path: Option<String>,
+    pub typewriter_enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentMetadataDto {
+    pub path: String,
+    pub cursor_anchor: u64,
+    pub cursor_head: u64,
+    pub scroll_top: f64,
+    pub word_count: u64,
+    pub reading_time_minutes: u64,
+    pub last_known_hash: String,
+    pub last_modified_ns: String,
+    pub size_bytes: u64,
+    pub last_opened_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryDraftDto {
+    pub path: String,
+    pub base_hash: String,
+    pub markdown_bytes: Vec<u8>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentWorkspaceDto {
+    pub canonical_path: String,
+    pub display_name: String,
+    pub last_opened_at: String,
+    pub available: bool,
+}
+
+#[tauri::command]
+pub fn migrate_metadata(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    migrate_workspace(&root)
+}
+
+#[tauri::command]
+pub fn get_workspace_state(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+) -> Result<WorkspaceStateDto, AppError> {
+    let root = manager.root(&workspace_id)?;
+    let connection = open_workspace(&root)?;
+    connection
+        .query_row(
+            "SELECT last_document_path, typewriter_enabled FROM workspace_state WHERE singleton = 1",
+            [],
+            |row| {
+                Ok(WorkspaceStateDto {
+                    last_document_path: row.get(0)?,
+                    typewriter_enabled: row.get::<_, i64>(1)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map(|state| state.unwrap_or_default())
+        .map_err(database_error)
+}
+
+#[tauri::command]
+pub fn set_workspace_state(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    patch: WorkspaceStateDto,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let connection = open_workspace(&root)?;
+    let now = now();
+    connection
+        .execute(
+            "INSERT INTO workspace_state(singleton, last_document_path, typewriter_enabled, created_at, updated_at)
+             VALUES(1, ?1, ?2, ?3, ?3)
+             ON CONFLICT(singleton) DO UPDATE SET
+               last_document_path = excluded.last_document_path,
+               typewriter_enabled = excluded.typewriter_enabled,
+               updated_at = excluded.updated_at",
+            params![patch.last_document_path, i64::from(patch.typewriter_enabled), now],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+#[tauri::command]
+pub fn get_document_state(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<Option<DocumentMetadataDto>, AppError> {
+    let root = manager.root(&workspace_id)?;
+    let connection = open_workspace(&root)?;
+    connection
+        .query_row(
+            "SELECT path, cursor_anchor, cursor_head, scroll_top, word_count,
+                    reading_time_minutes, last_known_hash, last_modified_ns,
+                    size_bytes, last_opened_at, updated_at
+             FROM documents WHERE path = ?1",
+            [path],
+            document_from_row,
+        )
+        .optional()
+        .map_err(database_error)
+}
+
+#[tauri::command]
+pub fn upsert_document_state(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    state: DocumentMetadataDto,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let connection = open_workspace(&root)?;
+    upsert_document(&connection, &state)
+}
+
+#[tauri::command]
+pub fn commit_successful_save(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    state: DocumentMetadataDto,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let mut connection = open_workspace(&root)?;
+    let transaction = connection.transaction().map_err(database_error)?;
+    upsert_document(&transaction, &state)?;
+    transaction
+        .execute("DELETE FROM recovery_drafts WHERE path = ?1", [&state.path])
+        .map_err(database_error)?;
+    transaction.commit().map_err(database_error)
+}
+
+#[tauri::command]
+pub fn get_recovery_draft(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<Option<RecoveryDraftDto>, AppError> {
+    let root = manager.root(&workspace_id)?;
+    let connection = open_workspace(&root)?;
+    connection
+        .query_row(
+            "SELECT path, base_hash, markdown_bytes, created_at, updated_at
+             FROM recovery_drafts WHERE path = ?1",
+            [path],
+            |row| {
+                Ok(RecoveryDraftDto {
+                    path: row.get(0)?,
+                    base_hash: row.get(1)?,
+                    markdown_bytes: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(database_error)
+}
+
+#[tauri::command]
+pub fn upsert_recovery_draft(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    draft: RecoveryDraftDto,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let connection = open_workspace(&root)?;
+    connection
+        .execute(
+            "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET
+               base_hash = excluded.base_hash,
+               markdown_bytes = excluded.markdown_bytes,
+               updated_at = excluded.updated_at",
+            params![
+                draft.path,
+                draft.base_hash,
+                draft.markdown_bytes,
+                draft.created_at,
+                draft.updated_at
+            ],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+#[tauri::command]
+pub fn discard_recovery_draft(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let connection = open_workspace(&root)?;
+    connection
+        .execute("DELETE FROM recovery_drafts WHERE path = ?1", [path])
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+#[tauri::command]
+pub fn move_document_state(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    from: String,
+    to: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let mut connection = open_workspace(&root)?;
+    let transaction = connection.transaction().map_err(database_error)?;
+    move_paths(&transaction, "documents", &from, &to)?;
+    move_paths(&transaction, "recovery_drafts", &from, &to)?;
+    transaction.commit().map_err(database_error)
+}
+
+#[tauri::command]
+pub fn delete_entry_state(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    let mut connection = open_workspace(&root)?;
+    let transaction = connection.transaction().map_err(database_error)?;
+    delete_paths(&transaction, "documents", &path)?;
+    delete_paths(&transaction, "recovery_drafts", &path)?;
+    transaction.commit().map_err(database_error)
+}
+
+#[tauri::command]
+pub fn list_recent_workspaces(app: AppHandle) -> Result<Vec<RecentWorkspaceDto>, AppError> {
+    let connection = open_global(&app)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT canonical_path, display_name, last_opened_at
+             FROM recent_workspaces ORDER BY last_opened_at DESC LIMIT 10",
+        )
+        .map_err(database_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            let canonical_path: String = row.get(0)?;
+            Ok(RecentWorkspaceDto {
+                available: Path::new(&canonical_path).is_dir(),
+                canonical_path,
+                display_name: row.get(1)?,
+                last_opened_at: row.get(2)?,
+            })
+        })
+        .map_err(database_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+}
+
+#[tauri::command]
+pub fn forget_recent_workspace(app: AppHandle, path: String) -> Result<(), AppError> {
+    let connection = open_global(&app)?;
+    connection
+        .execute(
+            "DELETE FROM recent_workspaces WHERE canonical_path = ?1",
+            [path],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+pub fn record_recent(app: &AppHandle, root: &Path, display_name: &str) -> Result<(), AppError> {
+    let mut connection = open_global(app)?;
+    let transaction = connection.transaction().map_err(database_error)?;
+    transaction
+        .execute(
+            "INSERT INTO recent_workspaces(canonical_path, bookmark, display_name, last_opened_at)
+             VALUES(?1, NULL, ?2, ?3)
+             ON CONFLICT(canonical_path) DO UPDATE SET
+               display_name = excluded.display_name,
+               last_opened_at = excluded.last_opened_at",
+            params![root.to_string_lossy(), display_name, now()],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM recent_workspaces WHERE canonical_path NOT IN (
+               SELECT canonical_path FROM recent_workspaces ORDER BY last_opened_at DESC LIMIT 10
+             )",
+            [],
+        )
+        .map_err(database_error)?;
+    transaction.commit().map_err(database_error)
+}
+
+fn migrate_workspace(root: &Path) -> Result<(), AppError> {
+    let metadata_directory = root.join(".wordyful");
+    fs::create_dir_all(&metadata_directory).map_err(|error| {
+        AppError::new(
+            ErrorCode::DatabaseFailed,
+            "Document metadata is unavailable.",
+        )
+        .detail(error.to_string())
+    })?;
+    let database = metadata_directory.join("workspace.db");
+    match migrate_database(&database, WORKSPACE_SCHEMA) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("newer schema")) =>
+        {
+            Err(error)
+        }
+        Err(first_error) => {
+            if database.exists() {
+                let invalid = metadata_directory.join(format!(
+                    "workspace.db.invalid-{}",
+                    Utc::now().format("%Y%m%dT%H%M%S%.fZ")
+                ));
+                fs::rename(&database, invalid).map_err(|rename_error| {
+                    AppError::new(ErrorCode::DatabaseFailed, "Metadata migration failed.").detail(
+                        format!(
+                            "{}; preserve failed: {}",
+                            first_error.detail.unwrap_or_default(),
+                            rename_error
+                        ),
+                    )
+                })?;
+            }
+            migrate_database(&database, WORKSPACE_SCHEMA)
+        }
+    }
+}
+
+fn migrate_database(path: &Path, schema: &str) -> Result<(), AppError> {
+    let mut connection = Connection::open(path).map_err(database_error)?;
+    configure(&connection)?;
+    let transaction = connection.transaction().map_err(database_error)?;
+    transaction.execute_batch(schema).map_err(database_error)?;
+    let version: Option<i64> = transaction
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .map_err(database_error)?;
+    if version.unwrap_or(0) > SCHEMA_VERSION {
+        return Err(AppError::new(
+            ErrorCode::DatabaseFailed,
+            "Metadata was created by a newer Wordyful version.",
+        )
+        .detail("newer schema"));
+    }
+    if version.unwrap_or(0) < SCHEMA_VERSION {
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, ?2)",
+                params![SCHEMA_VERSION, now()],
+            )
+            .map_err(database_error)?;
+    }
+    transaction.commit().map_err(database_error)
+}
+
+fn open_workspace(root: &Path) -> Result<Connection, AppError> {
+    migrate_workspace(root)?;
+    let connection =
+        Connection::open(root.join(".wordyful/workspace.db")).map_err(database_error)?;
+    configure(&connection)?;
+    Ok(connection)
+}
+
+fn open_global(app: &AppHandle) -> Result<Connection, AppError> {
+    let directory = app.path().app_data_dir().map_err(|error| {
+        AppError::new(
+            ErrorCode::DatabaseFailed,
+            "Recent workspaces are unavailable.",
+        )
+        .detail(error.to_string())
+    })?;
+    fs::create_dir_all(&directory).map_err(|error| {
+        AppError::new(
+            ErrorCode::DatabaseFailed,
+            "Recent workspaces are unavailable.",
+        )
+        .detail(error.to_string())
+    })?;
+    let path = directory.join("app.db");
+    migrate_database(&path, GLOBAL_SCHEMA)?;
+    let connection = Connection::open(path).map_err(database_error)?;
+    configure(&connection)?;
+    Ok(connection)
+}
+
+fn configure(connection: &Connection) -> Result<(), AppError> {
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;",
+        )
+        .map_err(database_error)
+}
+
+fn upsert_document(connection: &Connection, state: &DocumentMetadataDto) -> Result<(), AppError> {
+    connection
+        .execute(
+            "INSERT INTO documents(
+               path, cursor_anchor, cursor_head, scroll_top, word_count,
+               reading_time_minutes, last_known_hash, last_modified_ns,
+               size_bytes, last_opened_at, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(path) DO UPDATE SET
+               cursor_anchor = excluded.cursor_anchor,
+               cursor_head = excluded.cursor_head,
+               scroll_top = excluded.scroll_top,
+               word_count = excluded.word_count,
+               reading_time_minutes = excluded.reading_time_minutes,
+               last_known_hash = excluded.last_known_hash,
+               last_modified_ns = excluded.last_modified_ns,
+               size_bytes = excluded.size_bytes,
+               last_opened_at = excluded.last_opened_at,
+               updated_at = excluded.updated_at",
+            params![
+                state.path,
+                state.cursor_anchor,
+                state.cursor_head,
+                state.scroll_top,
+                state.word_count,
+                state.reading_time_minutes,
+                state.last_known_hash,
+                state.last_modified_ns,
+                state.size_bytes,
+                state.last_opened_at,
+                state.updated_at,
+            ],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentMetadataDto> {
+    Ok(DocumentMetadataDto {
+        path: row.get(0)?,
+        cursor_anchor: row.get(1)?,
+        cursor_head: row.get(2)?,
+        scroll_top: row.get(3)?,
+        word_count: row.get(4)?,
+        reading_time_minutes: row.get(5)?,
+        last_known_hash: row.get(6)?,
+        last_modified_ns: row.get(7)?,
+        size_bytes: row.get(8)?,
+        last_opened_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn move_paths(
+    transaction: &Transaction<'_>,
+    table: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), AppError> {
+    let sql = format!("SELECT path FROM {table}");
+    let paths: Vec<String> = transaction
+        .prepare(&sql)
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()
+        })
+        .map_err(database_error)?;
+    let update = format!("UPDATE {table} SET path = ?1 WHERE path = ?2");
+    for path in paths {
+        if path == from || path.starts_with(&format!("{from}/")) {
+            let next = format!("{to}{}", &path[from.len()..]);
+            transaction
+                .execute(&update, params![next, path])
+                .map_err(database_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_paths(transaction: &Transaction<'_>, table: &str, path: &str) -> Result<(), AppError> {
+    let sql = format!("SELECT path FROM {table}");
+    let paths: Vec<String> = transaction
+        .prepare(&sql)
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()
+        })
+        .map_err(database_error)?;
+    let delete = format!("DELETE FROM {table} WHERE path = ?1");
+    for candidate in paths {
+        if candidate == path || candidate.starts_with(&format!("{path}/")) {
+            transaction
+                .execute(&delete, [candidate])
+                .map_err(database_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn database_error(error: rusqlite::Error) -> AppError {
+    AppError::new(
+        ErrorCode::DatabaseFailed,
+        "Document metadata is temporarily unavailable.",
+    )
+    .detail(error.to_string())
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(path: &str) -> DocumentMetadataDto {
+        DocumentMetadataDto {
+            path: path.into(),
+            cursor_anchor: 4,
+            cursor_head: 4,
+            scroll_top: 12.5,
+            word_count: 40,
+            reading_time_minutes: 1,
+            last_known_hash: "a".repeat(64),
+            last_modified_ns: "10".into(),
+            size_bytes: 20,
+            last_opened_at: now(),
+            updated_at: now(),
+        }
+    }
+
+    #[test]
+    fn migration_creates_the_approved_schema_and_pragmas() {
+        let root = tempfile::tempdir().unwrap();
+        migrate_workspace(root.path()).unwrap();
+        let connection = open_workspace(root.path()).unwrap();
+        for table in [
+            "schema_migrations",
+            "workspace_state",
+            "documents",
+            "recovery_drafts",
+        ] {
+            let exists: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1);
+        }
+        assert_eq!(
+            connection
+                .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn successful_metadata_commit_removes_only_its_recovery_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        let draft = RecoveryDraftDto {
+            path: "Draft.md".into(),
+            base_hash: "b".repeat(64),
+            markdown_bytes: b"candidate".to_vec(),
+            created_at: now(),
+            updated_at: now(),
+        };
+        connection.execute(
+            "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![draft.path, draft.base_hash, draft.markdown_bytes, draft.created_at, draft.updated_at],
+        ).unwrap();
+        let transaction = connection.transaction().unwrap();
+        upsert_document(&transaction, &document("Draft.md")).unwrap();
+        transaction
+            .execute("DELETE FROM recovery_drafts WHERE path = ?1", ["Draft.md"])
+            .unwrap();
+        transaction.commit().unwrap();
+        let drafts: i64 = connection
+            .query_row("SELECT COUNT(*) FROM recovery_drafts", [], |row| row.get(0))
+            .unwrap();
+        let documents: i64 = connection
+            .query_row("SELECT COUNT(*) FROM documents", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((documents, drafts), (1, 0));
+    }
+
+    #[test]
+    fn corrupt_database_is_preserved_before_rebuild() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".wordyful")).unwrap();
+        fs::write(root.path().join(".wordyful/workspace.db"), b"not sqlite").unwrap();
+        migrate_workspace(root.path()).unwrap();
+        let preserved = fs::read_dir(root.path().join(".wordyful"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("workspace.db.invalid-")
+            });
+        assert!(preserved);
+        assert!(open_workspace(root.path()).is_ok());
+    }
+
+    #[test]
+    fn newer_schema_is_left_intact_and_opened_degraded() {
+        let root = tempfile::tempdir().unwrap();
+        let metadata_directory = root.path().join(".wordyful");
+        fs::create_dir(&metadata_directory).unwrap();
+        let database = metadata_directory.join("workspace.db");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations(version, applied_at) VALUES(999, 'future');
+                 CREATE TABLE future_data(value TEXT NOT NULL);
+                 INSERT INTO future_data(value) VALUES('keep me');",
+            )
+            .unwrap();
+        drop(connection);
+
+        let error = migrate_workspace(root.path()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::DatabaseFailed);
+        assert!(error.message.contains("newer Wordyful version"));
+        assert!(!fs::read_dir(&metadata_directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("workspace.db.invalid-")));
+
+        let connection = Connection::open(database).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT value FROM future_data", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "keep me"
+        );
+    }
+
+    #[test]
+    fn folder_move_updates_document_and_draft_paths_together() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        upsert_document(&connection, &document("Old/Draft.md")).unwrap();
+        connection.execute(
+            "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params!["Old/Draft.md", "b".repeat(64), b"candidate", now(), now()],
+        ).unwrap();
+        let transaction = connection.transaction().unwrap();
+        move_paths(&transaction, "documents", "Old", "New").unwrap();
+        move_paths(&transaction, "recovery_drafts", "Old", "New").unwrap();
+        transaction.commit().unwrap();
+        let document_path: String = connection
+            .query_row("SELECT path FROM documents", [], |row| row.get(0))
+            .unwrap();
+        let draft_path: String = connection
+            .query_row("SELECT path FROM recovery_drafts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            (document_path, draft_path),
+            ("New/Draft.md".into(), "New/Draft.md".into())
+        );
+    }
+}

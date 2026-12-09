@@ -1,0 +1,392 @@
+import { hashBytes, reassembleDocument } from '../domain/markdown'
+
+import type {
+  AppError,
+  DocumentMetadata,
+  EditableDocumentSession,
+  EditorPort,
+  FileSnapshot,
+  MetadataRepository,
+  RelativePath,
+  SaveState,
+  WorkspaceFilesystem,
+} from '../domain/contracts'
+import { normalizeAppError } from '../domain/contracts'
+
+export type FlushReason =
+  'autosave' | 'manual' | 'switch' | 'rename' | 'move' | 'trash' | 'blur' | 'close'
+
+export interface PersistenceViewState {
+  saveState: SaveState
+  metadataDegraded: boolean
+  error?: AppError
+}
+
+export type ReconcileResult =
+  | { kind: 'unchanged' | 'self-write' }
+  | { kind: 'reload'; snapshot: FileSnapshot }
+  | { kind: 'conflict'; snapshot?: FileSnapshot }
+
+interface TimerPort {
+  now(): number
+  set(callback: () => void, delay: number): unknown
+  clear(handle: unknown): void
+}
+
+interface CoordinatorOptions {
+  filesystem: WorkspaceFilesystem
+  metadata: MetadataRepository
+  editor: Pick<EditorPort, 'serialize' | 'getSelection'>
+  getScrollTop?: () => number
+  debounceMs?: number
+  timer?: TimerPort
+  onStateChange?: (state: PersistenceViewState) => void
+}
+
+const systemTimer: TimerPort = {
+  now: () => Date.now(),
+  set: (callback, delay) => window.setTimeout(callback, delay),
+  clear: (handle) => window.clearTimeout(handle as number),
+}
+
+export class PersistenceCoordinator {
+  private readonly filesystem: WorkspaceFilesystem
+  private readonly metadata: MetadataRepository
+  private readonly editor: Pick<EditorPort, 'serialize' | 'getSelection'>
+  private readonly getScrollTop: () => number
+  private readonly debounceMs: number
+  private readonly timer: TimerPort
+  private readonly onStateChange?: (state: PersistenceViewState) => void
+  private session?: EditableDocumentSession
+  private state: PersistenceViewState = { saveState: 'clean', metadataDegraded: false }
+  private timerHandle?: unknown
+  private deadline = 0
+  private inFlight?: Promise<boolean>
+  private pendingCandidateHash?: string
+  private disposed = false
+
+  constructor(options: CoordinatorOptions) {
+    this.filesystem = options.filesystem
+    this.metadata = options.metadata
+    this.editor = options.editor
+    this.getScrollTop = options.getScrollTop ?? (() => 0)
+    this.debounceMs = options.debounceMs ?? 750
+    this.timer = options.timer ?? systemTimer
+    this.onStateChange = options.onStateChange
+  }
+
+  get snapshot(): PersistenceViewState {
+    return { ...this.state }
+  }
+
+  get activePath(): RelativePath | undefined {
+    return this.session?.path
+  }
+
+  activate(session: EditableDocumentSession): void {
+    this.cancelTimer()
+    this.session = { ...session }
+    this.pendingCandidateHash = undefined
+    this.setState({ saveState: 'clean', error: undefined })
+  }
+
+  deactivate(): void {
+    this.cancelTimer()
+    this.session = undefined
+    this.pendingCandidateHash = undefined
+    this.setState({ saveState: 'clean', error: undefined })
+  }
+
+  updatePath(path: RelativePath): void {
+    if (this.session) this.session.path = path
+  }
+
+  documentChanged(revision: number): void {
+    if (!this.session || this.state.saveState === 'conflicted' || this.disposed) return
+    this.session.revision = revision
+    this.deadline = this.timer.now() + this.debounceMs
+    this.setState({ saveState: 'dirty', error: undefined })
+    this.schedule()
+  }
+
+  async flush(reason: FlushReason): Promise<boolean> {
+    if (!this.session || this.disposed) return true
+    this.cancelTimer()
+    if (this.state.saveState === 'conflicted') return false
+
+    if (this.inFlight) await this.inFlight
+    if (!this.session) return true
+    if (this.state.saveState === 'clean') {
+      if (reason === 'manual' && !(await this.verifyCleanSession())) return false
+      await this.persistMetadataOnly()
+      return true
+    }
+    return this.startSave()
+  }
+
+  async retry(): Promise<boolean> {
+    if (this.state.saveState !== 'failed') return false
+    return this.flush('manual')
+  }
+
+  async reconcileExternalChange(): Promise<ReconcileResult> {
+    const session = this.session
+    if (!session) return { kind: 'unchanged' }
+    let disk: FileSnapshot
+    try {
+      disk = await this.filesystem.readDocument(session.workspaceId, session.path)
+    } catch (error) {
+      const appError = normalizeAppError(error)
+      if (appError.code === 'NOT_FOUND') {
+        this.cancelTimer()
+        this.setState({ saveState: 'conflicted', error: appError })
+        return { kind: 'conflict' }
+      }
+      throw appError
+    }
+
+    if (disk.contentHash === session.baseSnapshot.contentHash) return { kind: 'unchanged' }
+    if (disk.contentHash === this.pendingCandidateHash) return { kind: 'self-write' }
+
+    if (this.state.saveState === 'clean') return { kind: 'reload', snapshot: disk }
+    this.cancelTimer()
+    this.setState({
+      saveState: 'conflicted',
+      error: {
+        code: 'EXTERNAL_CONFLICT',
+        message: 'This document changed outside Wordyful.',
+        path: session.path,
+      },
+    })
+    return { kind: 'conflict', snapshot: disk }
+  }
+
+  acceptExternalReload(
+    snapshot: FileSnapshot,
+    envelope: EditableDocumentSession['envelope'],
+  ): void {
+    if (!this.session) return
+    this.session.baseSnapshot = snapshot
+    this.session.envelope = envelope
+    this.pendingCandidateHash = undefined
+    this.setState({ saveState: 'clean', error: undefined })
+  }
+
+  async discardRecoveryDraft(): Promise<void> {
+    if (!this.session) return
+    try {
+      await this.metadata.discardRecoveryDraft(this.session.workspaceId, this.session.path)
+    } catch (error) {
+      this.markMetadataDegraded(error)
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.cancelTimer()
+  }
+
+  private schedule(): void {
+    this.cancelTimer()
+    const delay = Math.max(0, this.deadline - this.timer.now())
+    this.timerHandle = this.timer.set(() => {
+      this.timerHandle = undefined
+      if (this.inFlight) {
+        this.setState({ saveState: 'scheduled' })
+        return
+      }
+      this.setState({ saveState: 'scheduled' })
+      void this.startSave()
+    }, delay)
+  }
+
+  private async startSave(): Promise<boolean> {
+    if (this.inFlight) return this.inFlight
+    const session = this.session
+    if (!session || this.state.saveState === 'conflicted') return false
+    const serialized = this.editor.serialize()
+    if (!serialized.ok) return true
+    const revision = session.revision
+    const baseHash = session.baseSnapshot.contentHash
+    const bytes = reassembleDocument(serialized.markdown, session.envelope)
+    const candidateHash = await hashBytes(bytes)
+    this.pendingCandidateHash = candidateHash
+    this.setState({ saveState: 'saving', error: undefined })
+
+    this.inFlight = this.performSave(session, revision, baseHash, bytes, candidateHash)
+    const result = await this.inFlight
+    this.inFlight = undefined
+
+    if (
+      this.session === session &&
+      session.revision !== revision &&
+      this.snapshot.saveState !== 'conflicted'
+    ) {
+      this.setState({ saveState: 'dirty', error: undefined })
+      if (this.deadline <= this.timer.now()) void this.startSave()
+      else this.schedule()
+    }
+    return result
+  }
+
+  private async performSave(
+    session: EditableDocumentSession,
+    revision: number,
+    baseHash: string,
+    bytes: Uint8Array,
+    candidateHash: string,
+  ): Promise<boolean> {
+    const timestamp = new Date().toISOString()
+    try {
+      await this.metadata.upsertRecoveryDraft(session.workspaceId, {
+        path: session.path,
+        baseHash,
+        markdownBytes: bytes,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      })
+    } catch (error) {
+      this.markMetadataDegraded(error)
+    }
+
+    let snapshot: FileSnapshot
+    try {
+      snapshot = await this.filesystem.atomicWrite({
+        workspaceId: session.workspaceId,
+        path: session.path,
+        bytes,
+        expectedHash: baseHash,
+        revision,
+      })
+    } catch (error) {
+      const reconciled = await this.reconcileFailedWrite(session, baseHash, candidateHash, error)
+      if (!reconciled) return false
+      snapshot = reconciled
+    }
+
+    session.baseSnapshot = snapshot
+    const metadata = this.buildMetadata(snapshot)
+    try {
+      await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
+      if (this.state.metadataDegraded) this.setState({ metadataDegraded: false })
+    } catch (error) {
+      this.markMetadataDegraded(error)
+    }
+
+    if (session.revision === revision) {
+      this.pendingCandidateHash = undefined
+      this.setState({ saveState: 'clean', error: undefined })
+    }
+    return true
+  }
+
+  private async reconcileFailedWrite(
+    session: EditableDocumentSession,
+    baseHash: string,
+    candidateHash: string,
+    error: unknown,
+  ): Promise<FileSnapshot | null> {
+    const appError = normalizeAppError(error)
+    let disk: FileSnapshot | undefined
+    try {
+      disk = await this.filesystem.readDocument(session.workspaceId, session.path)
+    } catch (readError) {
+      const readAppError = normalizeAppError(readError)
+      if (readAppError.code !== 'NOT_FOUND') {
+        this.setState({ saveState: 'failed', error: appError })
+        return null
+      }
+    }
+    if (disk?.contentHash === candidateHash) return disk
+    if (disk?.contentHash === baseHash) {
+      this.setState({ saveState: 'failed', error: appError })
+      return null
+    }
+    this.cancelTimer()
+    this.setState({
+      saveState: 'conflicted',
+      error: {
+        code: 'EXTERNAL_CONFLICT',
+        message: 'The disk version changed before Wordyful could save.',
+        detail: appError.detail,
+        path: session.path,
+      },
+    })
+    return null
+  }
+
+  private async verifyCleanSession(): Promise<boolean> {
+    const session = this.session
+    if (!session) return true
+    try {
+      const disk = await this.filesystem.readDocument(session.workspaceId, session.path)
+      if (disk.contentHash === session.baseSnapshot.contentHash) {
+        this.setState({ saveState: 'clean', error: undefined })
+        return true
+      }
+      this.setState({
+        saveState: 'conflicted',
+        error: {
+          code: 'EXTERNAL_CONFLICT',
+          message: 'The disk version changed outside Wordyful.',
+          path: session.path,
+        },
+      })
+      return false
+    } catch (error) {
+      this.setState({ saveState: 'failed', error: normalizeAppError(error) })
+      return false
+    }
+  }
+
+  private buildMetadata(snapshot: FileSnapshot): DocumentMetadata {
+    const selection = this.editor.getSelection()
+    const serialized = this.editor.serialize()
+    const markdown = serialized.ok ? serialized.markdown : ''
+    const wordCount = [...markdown.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)].length
+    const now = new Date().toISOString()
+    return {
+      path: snapshot.path,
+      cursorAnchor: Math.max(0, selection.anchor),
+      cursorHead: Math.max(0, selection.head),
+      scrollTop: Math.max(0, this.getScrollTop()),
+      wordCount,
+      readingTimeMinutes: wordCount === 0 ? 0 : Math.ceil(wordCount / 200),
+      lastKnownHash: snapshot.contentHash,
+      lastModifiedNs: snapshot.modifiedNs,
+      sizeBytes: snapshot.sizeBytes,
+      lastOpenedAt: now,
+      updatedAt: now,
+    }
+  }
+
+  private async persistMetadataOnly(): Promise<void> {
+    const session = this.session
+    if (!session) return
+    try {
+      await this.metadata.commitSuccessfulSave(
+        session.workspaceId,
+        this.buildMetadata(session.baseSnapshot),
+      )
+      if (this.state.metadataDegraded) this.setState({ metadataDegraded: false, error: undefined })
+    } catch (error) {
+      this.markMetadataDegraded(error)
+    }
+  }
+
+  private markMetadataDegraded(error: unknown): void {
+    const appError = normalizeAppError(error, 'DATABASE_FAILED')
+    this.setState({ metadataDegraded: true, error: this.state.error ?? appError })
+  }
+
+  private setState(patch: Partial<PersistenceViewState>): void {
+    this.state = { ...this.state, ...patch }
+    this.onStateChange?.({ ...this.state })
+  }
+
+  private cancelTimer(): void {
+    if (this.timerHandle === undefined) return
+    this.timer.clear(this.timerHandle)
+    this.timerHandle = undefined
+  }
+}

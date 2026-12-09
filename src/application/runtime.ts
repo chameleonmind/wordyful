@@ -1,0 +1,55 @@
+import { BrowserWindowAdapter } from '../adapters/browser-window'
+import { InMemoryMetadataRepository } from '../adapters/in-memory/metadata'
+import { InMemoryWorkspaceFilesystem } from '../adapters/in-memory/workspace'
+import { TauriMetadataRepository } from '../adapters/tauri/metadata'
+import { TauriWindowAdapter } from '../adapters/tauri/window'
+import { TauriWorkspaceFilesystem } from '../adapters/tauri/workspace'
+import { sampleFixtures } from '../adapters/in-memory/fixtures'
+
+import type { MetadataRepository, WindowAdapter, WorkspaceFilesystem } from '../domain/contracts'
+
+export interface ApplicationRuntime {
+  filesystem: WorkspaceFilesystem
+  metadata: MetadataRepository
+  window: WindowAdapter
+  autoOpen: boolean
+}
+
+function fixtureBytes(id: string): Uint8Array {
+  return sampleFixtures.find((fixture) => fixture.id === id)?.bytes() ?? new Uint8Array()
+}
+
+export function createApplicationRuntime(): ApplicationRuntime {
+  const tauriInternals = (window as Window & { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__
+  if (tauriInternals && Object.keys(tauriInternals).length > 0) {
+    return {
+      filesystem: new TauriWorkspaceFilesystem(),
+      metadata: new TauriMetadataRepository(),
+      window: new TauriWindowAdapter(),
+      autoOpen: false,
+    }
+  }
+  return {
+    filesystem: new InMemoryWorkspaceFilesystem({
+      directories: ['Drafts', 'Research', 'Archive'],
+      documents: {
+        'Drafts/A portable chapter.md': fixtureBytes('supported'),
+        'Drafts/Long-form notes.md': fixtureBytes('typewriter'),
+        'Research/Project notes.md': fixtureBytes('frontmatter'),
+        'Research/Imported document.md': fixtureBytes('unsupported'),
+        'Archive/Early fragment.md': fixtureBytes('mixed-lines'),
+        'Archive/Recovered notes.md': fixtureBytes('invalid-utf8'),
+        'Archive/Full manuscript.md': fixtureBytes('large'),
+      },
+    }),
+    metadata: new InMemoryMetadataRepository({
+      workspaceId: 'memory-workspace',
+      state: {
+        lastDocumentPath: 'Drafts/A portable chapter.md',
+        typewriterEnabled: true,
+      },
+    }),
+    window: new BrowserWindowAdapter(),
+    autoOpen: true,
+  }
+}

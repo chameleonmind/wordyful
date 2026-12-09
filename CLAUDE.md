@@ -1,0 +1,67 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+Wordyful is a local-first desktop Markdown editor: Vue 3 + TypeScript frontend inside a Tauri 2 (Rust) shell. It presents Markdown as styled prose without visible syntax while keeping ordinary `.md` files as the canonical, portable document format. See `PRODUCT.md` for product intent and `docs/` for the full approved specification (architecture, workspaces, persistence, editor contract, etc. — `docs/README.md` is the index and states doc precedence order).
+
+## Commands
+
+```sh
+pnpm dev              # Vite dev server only (browser, in-memory adapters)
+pnpm dev:app          # Full Tauri app (tauri dev)
+pnpm build            # pnpm typecheck && vite build
+pnpm typecheck        # vue-tsc: app (tsconfig.json), tests + eslint config (tsconfig.test.json), tool configs (tsconfig.node.json)
+pnpm tauri build --debug --bundles app
+
+pnpm test             # vitest run (jsdom, tests/**/*.spec.ts, excludes tests/browser)
+pnpm test:watch       # vitest watch mode
+pnpm test:browser     # playwright, tests/browser/**, against pnpm dev on 127.0.0.1:1420
+
+pnpm lint             # oxlint --fix then eslint --fix --cache
+pnpm format           # prettier (src/, tests/, root *.ts; config in .prettierrc.json) + cargo fmt (rust)
+pnpm format:frontend
+pnpm format:rust
+```
+
+Run a single vitest file/test: `pnpm vitest run tests/persistence-coordinator.spec.ts -t "test name"`.
+Run a single playwright spec: `pnpm playwright test tests/browser/typewriter.spec.ts`.
+Rust tests: `cargo test --manifest-path src-tauri/Cargo.toml`.
+
+App code is typechecked with browser types only (`types: ["vite/client"]`); Node types are limited to tests and tool configs. `tests/fixtures/` is excluded from Prettier because the fixtures are byte-exact inputs.
+
+## Architecture
+
+Dependency direction is one-way and enforced by convention, not just folders:
+
+```
+Vue views -> application services -> domain types
+Milkdown adapter -> editor port ------^
+Tauri client adapters -> ports -------^
+Rust commands -> filesystem / SQLite / native platform
+```
+
+- `src/domain/contracts.ts` — all shared types and port interfaces (`WorkspaceFilesystem`, `MetadataRepository`, `WindowAdapter`, `EditorPort`, `AppError`, etc.). No behavior, just the contract. Read this file first to understand the system's vocabulary.
+- `src/domain/markdown.ts` — pure Markdown logic: envelope split (BOM, frontmatter, line endings), supported-subset validation and diagnostics, reassembly, and content hashing.
+- `src/application/` — workflow orchestration against the ports (e.g. `persistence-coordinator.ts` implements the 750ms debounced, conflict-aware, hash-verified autosave state machine; `workspace-controller.ts`, `runtime.ts`).
+- `src/adapters/tauri/` — real implementations backed by `@tauri-apps/*` IPC calls. **Only this layer (plus bootstrap) may import `@tauri-apps/*`.**
+- `src/adapters/in-memory/` — deterministic fakes of the same ports, used so application/domain logic and browser tests run without Tauri, a filesystem, or a real database.
+- `src/adapters/milkdown/` — the Milkdown implementation of `EditorPort` (`milkdown-adapter.ts`, `plugins.ts` for the schema/keymaps/safe paste, `typewriter.ts`). Milkdown/ProseMirror objects must never leak past `EditorPort` into application or IPC code.
+- `src/components/` — presentational Vue components (`WorkspaceNavigator`, dialogs, status); `App.vue` wires them to the `WorkspaceController`.
+- `src-tauri/src/` — Rust commands: `workspace.rs`, `metadata.rs`, `filesystem_safety.rs`, `error.rs` (`AppError` and the `ErrorCode` enum, tested against the TypeScript `AppErrorCode` union), plus `lib.rs`/`main.rs`. Rust owns canonical path resolution, containment checks, atomic writes, SQLite, and trash/watcher integration — the frontend never constructs privileged absolute paths.
+
+Key invariants (see `docs/04-system-architecture.md` for full requirement IDs like ARCH-001..009):
+
+- **Local-only**: no network requests, no remote editor assets, no telemetry.
+- **Canonical content is the `.md` file itself.** `.wordyful/workspace.db` (SQLite) holds only disposable state (cursor position, scroll, recovery drafts, word count) — its loss or corruption must never block recovering the real document.
+- **Conditional atomic writes**: every write carries an `expectedHash`; if disk content has since diverged, the write is rejected with `EXTERNAL_CONFLICT` rather than clobbering it. Timestamps are hints only; content hashes are the authority.
+- **Typed IPC**: commands use serializable request/response DTOs wrapped in a `Result<T, AppError>`-shaped pattern; errors normalize to one of the stable `AppErrorCode`s in `src/domain/contracts.ts`.
+- Components must not call `@tauri-apps/*` directly — go through the adapter/port.
+
+## Testing model
+
+- `tests/*.spec.ts` (vitest, jsdom) exercise domain/application logic against in-memory adapters — no Tauri, no real filesystem.
+- `tests/browser/*.spec.ts` (Playwright) drive the actual Vite-served app in a browser; same application workflows but through the real editor/DOM.
+- `tests/fixtures/markdown/` contains supported vs. unsupported Markdown construct fixtures used to validate the editor's safe-editing subset (unsupported syntax must be detected, not silently mangled).
+- `src-tauri/tests/filesystem_safety.rs` covers Rust-side path containment/atomic-write guarantees directly.

@@ -1,0 +1,286 @@
+import { hashBytes } from '../../domain/markdown'
+
+import type {
+  AtomicWriteRequest,
+  FileSnapshot,
+  RelativePath,
+  TreeEntry,
+  TreeSnapshot,
+  WorkspaceDescriptor,
+  WorkspaceEvent,
+  WorkspaceFilesystem,
+  WorkspaceId,
+} from '../../domain/contracts'
+
+interface MemoryDocument {
+  bytes: Uint8Array
+  modifiedNs: string
+}
+
+const cloneBytes = (bytes: Uint8Array) => bytes.slice()
+
+function appError(
+  code: 'INVALID_PATH' | 'NOT_FOUND' | 'ALREADY_EXISTS' | 'EXTERNAL_CONFLICT',
+  message: string,
+  path?: string,
+) {
+  return { code, message, path }
+}
+
+function normalizePath(path: string): RelativePath {
+  if (
+    !path ||
+    path.startsWith('/') ||
+    path.includes('\\') ||
+    path.split('/').some((part) => !part || part === '.' || part === '..' || part.startsWith('.'))
+  )
+    throw appError('INVALID_PATH', 'Choose a valid path inside the workspace.', path)
+  return path
+}
+
+function parentPath(path: RelativePath): RelativePath | null {
+  const index = path.lastIndexOf('/')
+  return index === -1 ? null : path.slice(0, index)
+}
+
+function nameOf(path: RelativePath): string {
+  return path.slice(path.lastIndexOf('/') + 1)
+}
+
+export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
+  readonly descriptor: WorkspaceDescriptor
+  private readonly documents = new Map<RelativePath, MemoryDocument>()
+  private readonly directories = new Set<RelativePath>()
+  private readonly listeners = new Set<(event: WorkspaceEvent) => void>()
+  private generation = 1
+  private clock = 1
+
+  constructor(input?: {
+    id?: string
+    displayName?: string
+    displayPath?: string
+    documents?: Record<string, Uint8Array>
+    directories?: string[]
+  }) {
+    this.descriptor = {
+      id: input?.id ?? 'memory-workspace',
+      displayName: input?.displayName ?? 'Manuscript',
+      displayPath: input?.displayPath ?? '~/Documents/Manuscript',
+    }
+    for (const directory of input?.directories ?? []) this.directories.add(normalizePath(directory))
+    for (const [path, bytes] of Object.entries(input?.documents ?? {})) {
+      const normalized = normalizePath(path)
+      this.documents.set(normalized, { bytes: cloneBytes(bytes), modifiedNs: this.nextTimestamp() })
+      let parent = parentPath(normalized)
+      while (parent) {
+        this.directories.add(parent)
+        parent = parentPath(parent)
+      }
+    }
+  }
+
+  async openWorkspace(): Promise<WorkspaceDescriptor> {
+    return { ...this.descriptor }
+  }
+
+  async reopenWorkspace(): Promise<WorkspaceDescriptor> {
+    return { ...this.descriptor }
+  }
+
+  async scan(workspaceId: WorkspaceId): Promise<TreeSnapshot> {
+    this.assertWorkspace(workspaceId)
+    const entries: TreeEntry[] = [
+      ...[...this.directories].map((path): TreeEntry => ({
+        path,
+        kind: 'directory',
+        name: nameOf(path),
+        parentPath: parentPath(path),
+      })),
+      ...[...this.documents.keys()].map((path): TreeEntry => ({
+        path,
+        kind: 'document',
+        name: nameOf(path),
+        parentPath: parentPath(path),
+      })),
+    ]
+    entries.sort((left, right) => {
+      if (left.parentPath !== right.parentPath)
+        return (left.parentPath ?? '').localeCompare(right.parentPath ?? '')
+      if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1
+      return left.name.localeCompare(right.name, undefined, { sensitivity: 'base' })
+    })
+    return { generation: this.generation, entries }
+  }
+
+  async readDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
+    this.assertWorkspace(workspaceId)
+    const normalized = normalizePath(path)
+    const document = this.documents.get(normalized)
+    if (!document) throw appError('NOT_FOUND', 'The document no longer exists.', normalized)
+    return this.snapshot(normalized, document)
+  }
+
+  async createDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
+    this.assertWorkspace(workspaceId)
+    const normalized = normalizePath(path)
+    this.assertParent(normalized)
+    if (this.documents.has(normalized) || this.directories.has(normalized))
+      throw appError('ALREADY_EXISTS', 'An item with this name already exists.', normalized)
+    if (!/\.md$/iu.test(normalized))
+      throw appError('INVALID_PATH', 'Documents must use the .md extension.', normalized)
+    const document = { bytes: new Uint8Array(), modifiedNs: this.nextTimestamp() }
+    this.documents.set(normalized, document)
+    this.changed({ type: 'created', path: normalized, kind: 'document' })
+    return this.snapshot(normalized, document)
+  }
+
+  async createDirectory(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
+    this.assertWorkspace(workspaceId)
+    const normalized = normalizePath(path)
+    this.assertParent(normalized)
+    if (this.documents.has(normalized) || this.directories.has(normalized))
+      throw appError('ALREADY_EXISTS', 'An item with this name already exists.', normalized)
+    this.directories.add(normalized)
+    this.changed({ type: 'created', path: normalized, kind: 'directory' })
+  }
+
+  async renameEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void> {
+    return this.moveEntry(workspaceId, from, to)
+  }
+
+  async moveEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void> {
+    this.assertWorkspace(workspaceId)
+    const source = normalizePath(from)
+    const destination = normalizePath(to)
+    this.assertParent(destination)
+    if (destination.startsWith(`${source}/`))
+      throw appError('INVALID_PATH', 'A folder cannot be moved inside itself.', destination)
+    if (this.documents.has(destination) || this.directories.has(destination))
+      throw appError('ALREADY_EXISTS', 'An item with this name already exists.', destination)
+
+    const document = this.documents.get(source)
+    if (document) {
+      this.documents.delete(source)
+      this.documents.set(destination, document)
+      this.changed({ type: 'renamed', from: source, to: destination, kind: 'document' })
+      return
+    }
+    if (!this.directories.has(source))
+      throw appError('NOT_FOUND', 'The item no longer exists.', source)
+    const movedDirectories = [...this.directories].filter(
+      (path) => path === source || path.startsWith(`${source}/`),
+    )
+    const movedDocuments = [...this.documents.entries()].filter(([path]) =>
+      path.startsWith(`${source}/`),
+    )
+    for (const path of movedDirectories) this.directories.delete(path)
+    for (const [path] of movedDocuments) this.documents.delete(path)
+    const replacePrefix = (path: string) => `${destination}${path.slice(source.length)}`
+    movedDirectories.forEach((path) => this.directories.add(replacePrefix(path)))
+    movedDocuments.forEach(([path, value]) => this.documents.set(replacePrefix(path), value))
+    this.changed({ type: 'renamed', from: source, to: destination, kind: 'directory' })
+  }
+
+  async trashEntry(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
+    this.assertWorkspace(workspaceId)
+    const normalized = normalizePath(path)
+    if (this.documents.delete(normalized)) {
+      this.changed({ type: 'removed', path: normalized, kind: 'document' })
+      return
+    }
+    if (!this.directories.has(normalized))
+      throw appError('NOT_FOUND', 'The item no longer exists.', normalized)
+    for (const directory of this.directories)
+      if (directory === normalized || directory.startsWith(`${normalized}/`))
+        this.directories.delete(directory)
+    for (const document of this.documents.keys())
+      if (document.startsWith(`${normalized}/`)) this.documents.delete(document)
+    this.changed({ type: 'removed', path: normalized, kind: 'directory' })
+  }
+
+  async atomicWrite(request: AtomicWriteRequest): Promise<FileSnapshot> {
+    this.assertWorkspace(request.workspaceId)
+    const path = normalizePath(request.path)
+    const current = this.documents.get(path)
+    if (!current) throw appError('NOT_FOUND', 'The document no longer exists.', path)
+    const currentHash = await hashBytes(current.bytes)
+    if (currentHash !== request.expectedHash)
+      throw appError('EXTERNAL_CONFLICT', 'The disk version changed.', path)
+    current.bytes = cloneBytes(request.bytes)
+    current.modifiedNs = this.nextTimestamp()
+    const snapshot = await this.snapshot(path, current)
+    this.changed({
+      type: 'content-changed',
+      path,
+      modifiedNs: snapshot.modifiedNs,
+      sizeBytes: snapshot.sizeBytes,
+    })
+    return snapshot
+  }
+
+  async saveCopy(
+    workspaceId: WorkspaceId,
+    bytes: Uint8Array,
+    suggestedName: string,
+  ): Promise<{ kind: 'workspace'; snapshot: FileSnapshot }> {
+    this.assertWorkspace(workspaceId)
+    let path = normalizePath(suggestedName)
+    let suffix = 2
+    const stem = path.replace(/\.md$/iu, '')
+    while (this.documents.has(path) || this.directories.has(path)) path = `${stem} ${suffix++}.md`
+    const document = { bytes: cloneBytes(bytes), modifiedNs: this.nextTimestamp() }
+    this.documents.set(path, document)
+    this.changed({ type: 'created', path, kind: 'document' })
+    return { kind: 'workspace', snapshot: await this.snapshot(path, document) }
+  }
+
+  watch(workspaceId: WorkspaceId, listener: (event: WorkspaceEvent) => void): () => void {
+    this.assertWorkspace(workspaceId)
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  async replaceExternally(path: RelativePath, bytes: Uint8Array): Promise<void> {
+    const normalized = normalizePath(path)
+    const current = this.documents.get(normalized)
+    if (!current) throw appError('NOT_FOUND', 'The document no longer exists.', normalized)
+    current.bytes = cloneBytes(bytes)
+    current.modifiedNs = this.nextTimestamp()
+    this.changed({
+      type: 'content-changed',
+      path: normalized,
+      modifiedNs: current.modifiedNs,
+      sizeBytes: current.bytes.byteLength,
+    })
+  }
+
+  private assertWorkspace(workspaceId: WorkspaceId): void {
+    if (workspaceId !== this.descriptor.id)
+      throw appError('INVALID_PATH', 'The workspace session is no longer valid.')
+  }
+
+  private assertParent(path: RelativePath): void {
+    const parent = parentPath(path)
+    if (parent && !this.directories.has(parent))
+      throw appError('NOT_FOUND', 'The destination folder no longer exists.', parent)
+  }
+
+  private async snapshot(path: RelativePath, document: MemoryDocument): Promise<FileSnapshot> {
+    return {
+      path,
+      bytes: cloneBytes(document.bytes),
+      modifiedNs: document.modifiedNs,
+      sizeBytes: document.bytes.byteLength,
+      contentHash: await hashBytes(document.bytes),
+    }
+  }
+
+  private nextTimestamp(): string {
+    return String(this.clock++)
+  }
+
+  private changed(event: WorkspaceEvent): void {
+    this.generation += 1
+    this.listeners.forEach((listener) => listener(event))
+  }
+}

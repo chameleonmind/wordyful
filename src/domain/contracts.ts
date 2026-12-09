@@ -1,0 +1,244 @@
+import type { MarkdownDiagnostic, MarkdownEnvelope } from './markdown'
+
+export type WorkspaceId = string
+export type RelativePath = string
+export type ContentHash = string
+export type EntryKind = 'document' | 'directory'
+export type SaveState = 'clean' | 'dirty' | 'scheduled' | 'saving' | 'failed' | 'conflicted'
+
+export type AppErrorCode =
+  | 'CANCELLED'
+  | 'INVALID_PATH'
+  | 'NOT_FOUND'
+  | 'ALREADY_EXISTS'
+  | 'PERMISSION_DENIED'
+  | 'UNSUPPORTED_CONTENT'
+  | 'EXTERNAL_CONFLICT'
+  | 'WRITE_FAILED'
+  | 'DATABASE_FAILED'
+  | 'PLATFORM_UNAVAILABLE'
+
+export interface AppError {
+  code: AppErrorCode
+  message: string
+  detail?: string
+  path?: RelativePath
+}
+
+export interface WorkspaceDescriptor {
+  id: WorkspaceId
+  displayName: string
+  displayPath: string
+}
+
+export interface TreeEntry {
+  path: RelativePath
+  kind: EntryKind
+  name: string
+  parentPath: RelativePath | null
+}
+
+export interface TreeSnapshot {
+  generation: number
+  entries: TreeEntry[]
+}
+
+export interface FileSnapshot {
+  path: RelativePath
+  bytes: Uint8Array
+  modifiedNs: string
+  sizeBytes: number
+  contentHash: ContentHash
+}
+
+export interface AtomicWriteRequest {
+  workspaceId: WorkspaceId
+  path: RelativePath
+  bytes: Uint8Array
+  expectedHash: ContentHash
+  revision: number
+}
+
+export type ExternalSaveResult =
+  { kind: 'workspace'; snapshot: FileSnapshot } | { kind: 'external'; displayPath: string }
+
+export type WorkspaceEvent =
+  | { type: 'created'; path: RelativePath; kind: EntryKind }
+  | { type: 'removed'; path: RelativePath; kind: EntryKind }
+  | { type: 'renamed'; from: RelativePath; to: RelativePath; kind: EntryKind }
+  | { type: 'content-changed'; path: RelativePath; modifiedNs: string; sizeBytes: number }
+  | { type: 'rescan-required' }
+  | { type: 'root-unavailable'; reason: 'missing' | 'permission' | 'watcher-error' }
+
+export type Unsubscribe = () => void
+
+export interface WorkspaceFilesystem {
+  openWorkspace(): Promise<WorkspaceDescriptor | null>
+  reopenWorkspace(path: string): Promise<WorkspaceDescriptor>
+  scan(workspaceId: WorkspaceId): Promise<TreeSnapshot>
+  readDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot>
+  createDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot>
+  createDirectory(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
+  renameEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
+  moveEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
+  trashEntry(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
+  atomicWrite(request: AtomicWriteRequest): Promise<FileSnapshot>
+  saveCopy(
+    workspaceId: WorkspaceId,
+    bytes: Uint8Array,
+    suggestedName: string,
+  ): Promise<ExternalSaveResult | null>
+  watch(workspaceId: WorkspaceId, listener: (event: WorkspaceEvent) => void): Unsubscribe
+}
+
+export interface WorkspaceState {
+  lastDocumentPath: RelativePath | null
+  typewriterEnabled: boolean
+}
+
+export interface DocumentMetadata {
+  path: RelativePath
+  cursorAnchor: number
+  cursorHead: number
+  scrollTop: number
+  wordCount: number
+  readingTimeMinutes: number
+  lastKnownHash: ContentHash
+  lastModifiedNs: string
+  sizeBytes: number
+  lastOpenedAt: string
+  updatedAt: string
+}
+
+export interface RecoveryDraft {
+  path: RelativePath
+  baseHash: ContentHash
+  markdownBytes: Uint8Array
+  createdAt: string
+  updatedAt: string
+}
+
+export interface RecentWorkspace {
+  canonicalPath: string
+  displayName: string
+  lastOpenedAt: string
+  available: boolean
+}
+
+export interface MetadataRepository {
+  migrate(workspaceId: WorkspaceId): Promise<void>
+  getWorkspaceState(workspaceId: WorkspaceId): Promise<WorkspaceState>
+  setWorkspaceState(workspaceId: WorkspaceId, patch: Partial<WorkspaceState>): Promise<void>
+  getDocumentState(workspaceId: WorkspaceId, path: RelativePath): Promise<DocumentMetadata | null>
+  upsertDocumentState(workspaceId: WorkspaceId, state: DocumentMetadata): Promise<void>
+  moveDocumentState(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
+  deleteEntryState(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
+  getRecoveryDraft(workspaceId: WorkspaceId, path: RelativePath): Promise<RecoveryDraft | null>
+  upsertRecoveryDraft(workspaceId: WorkspaceId, draft: RecoveryDraft): Promise<void>
+  commitSuccessfulSave(workspaceId: WorkspaceId, state: DocumentMetadata): Promise<void>
+  discardRecoveryDraft(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
+  listRecentWorkspaces(): Promise<RecentWorkspace[]>
+  forgetRecentWorkspace(path: string): Promise<void>
+}
+
+export type CloseDecision = 'close' | 'cancel'
+
+export interface WindowAdapter {
+  openWorkspaceWindow(): Promise<void>
+  setTitle(title: string): Promise<void>
+  close(): Promise<void>
+  onBlur(handler: () => void): Unsubscribe
+  requestClose(handler: () => Promise<CloseDecision>): Unsubscribe
+}
+
+// Editor port: implemented by the Milkdown adapter; nothing past it sees ProseMirror objects.
+
+export interface TextSelection {
+  anchor: number
+  head: number
+}
+
+export type EditorLoad =
+  | {
+      mode: 'editable'
+      documentId: string
+      markdown: string
+      selection?: TextSelection
+    }
+  | {
+      mode: 'read-only-unsupported'
+      source?: string
+      diagnostics: MarkdownDiagnostic[]
+    }
+
+export type EditorCommand =
+  | { type: 'toggle-strong' | 'toggle-emphasis' | 'toggle-inline-code' }
+  | { type: 'set-link'; href: string; title?: string }
+  | {
+      type: 'set-block'
+      block: 'paragraph' | 'heading' | 'blockquote' | 'code'
+      level?: 1 | 2 | 3
+    }
+  | {
+      type: 'toggle-bullet-list' | 'toggle-ordered-list' | 'insert-thematic-break' | 'undo' | 'redo'
+    }
+
+export type MarkState = 'active' | 'inactive' | 'mixed'
+
+export type SupportedBlock =
+  | { type: 'paragraph' }
+  | { type: 'heading'; level: 1 | 2 | 3 }
+  | { type: 'blockquote' }
+  | { type: 'bullet-list' }
+  | { type: 'ordered-list'; start: number }
+  | { type: 'code'; info: string }
+
+export interface SelectionSnapshot {
+  anchor: number
+  head: number
+  collapsed: boolean
+  marks: Record<'strong' | 'emphasis' | 'link' | 'inlineCode', MarkState>
+  block: SupportedBlock | 'mixed'
+  coordinates?: { left: number; top: number; bottom: number }
+}
+
+export interface EditorPort {
+  mount(root: HTMLElement): Promise<void>
+  load(input: EditorLoad): Promise<void>
+  serialize(): { ok: true; markdown: string } | { ok: false; reason: 'read-only' }
+  focus(): void
+  getScrollTop(): number
+  restoreScrollTop(value: number): void
+  setTypewriterMode(enabled: boolean): void
+  getSelection(): SelectionSnapshot
+  execute(command: EditorCommand): { applied: boolean; reason?: string }
+  onChange(listener: (event: { revision: number }) => void): Unsubscribe
+  onSelectionChange(listener: (selection: SelectionSnapshot) => void): Unsubscribe
+  destroy(): Promise<void>
+}
+
+export interface EditableDocumentSession {
+  workspaceId: WorkspaceId
+  path: RelativePath
+  envelope: MarkdownEnvelope
+  baseSnapshot: FileSnapshot
+  revision: number
+}
+
+export function isAppError(value: unknown): value is AppError {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Partial<AppError>
+  return typeof candidate.code === 'string' && typeof candidate.message === 'string'
+}
+
+export function normalizeAppError(
+  value: unknown,
+  fallback: AppErrorCode = 'WRITE_FAILED',
+): AppError {
+  if (isAppError(value)) return value
+  return {
+    code: fallback,
+    message: 'The operation could not be completed.',
+    detail: value instanceof Error ? value.message : String(value),
+  }
+}
