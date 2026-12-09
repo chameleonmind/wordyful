@@ -572,7 +572,9 @@ export class WorkspaceController {
         this.patch({ error: normalizeAppError(error) })
       }
     }
-    if (!this.scanQueued) {
+    // A content change never alters the tree; the watcher reports tree changes as their own
+    // events, and pairs every content-changed with a rescan-required from the same batch.
+    if (event.type !== 'content-changed' && !this.scanQueued) {
       this.scanQueued = true
       queueMicrotask(() => {
         this.scanQueued = false
