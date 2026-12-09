@@ -1,9 +1,15 @@
+use crate::blocking;
 use crate::error::{AppError, ErrorCode};
 use crate::workspace::WorkspaceManager;
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
 use tauri::{AppHandle, Manager, State};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -98,244 +104,260 @@ pub struct RecentWorkspaceDto {
 }
 
 #[tauri::command]
-pub fn migrate_metadata(
+pub async fn migrate_metadata(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
 ) -> Result<(), AppError> {
     let root = manager.root(&workspace_id)?;
-    migrate_workspace(&root)
+    blocking(move || migrate_workspace(&root)).await
 }
 
 #[tauri::command]
-pub fn get_workspace_state(
+pub async fn get_workspace_state(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
 ) -> Result<WorkspaceStateDto, AppError> {
-    let root = manager.root(&workspace_id)?;
-    let connection = open_workspace(&root)?;
-    connection
-        .query_row(
-            "SELECT last_document_path, typewriter_enabled FROM workspace_state WHERE singleton = 1",
-            [],
-            |row| {
-                Ok(WorkspaceStateDto {
-                    last_document_path: row.get(0)?,
-                    typewriter_enabled: row.get::<_, i64>(1)? != 0,
-                })
-            },
-        )
-        .optional()
-        .map(|state| state.unwrap_or_default())
-        .map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, |connection| {
+        connection
+            .query_row(
+                "SELECT last_document_path, typewriter_enabled FROM workspace_state WHERE singleton = 1",
+                [],
+                |row| {
+                    Ok(WorkspaceStateDto {
+                        last_document_path: row.get(0)?,
+                        typewriter_enabled: row.get::<_, i64>(1)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map(|state| state.unwrap_or_default())
+            .map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_workspace_state(
+pub async fn set_workspace_state(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     patch: WorkspaceStateDto,
 ) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    let connection = open_workspace(&root)?;
-    let now = now();
-    connection
-        .execute(
-            "INSERT INTO workspace_state(singleton, last_document_path, typewriter_enabled, created_at, updated_at)
-             VALUES(1, ?1, ?2, ?3, ?3)
-             ON CONFLICT(singleton) DO UPDATE SET
-               last_document_path = excluded.last_document_path,
-               typewriter_enabled = excluded.typewriter_enabled,
-               updated_at = excluded.updated_at",
-            params![patch.last_document_path, i64::from(patch.typewriter_enabled), now],
-        )
-        .map(|_| ())
-        .map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        let now = now();
+        connection
+            .execute(
+                "INSERT INTO workspace_state(singleton, last_document_path, typewriter_enabled, created_at, updated_at)
+                 VALUES(1, ?1, ?2, ?3, ?3)
+                 ON CONFLICT(singleton) DO UPDATE SET
+                   last_document_path = excluded.last_document_path,
+                   typewriter_enabled = excluded.typewriter_enabled,
+                   updated_at = excluded.updated_at",
+                params![patch.last_document_path, i64::from(patch.typewriter_enabled), now],
+            )
+            .map(|_| ())
+            .map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_document_state(
+pub async fn get_document_state(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
 ) -> Result<Option<DocumentMetadataDto>, AppError> {
-    let root = manager.root(&workspace_id)?;
-    let connection = open_workspace(&root)?;
-    connection
-        .query_row(
-            "SELECT path, cursor_anchor, cursor_head, scroll_top, word_count,
-                    reading_time_minutes, last_known_hash, last_modified_ns,
-                    size_bytes, last_opened_at, updated_at
-             FROM documents WHERE path = ?1",
-            [path],
-            document_from_row,
-        )
-        .optional()
-        .map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        connection
+            .query_row(
+                "SELECT path, cursor_anchor, cursor_head, scroll_top, word_count,
+                        reading_time_minutes, last_known_hash, last_modified_ns,
+                        size_bytes, last_opened_at, updated_at
+                 FROM documents WHERE path = ?1",
+                [path],
+                document_from_row,
+            )
+            .optional()
+            .map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn upsert_document_state(
+pub async fn upsert_document_state(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     state: DocumentMetadataDto,
 ) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    let connection = open_workspace(&root)?;
-    upsert_document(&connection, &state)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        upsert_document(connection, &state)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn commit_successful_save(
+pub async fn commit_successful_save(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     state: DocumentMetadataDto,
 ) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    let mut connection = open_workspace(&root)?;
-    let transaction = connection.transaction().map_err(database_error)?;
-    upsert_document(&transaction, &state)?;
-    transaction
-        .execute("DELETE FROM recovery_drafts WHERE path = ?1", [&state.path])
-        .map_err(database_error)?;
-    transaction.commit().map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        let transaction = immediate(connection)?;
+        upsert_document(&transaction, &state)?;
+        transaction
+            .execute("DELETE FROM recovery_drafts WHERE path = ?1", [&state.path])
+            .map_err(database_error)?;
+        transaction.commit().map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_recovery_draft(
+pub async fn get_recovery_draft(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
 ) -> Result<Option<RecoveryDraftDto>, AppError> {
-    let root = manager.root(&workspace_id)?;
-    let connection = open_workspace(&root)?;
-    connection
-        .query_row(
-            "SELECT path, base_hash, markdown_bytes, created_at, updated_at
-             FROM recovery_drafts WHERE path = ?1",
-            [path],
-            |row| {
-                Ok(RecoveryDraftDto {
-                    path: row.get(0)?,
-                    base_hash: row.get(1)?,
-                    markdown_bytes: row.get(2)?,
-                    created_at: row.get(3)?,
-                    updated_at: row.get(4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        connection
+            .query_row(
+                "SELECT path, base_hash, markdown_bytes, created_at, updated_at
+                 FROM recovery_drafts WHERE path = ?1",
+                [path],
+                |row| {
+                    Ok(RecoveryDraftDto {
+                        path: row.get(0)?,
+                        base_hash: row.get(1)?,
+                        markdown_bytes: row.get(2)?,
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn upsert_recovery_draft(
+pub async fn upsert_recovery_draft(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     draft: RecoveryDraftDto,
 ) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    let connection = open_workspace(&root)?;
-    connection
-        .execute(
-            "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(path) DO UPDATE SET
-               base_hash = excluded.base_hash,
-               markdown_bytes = excluded.markdown_bytes,
-               updated_at = excluded.updated_at",
-            params![
-                draft.path,
-                draft.base_hash,
-                draft.markdown_bytes,
-                draft.created_at,
-                draft.updated_at
-            ],
-        )
-        .map(|_| ())
-        .map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        connection
+            .execute(
+                "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(path) DO UPDATE SET
+                   base_hash = excluded.base_hash,
+                   markdown_bytes = excluded.markdown_bytes,
+                   updated_at = excluded.updated_at",
+                params![
+                    draft.path,
+                    draft.base_hash,
+                    draft.markdown_bytes,
+                    draft.created_at,
+                    draft.updated_at
+                ],
+            )
+            .map(|_| ())
+            .map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn discard_recovery_draft(
+pub async fn discard_recovery_draft(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
 ) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    let connection = open_workspace(&root)?;
-    connection
-        .execute("DELETE FROM recovery_drafts WHERE path = ?1", [path])
-        .map(|_| ())
-        .map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        connection
+            .execute("DELETE FROM recovery_drafts WHERE path = ?1", [path])
+            .map(|_| ())
+            .map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn move_document_state(
+pub async fn move_document_state(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     from: String,
     to: String,
 ) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    let mut connection = open_workspace(&root)?;
-    let transaction = connection.transaction().map_err(database_error)?;
-    move_paths(&transaction, "documents", &from, &to)?;
-    move_paths(&transaction, "recovery_drafts", &from, &to)?;
-    transaction.commit().map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        let transaction = immediate(connection)?;
+        move_paths(&transaction, "documents", &from, &to)?;
+        move_paths(&transaction, "recovery_drafts", &from, &to)?;
+        transaction.commit().map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_entry_state(
+pub async fn delete_entry_state(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
 ) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    let mut connection = open_workspace(&root)?;
-    let transaction = connection.transaction().map_err(database_error)?;
-    delete_paths(&transaction, "documents", &path)?;
-    delete_paths(&transaction, "recovery_drafts", &path)?;
-    transaction.commit().map_err(database_error)
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        let transaction = immediate(connection)?;
+        delete_paths(&transaction, "documents", &path)?;
+        delete_paths(&transaction, "recovery_drafts", &path)?;
+        transaction.commit().map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_recent_workspaces(app: AppHandle) -> Result<Vec<RecentWorkspaceDto>, AppError> {
-    let connection = open_global(&app)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT canonical_path, display_name, last_opened_at
-             FROM recent_workspaces ORDER BY last_opened_at DESC LIMIT 10",
-        )
-        .map_err(database_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            let canonical_path: String = row.get(0)?;
-            Ok(RecentWorkspaceDto {
-                available: Path::new(&canonical_path).is_dir(),
-                canonical_path,
-                display_name: row.get(1)?,
-                last_opened_at: row.get(2)?,
+pub async fn list_recent_workspaces(app: AppHandle) -> Result<Vec<RecentWorkspaceDto>, AppError> {
+    blocking(move || {
+        let connection = open_global(&app)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT canonical_path, display_name, last_opened_at
+                 FROM recent_workspaces ORDER BY last_opened_at DESC LIMIT 10",
+            )
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                let canonical_path: String = row.get(0)?;
+                Ok(RecentWorkspaceDto {
+                    available: Path::new(&canonical_path).is_dir(),
+                    canonical_path,
+                    display_name: row.get(1)?,
+                    last_opened_at: row.get(2)?,
+                })
             })
-        })
-        .map_err(database_error)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+            .map_err(database_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn forget_recent_workspace(app: AppHandle, path: String) -> Result<(), AppError> {
-    let connection = open_global(&app)?;
-    connection
-        .execute(
-            "DELETE FROM recent_workspaces WHERE canonical_path = ?1",
-            [path],
-        )
-        .map(|_| ())
-        .map_err(database_error)
+pub async fn forget_recent_workspace(app: AppHandle, path: String) -> Result<(), AppError> {
+    blocking(move || {
+        let connection = open_global(&app)?;
+        connection
+            .execute(
+                "DELETE FROM recent_workspaces WHERE canonical_path = ?1",
+                [path],
+            )
+            .map(|_| ())
+            .map_err(database_error)
+    })
+    .await
 }
 
 pub fn record_recent(app: &AppHandle, root: &Path, display_name: &str) -> Result<(), AppError> {
     let mut connection = open_global(app)?;
-    let transaction = connection.transaction().map_err(database_error)?;
+    let transaction = immediate(&mut connection)?;
     transaction
         .execute(
             "INSERT INTO recent_workspaces(canonical_path, bookmark, display_name, last_opened_at)
@@ -357,7 +379,49 @@ pub fn record_recent(app: &AppHandle, root: &Path, display_name: &str) -> Result
     transaction.commit().map_err(database_error)
 }
 
+/// Runs `operation` on a blocking thread against the workspace's metadata database.
+async fn with_workspace_db<T, F>(
+    manager: &WorkspaceManager,
+    workspace_id: &str,
+    operation: F,
+) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, AppError> + Send + 'static,
+{
+    let root = manager.root(workspace_id)?;
+    blocking(move || {
+        let mut connection = open_workspace(&root)?;
+        operation(&mut connection)
+    })
+    .await
+}
+
+/// Begins a transaction that takes the write lock up front. A deferred transaction that
+/// reads and then writes fails at once, without waiting out the busy timeout, when another
+/// connection writes in between.
+fn immediate(connection: &mut Connection) -> Result<Transaction<'_>, AppError> {
+    connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database_error)
+}
+
+type MigrationLocks = Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>;
+
+/// One lock per workspace root. Commands run concurrently, and two first-time migrations of
+/// one folder must not both decide that its database is corrupt and set it aside.
+fn migration_lock(root: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<MigrationLocks> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(locks.entry(root.to_path_buf()).or_default())
+}
+
 fn migrate_workspace(root: &Path) -> Result<(), AppError> {
+    let lock = migration_lock(root);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let metadata_directory = root.join(".wordyful");
     fs::create_dir_all(&metadata_directory).map_err(|error| {
         AppError::new(
@@ -401,7 +465,7 @@ fn migrate_workspace(root: &Path) -> Result<(), AppError> {
 fn migrate_database(path: &Path, schema: &str) -> Result<(), AppError> {
     let mut connection = Connection::open(path).map_err(database_error)?;
     configure(&connection)?;
-    let transaction = connection.transaction().map_err(database_error)?;
+    let transaction = immediate(&mut connection)?;
     transaction.execute_batch(schema).map_err(database_error)?;
     let version: Option<i64> = transaction
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
@@ -623,6 +687,46 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn concurrent_first_use_migrates_once_and_keeps_every_write() {
+        let root = tempfile::tempdir().unwrap();
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let root = root.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let mut connection = open_workspace(&root)?;
+                    let transaction = immediate(&mut connection)?;
+                    upsert_document(&transaction, &document(&format!("Old/{index}.md")))?;
+                    move_paths(&transaction, "documents", "Old", "New")?;
+                    transaction.commit().map_err(database_error)
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+
+        let connection = open_workspace(root.path()).unwrap();
+        let moved: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM documents WHERE path LIKE 'New/%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved, 8);
+        let migrations: i64 = connection
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(migrations, 1);
+        assert!(!fs::read_dir(root.path().join(".wordyful"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".invalid-")));
     }
 
     #[test]

@@ -3,6 +3,23 @@ pub mod filesystem_safety;
 pub mod metadata;
 pub mod workspace;
 
+use error::{AppError, ErrorCode};
+
+/// Runs blocking filesystem or SQLite work on Tauri's blocking thread pool.
+///
+/// Every command is `async` and hands its I/O to this function, so a slow disk, a large
+/// folder or a network volume never stalls the main thread, which also drives the UI of
+/// every window.
+pub(crate) async fn blocking<T, F>(work: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| AppError::from_code(ErrorCode::WriteFailed).detail(error.to_string()))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -37,4 +54,30 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn blocking_work_runs_off_the_calling_thread() {
+        let caller = thread::current().id();
+        let worker = tauri::async_runtime::block_on(blocking(|| Ok(thread::current().id())));
+        assert_ne!(worker.unwrap(), caller);
+    }
+
+    #[test]
+    fn blocking_work_passes_errors_through_and_reports_panics() {
+        let error = tauri::async_runtime::block_on(blocking::<(), _>(|| {
+            Err(AppError::from_code(ErrorCode::NotFound))
+        }))
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+
+        let error = tauri::async_runtime::block_on(blocking::<(), _>(|| panic!("worker failed")))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::WriteFailed);
+    }
 }
