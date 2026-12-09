@@ -21,11 +21,11 @@
     "test:browser": "playwright test"
   },
   "dependencies": {
-    "@milkdown/kit": "7.21.3",
+    "@milkdown/kit": "7.24.0",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.7.2",
     "@tauri-apps/plugin-opener": "^2",
-    "dompurify": "3.2.6",
+    "dompurify": "3.5.1",
     "remark-directive": "4.0.0",
     "remark-gfm": "4.0.1",
     "remark-math": "6.0.0",
