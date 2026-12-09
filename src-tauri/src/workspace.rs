@@ -2,6 +2,7 @@ use crate::blocking;
 use crate::error::{io_error, AppError, ErrorCode};
 use crate::filesystem_safety::{
     conditional_atomic_replace, read_markdown, AtomicWriteRequest as SafeWriteRequest, NoFaults,
+    WriteFaultInjector,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -273,7 +274,7 @@ pub async fn create_document(
     let root = manager.root(&workspace_id)?;
     blocking(move || {
         let (absolute, file) = {
-            let _claim = claim_destinations();
+            let _shared = share_namespace();
             let absolute = resolve_destination(&root, &path)?;
             let file = OpenOptions::new()
                 .write(true)
@@ -297,7 +298,7 @@ pub async fn create_directory(
 ) -> Result<(), AppError> {
     let root = manager.root(&workspace_id)?;
     blocking(move || {
-        let _claim = claim_destinations();
+        let _shared = share_namespace();
         let absolute = resolve_destination(&root, &path)?;
         fs::create_dir(&absolute).map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))
     })
@@ -334,6 +335,7 @@ pub async fn trash_entry(
 ) -> Result<(), AppError> {
     let root = manager.root(&workspace_id)?;
     blocking(move || {
+        let _exclusive = own_namespace();
         let absolute = resolve_existing(&root, &path, false)?;
         trash::delete(&absolute).map_err(|error| {
             AppError::from_code(ErrorCode::PlatformUnavailable)
@@ -350,27 +352,7 @@ pub async fn atomic_write(
     request: AtomicWriteDto,
 ) -> Result<FileSnapshot, AppError> {
     let root = manager.root(&request.workspace_id)?;
-    blocking(move || {
-        let absolute = resolve_existing(&root, &request.path, true)?;
-        let current = read_markdown(&absolute).map_err(AppError::from)?;
-        if current.hash.to_string() != request.expected_hash {
-            return Err(AppError::from_code(ErrorCode::ExternalConflict).path(request.path));
-        }
-        // Writes to one file can now arrive concurrently. `conditional_atomic_replace` serializes
-        // them per path and checks the hash again under that lock, so the slower one conflicts.
-        conditional_atomic_replace(
-            SafeWriteRequest {
-                path: &absolute,
-                expected_hash: current.hash,
-                bytes: &request.bytes,
-                revision: request.revision,
-            },
-            &mut NoFaults,
-        )
-        .map_err(AppError::from)?;
-        snapshot(&request.path, &absolute)
-    })
-    .await
+    blocking(move || replace_document(&root, &request, &mut NoFaults)).await
 }
 
 #[tauri::command]
@@ -419,23 +401,56 @@ pub async fn watch_workspace(
     Ok(())
 }
 
-/// Serializes every command that checks a destination is free and then creates it: renames,
-/// moves, new documents, new folders and saved copies.
+/// Orders the commands that change which file sits at a path against everything that relies
+/// on that staying put.
 ///
-/// Commands run concurrently, and `fs::rename` silently replaces an existing destination.
-/// Without this, two windows could both find a name free and the later rename would overwrite
-/// whatever the earlier command put there. Held only for the check and the create, never
-/// while bytes are written or synced.
-fn claim_destinations() -> MutexGuard<'static, ()> {
-    static DESTINATIONS: Mutex<()> = Mutex::new(());
-    DESTINATIONS.lock().unwrap_or_else(PoisonError::into_inner)
+/// Commands run concurrently. Renames, moves and trashing take the lock exclusively:
+/// `fs::rename` silently replaces an existing destination, so a move must not find a name
+/// free and then lose it to another command, and a save must not find its file renamed away
+/// and something else moved into its place before it replaces it. Saves and creates take it
+/// shared: they never replace another entry, so they can run alongside each other. It is
+/// held for the check and the change, never while a new file's bytes are written or synced.
+static NAMESPACE: RwLock<()> = RwLock::new(());
+
+fn share_namespace() -> RwLockReadGuard<'static, ()> {
+    NAMESPACE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn own_namespace() -> RwLockWriteGuard<'static, ()> {
+    NAMESPACE.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Replaces a document's bytes if they still hash to `request.expected_hash`.
+fn replace_document(
+    root: &Path,
+    request: &AtomicWriteDto,
+    injector: &mut impl WriteFaultInjector,
+) -> Result<FileSnapshot, AppError> {
+    // Held from resolving the path to the replacement, so no move can swap another file in
+    // under it. `conditional_atomic_replace` also serializes writes per path and checks the
+    // hash again under that lock, so the slower of two saves to one file conflicts.
+    let _shared = share_namespace();
+    let absolute = resolve_existing(root, &request.path, true)?;
+    let current = read_markdown(&absolute).map_err(AppError::from)?;
+    if current.hash.to_string() != request.expected_hash {
+        return Err(AppError::from_code(ErrorCode::ExternalConflict).path(&request.path));
+    }
+    conditional_atomic_replace(
+        SafeWriteRequest {
+            path: &absolute,
+            expected_hash: current.hash,
+            bytes: &request.bytes,
+            revision: request.revision,
+        },
+        injector,
+    )
+    .map_err(AppError::from)?;
+    snapshot(&request.path, &absolute)
 }
 
 /// Renames or moves an entry within the workspace.
 fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
-    // `fs::rename` replaces an existing destination, so the check that it is free must not
-    // go stale before the rename.
-    let _claim = claim_destinations();
+    let _exclusive = own_namespace();
     let source = resolve_existing(root, from, false)?;
     let destination = resolve_destination(root, to)?;
     if destination.starts_with(&source) {
@@ -458,7 +473,7 @@ fn write_copy(root: &Path, path: String, bytes: &[u8]) -> Result<ExternalSaveRes
         ));
     }
     let mut file = {
-        let _claim = claim_destinations();
+        let _shared = share_namespace();
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1036,6 +1051,41 @@ mod tests {
             documents, 16,
             "every file survives, one of them as Taken.md"
         );
+    }
+
+    #[test]
+    fn a_move_cannot_swap_a_file_under_a_save_in_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("A.md"), b"old A").unwrap();
+        fs::write(root.join("C.md"), b"C").unwrap();
+        let request = AtomicWriteDto {
+            workspace_id: "workspace".into(),
+            path: "A.md".into(),
+            bytes: b"saved A".to_vec(),
+            expected_hash: crate::filesystem_safety::sha256(b"old A").to_string(),
+            revision: 1,
+        };
+        let mut mover = None;
+        // Once the save has made its final check, another window moves A away and C into its
+        // place, and gets time to finish unless something holds it back.
+        let mut injector = |checkpoint| {
+            if checkpoint == crate::filesystem_safety::WriteCheckpoint::AfterFinalValidation {
+                let root = root.clone();
+                mover = Some(thread::spawn(move || {
+                    relocate(&root, "A.md", "B.md")?;
+                    relocate(&root, "C.md", "A.md")
+                }));
+                thread::sleep(Duration::from_millis(200));
+            }
+            Ok(())
+        };
+
+        replace_document(&root, &request, &mut injector).unwrap();
+        mover.unwrap().join().unwrap().unwrap();
+
+        assert_eq!(fs::read(root.join("B.md")).unwrap(), b"saved A");
+        assert_eq!(fs::read(root.join("A.md")).unwrap(), b"C", "C must survive");
     }
 
     #[test]
