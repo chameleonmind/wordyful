@@ -72,6 +72,12 @@ export type WorkspaceEvent =
 
 export type Unsubscribe = () => void
 
+/**
+ * Whether a watch started. `unavailable` means changes made outside Wordyful will not be
+ * reported, as on some network or external volumes or once the OS runs out of watches.
+ */
+export type WatchStatus = 'live' | 'unavailable'
+
 export interface WorkspaceFilesystem {
   openWorkspace(): Promise<WorkspaceDescriptor | null>
   reopenWorkspace(path: string): Promise<WorkspaceDescriptor>
@@ -88,7 +94,17 @@ export interface WorkspaceFilesystem {
     bytes: Uint8Array,
     suggestedName: string,
   ): Promise<ExternalSaveResult | null>
-  watch(workspaceId: WorkspaceId, listener: (event: WorkspaceEvent) => void): Unsubscribe
+  /**
+   * Reports changes under the workspace to `listener`. Calls `onStatus` once the watch has
+   * started or failed to start, before any scan requested after this call completes. Such a
+   * scan must not miss a change made in between, and a watch that fails to start must never
+   * fail it.
+   */
+  watch(
+    workspaceId: WorkspaceId,
+    listener: (event: WorkspaceEvent) => void,
+    onStatus: (status: WatchStatus) => void,
+  ): Unsubscribe
 }
 
 export interface WorkspaceState {

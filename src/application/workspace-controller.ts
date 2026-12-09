@@ -37,6 +37,8 @@ export interface ApplicationState {
   diagnostics: MarkdownDiagnostic[]
   saveState: SaveState
   metadataDegraded: boolean
+  /** The folder watch could not start: changes made outside Wordyful need a manual refresh. */
+  liveUpdatesUnavailable: boolean
   error?: AppError
   recoveryDraft?: RecoveryDraft
   closeBlocked: boolean
@@ -70,6 +72,7 @@ export class WorkspaceController {
     diagnostics: [],
     saveState: 'clean',
     metadataDegraded: false,
+    liveUpdatesUnavailable: false,
     closeBlocked: false,
     conflictDialogOpen: false,
     externalReloaded: false,
@@ -163,10 +166,7 @@ export class WorkspaceController {
       } catch (error) {
         this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
       }
-      this.unsubscribeWatch()
-      this.unsubscribeWatch = this.filesystem.watch(workspace.id, (event) => {
-        void this.handleWorkspaceEvent(event)
-      })
+      this.watchWorkspace(workspace)
       await this.refreshTree()
       let preferred: string | null = null
       try {
@@ -415,6 +415,21 @@ export class WorkspaceController {
     }
   }
 
+  /**
+   * Picks up changes made outside Wordyful when the folder watch is not reporting them: tries
+   * the watch again, rescans the tree, and checks the open document against disk.
+   */
+  async refreshWorkspace(): Promise<void> {
+    const workspace = this.state.workspace
+    if (!workspace) return
+    if (this.state.liveUpdatesUnavailable) this.watchWorkspace(workspace)
+    await this.refreshTree()
+    // After the scan, which would otherwise replace a conflict screen this reports, and not
+    // once the scan has found the folder unavailable.
+    if (this.state.screen === 'fatal-workspace-error' || this.mutationInProgress) return
+    await this.reconcileActiveDocument()
+  }
+
   dispose(): void {
     this.unsubscribeEditor()
     this.unsubscribeWatch()
@@ -555,6 +570,27 @@ export class WorkspaceController {
     }
   }
 
+  private watchWorkspace(workspace: WorkspaceDescriptor): void {
+    this.unsubscribeWatch()
+    this.unsubscribeWatch = this.filesystem.watch(
+      workspace.id,
+      (event) => void this.handleWorkspaceEvent(event),
+      (status) => this.patch({ liveUpdatesUnavailable: status === 'unavailable' }),
+    )
+  }
+
+  private async reconcileActiveDocument(): Promise<void> {
+    try {
+      const reconciliation = await this.coordinator.reconcileExternalChange()
+      if (reconciliation.kind === 'reload') {
+        await this.loadSnapshot(reconciliation.snapshot, false)
+        this.patch({ externalReloaded: true })
+      }
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+    }
+  }
+
   private async handleWorkspaceEvent(event: WorkspaceEvent): Promise<void> {
     if (event.type === 'root-unavailable') {
       this.patch({
@@ -571,15 +607,7 @@ export class WorkspaceController {
       event.type === 'content-changed' &&
       event.path === this.state.activePath
     ) {
-      try {
-        const reconciliation = await this.coordinator.reconcileExternalChange()
-        if (reconciliation.kind === 'reload') {
-          await this.loadSnapshot(reconciliation.snapshot, false)
-          this.patch({ externalReloaded: true })
-        }
-      } catch (error) {
-        this.patch({ error: normalizeAppError(error) })
-      }
+      await this.reconcileActiveDocument()
     }
     // A content change never alters the tree; the watcher reports tree changes as their own
     // events, and pairs every content-changed with a rescan-required from the same batch.

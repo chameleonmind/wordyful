@@ -8,6 +8,7 @@ import type {
   FileSnapshot,
   RelativePath,
   TreeSnapshot,
+  WatchStatus,
   WorkspaceDescriptor,
   WorkspaceEvent,
   WorkspaceFilesystem,
@@ -33,7 +34,7 @@ async function command<T>(name: string, args?: Record<string, unknown>): Promise
 }
 
 export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
-  private watchReady?: Promise<void>
+  private watchReady?: Promise<WatchStatus>
   async openWorkspace(): Promise<WorkspaceDescriptor | null> {
     const selected = await open({ directory: true, multiple: false, title: 'Open writing folder' })
     if (!selected) return null
@@ -100,10 +101,14 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
       : result
   }
 
-  watch(workspaceId: WorkspaceId, listener: (event: WorkspaceEvent) => void): () => void {
+  watch(
+    workspaceId: WorkspaceId,
+    listener: (event: WorkspaceEvent) => void,
+    onStatus: (status: WatchStatus) => void,
+  ): () => void {
     let disposed = false
     let stop = () => {}
-    void listen<{ workspaceId: string; event: WorkspaceEvent }>(
+    const listening = listen<{ workspaceId: string; event: WorkspaceEvent }>(
       'workspace-event',
       ({ payload }) => {
         if (!disposed && payload.workspaceId === workspaceId) listener(payload.event)
@@ -112,8 +117,17 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
       if (disposed) unlisten()
       else stop = unlisten
     })
-    this.watchReady = command('watch_workspace', { workspaceId })
-    void this.watchReady.catch(() => {})
+    // Scans wait on this, so it must never reject: a watch that cannot start leaves the
+    // workspace usable, only without live updates.
+    const started = Promise.all([listening, command('watch_workspace', { workspaceId })]).then(
+      (): WatchStatus => 'live',
+      (): WatchStatus => 'unavailable',
+    )
+    // Registered before any scan awaits `started`, so the status is reported first.
+    void started.then((status) => {
+      if (!disposed) onStatus(status)
+    })
+    this.watchReady = started
     return () => {
       disposed = true
       stop()

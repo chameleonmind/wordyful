@@ -6,6 +6,7 @@ import type {
   RelativePath,
   TreeEntry,
   TreeSnapshot,
+  WatchStatus,
   WorkspaceDescriptor,
   WorkspaceEvent,
   WorkspaceFilesystem,
@@ -49,6 +50,8 @@ function nameOf(path: RelativePath): string {
 
 export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   readonly descriptor: WorkspaceDescriptor
+  /** While false, a new watch fails to start, as one can on some volumes. */
+  watchAvailable = true
   private readonly documents = new Map<RelativePath, MemoryDocument>()
   private readonly directories = new Set<RelativePath>()
   private readonly listeners = new Set<(event: WorkspaceEvent) => void>()
@@ -234,10 +237,23 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
     return { kind: 'workspace', snapshot: await this.snapshot(path, document) }
   }
 
-  watch(workspaceId: WorkspaceId, listener: (event: WorkspaceEvent) => void): () => void {
+  watch(
+    workspaceId: WorkspaceId,
+    listener: (event: WorkspaceEvent) => void,
+    onStatus: (status: WatchStatus) => void,
+  ): () => void {
     this.assertWorkspace(workspaceId)
-    this.listeners.add(listener)
-    return () => this.listeners.delete(listener)
+    const status: WatchStatus = this.watchAvailable ? 'live' : 'unavailable'
+    if (status === 'live') this.listeners.add(listener)
+    let active = true
+    // A real watch reports its outcome asynchronously.
+    queueMicrotask(() => {
+      if (active) onStatus(status)
+    })
+    return () => {
+      active = false
+      this.listeners.delete(listener)
+    }
   }
 
   async replaceExternally(path: RelativePath, bytes: Uint8Array): Promise<void> {

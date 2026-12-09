@@ -21,6 +21,7 @@ const emptyState: ApplicationState = {
   diagnostics: [],
   saveState: 'clean',
   metadataDegraded: false,
+  liveUpdatesUnavailable: false,
   closeBlocked: false,
   conflictDialogOpen: false,
   externalReloaded: false,
@@ -121,8 +122,10 @@ onBeforeUnmount(async () => {
         :screen="state.screen"
         :save-state="state.saveState"
         :metadata-degraded="state.metadataDegraded"
+        :live-updates-unavailable="state.liveUpdatesUnavailable"
         :conflict-dialog-open="state.conflictDialogOpen"
         @resolve="controller.showConflict()"
+        @refresh="controller.refreshWorkspace()"
       />
 
       <section class="writing-stage" aria-label="Document editor" data-typewriter-scroll-viewport>
