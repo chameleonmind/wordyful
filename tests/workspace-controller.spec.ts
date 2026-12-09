@@ -85,6 +85,20 @@ describe('WorkspaceController watcher events', () => {
     controller.dispose()
   })
 
+  it('reloads a read-only document after an external content change', async () => {
+    const { controller, filesystem } = await openWorkspace()
+    await filesystem.replaceExternally('Other.md', encoder.encode('![Cover](cover.png)\n'))
+    await controller.openDocument('Other.md')
+    expect(controller.current.screen).toBe('document-read-only')
+
+    await filesystem.replaceExternally('Other.md', encoder.encode('# Other\n'))
+
+    await vi.waitFor(() => expect(controller.current.screen).toBe('document-editable'))
+    expect(controller.current.diagnostics).toEqual([])
+    expect(controller.current.externalReloaded).toBe(true)
+    controller.dispose()
+  })
+
   it('rescans the tree once when the tree changed', async () => {
     const { controller, filesystem, scan } = await openWorkspace()
     await filesystem.createDocument(filesystem.descriptor.id, 'New.md')
@@ -138,6 +152,21 @@ describe('WorkspaceController without live updates', () => {
     expect(paths(controller)).toContain('New.md')
     expect(controller.current.externalReloaded).toBe(true)
     expect(controller.current.liveUpdatesUnavailable).toBe(true)
+    controller.dispose()
+  })
+
+  it('reloads a read-only document fixed outside Wordyful when refreshed', async () => {
+    const { controller, filesystem } = await openWorkspace({ watchAvailable: false })
+    await filesystem.replaceExternally('Other.md', encoder.encode('![Cover](cover.png)\n'))
+    await controller.openDocument('Other.md')
+    expect(controller.current.screen).toBe('document-read-only')
+
+    await filesystem.replaceExternally('Other.md', encoder.encode('# Other\n'))
+    await controller.refreshWorkspace()
+
+    expect(controller.current.screen).toBe('document-editable')
+    expect(controller.current.diagnostics).toEqual([])
+    expect(controller.current.externalReloaded).toBe(true)
     controller.dispose()
   })
 

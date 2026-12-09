@@ -580,7 +580,26 @@ export class WorkspaceController {
   }
 
   private async reconcileActiveDocument(): Promise<void> {
+    const workspace = this.state.workspace
+    const shown = this.snapshot
     try {
+      // A read-only document has no persistence session to check it, and no local edits to
+      // lose, so it simply reloads when the disk copy differs.
+      if (
+        workspace &&
+        shown &&
+        shown.path === this.state.activePath &&
+        this.prepared?.mode === 'read-only-unsupported'
+      ) {
+        const path = shown.path
+        const disk = await this.filesystem.readDocument(workspace.id, path)
+        // Meanwhile another document or a newer copy may have loaded, or this one been renamed.
+        if (this.snapshot !== shown || shown.path !== path) return
+        if (disk.contentHash === shown.contentHash) return
+        await this.loadSnapshot(disk, false)
+        this.patch({ externalReloaded: true })
+        return
+      }
       const reconciliation = await this.coordinator.reconcileExternalChange()
       if (reconciliation.kind === 'reload') {
         await this.loadSnapshot(reconciliation.snapshot, false)
