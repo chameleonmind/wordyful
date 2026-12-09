@@ -17,17 +17,11 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, State, Window};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
-
-#[cfg(not(unix))]
-use std::time::UNIX_EPOCH;
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 struct WorkspaceSession {
     root: PathBuf,
@@ -435,7 +429,7 @@ fn replace_document(
     if current.hash.to_string() != request.expected_hash {
         return Err(AppError::from_code(ErrorCode::ExternalConflict).path(&request.path));
     }
-    conditional_atomic_replace(
+    let written = conditional_atomic_replace(
         SafeWriteRequest {
             path: &absolute,
             expected_hash: current.hash,
@@ -445,7 +439,16 @@ fn replace_document(
         injector,
     )
     .map_err(AppError::from)?;
-    snapshot(&request.path, &absolute)
+    // Built from the write itself, never by reading the path again: once the per-path lock
+    // is released another save may replace the file, and this window must not adopt that
+    // save's hash as the base of text it never had.
+    Ok(FileSnapshot {
+        path: request.path.clone(),
+        size_bytes: written.snapshot.bytes.len() as u64,
+        modified_ns: modified_ns(written.modified),
+        content_hash: written.snapshot.hash.to_string(),
+        bytes: written.snapshot.bytes,
+    })
 }
 
 /// Renames or moves an entry within the workspace.
@@ -612,7 +615,7 @@ impl WatchBatch {
     fn flush(&mut self, emit: &mut impl FnMut(WorkspaceEvent, Option<String>)) {
         for (path, absolute) in std::mem::take(&mut self.markdown) {
             let (modified_ns, size_bytes) = fs::metadata(&absolute)
-                .map(|metadata| (modified_ns(&metadata), metadata.len()))
+                .map(|metadata| (metadata_modified_ns(&metadata), metadata.len()))
                 .unwrap_or_else(|_| ("0".into(), 0));
             emit(
                 WorkspaceEvent::ContentChanged {
@@ -898,26 +901,26 @@ fn snapshot(relative: &str, absolute: &Path) -> Result<FileSnapshot, AppError> {
     Ok(FileSnapshot {
         path: relative.into(),
         bytes: safe.bytes,
-        modified_ns: modified_ns(&metadata),
+        modified_ns: metadata_modified_ns(&metadata),
         size_bytes: metadata.len(),
         content_hash: safe.hash.to_string(),
     })
 }
 
-#[cfg(unix)]
-fn modified_ns(metadata: &fs::Metadata) -> String {
-    (i128::from(metadata.mtime()) * 1_000_000_000_i128 + i128::from(metadata.mtime_nsec()))
-        .to_string()
+/// Nanoseconds since the Unix epoch, negative before it.
+fn modified_ns(modified: SystemTime) -> String {
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos().to_string(),
+        Err(before) => format!("-{}", before.duration().as_nanos()),
+    }
 }
 
-#[cfg(not(unix))]
-fn modified_ns(metadata: &fs::Metadata) -> String {
+/// A file's modification time as `modified_ns`, or "0" where the platform has none.
+fn metadata_modified_ns(metadata: &fs::Metadata) -> String {
     metadata
         .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos().to_string())
-        .unwrap_or_else(|| "0".into())
+        .map(modified_ns)
+        .unwrap_or_else(|_| "0".into())
 }
 
 fn is_markdown(path: &Path) -> bool {
@@ -1086,6 +1089,47 @@ mod tests {
 
         assert_eq!(fs::read(root.join("B.md")).unwrap(), b"saved A");
         assert_eq!(fs::read(root.join("A.md")).unwrap(), b"C", "C must survive");
+    }
+
+    #[test]
+    fn a_save_reports_its_own_write_even_if_another_lands_right_after() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("A.md"), b"base").unwrap();
+        let request = AtomicWriteDto {
+            workspace_id: "workspace".into(),
+            path: "A.md".into(),
+            bytes: b"this window".to_vec(),
+            expected_hash: crate::filesystem_safety::sha256(b"base").to_string(),
+            revision: 1,
+        };
+        // Once the write is in place, another window's save replaces the file.
+        let mut injector = |checkpoint| {
+            if checkpoint == crate::filesystem_safety::WriteCheckpoint::AfterDirectorySync {
+                fs::write(root.join("other.tmp"), b"other window").unwrap();
+                fs::rename(root.join("other.tmp"), root.join("A.md")).unwrap();
+            }
+            Ok(())
+        };
+
+        let saved = replace_document(&root, &request, &mut injector).unwrap();
+
+        assert_eq!(saved.bytes, b"this window");
+        assert_eq!(
+            saved.content_hash,
+            crate::filesystem_safety::sha256(b"this window").to_string()
+        );
+        assert_eq!(saved.size_bytes, 11);
+    }
+
+    #[test]
+    fn modification_times_count_nanoseconds_from_the_epoch() {
+        assert_eq!(modified_ns(UNIX_EPOCH + Duration::new(1, 2)), "1000000002");
+        assert_eq!(
+            modified_ns(UNIX_EPOCH - Duration::from_millis(500)),
+            "-500000000"
+        );
+        assert_eq!(modified_ns(UNIX_EPOCH), "0");
     }
 
     #[test]

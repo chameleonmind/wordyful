@@ -7,6 +7,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
 };
 use tempfile::Builder;
 use thiserror::Error;
@@ -130,6 +131,9 @@ pub struct PendingWrite {
 pub struct AtomicWriteResult {
     pub snapshot: FileSnapshot,
     pub write: PendingWrite,
+    /// The written file's modification time, read from the written file itself, so it stays
+    /// true to `snapshot` even if the path is replaced again once the write lock is released.
+    pub modified: SystemTime,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -404,14 +408,23 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
     )?;
 
     let candidate_hash = sha256(request.bytes);
-    let identity = file_identity(&persisted.metadata().map_err(|source| {
+    let persisted_metadata = persisted.metadata().map_err(|source| {
         write_error(
             request.path,
             WriteCheckpoint::AfterReplacement,
             true,
             source,
         )
-    })?);
+    })?;
+    let identity = file_identity(&persisted_metadata);
+    let modified = persisted_metadata.modified().map_err(|source| {
+        write_error(
+            request.path,
+            WriteCheckpoint::AfterReplacement,
+            true,
+            source,
+        )
+    })?;
     let write = PendingWrite {
         path: request.path.to_path_buf(),
         expected_old_hash: request.expected_hash,
@@ -426,6 +439,7 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
             identity,
         },
         write,
+        modified,
     })
 }
 
