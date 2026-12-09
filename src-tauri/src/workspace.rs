@@ -13,7 +13,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -272,13 +272,17 @@ pub async fn create_document(
     }
     let root = manager.root(&workspace_id)?;
     blocking(move || {
-        let absolute = resolve_destination(&root, &path)?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&absolute)
-            .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?
-            .sync_all()
+        let (absolute, file) = {
+            let _claim = claim_destinations();
+            let absolute = resolve_destination(&root, &path)?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&absolute)
+                .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+            (absolute, file)
+        };
+        file.sync_all()
             .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
         snapshot(&path, &absolute)
     })
@@ -293,6 +297,7 @@ pub async fn create_directory(
 ) -> Result<(), AppError> {
     let root = manager.root(&workspace_id)?;
     blocking(move || {
+        let _claim = claim_destinations();
         let absolute = resolve_destination(&root, &path)?;
         fs::create_dir(&absolute).map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))
     })
@@ -414,8 +419,23 @@ pub async fn watch_workspace(
     Ok(())
 }
 
+/// Serializes every command that checks a destination is free and then creates it: renames,
+/// moves, new documents, new folders and saved copies.
+///
+/// Commands run concurrently, and `fs::rename` silently replaces an existing destination.
+/// Without this, two windows could both find a name free and the later rename would overwrite
+/// whatever the earlier command put there. Held only for the check and the create, never
+/// while bytes are written or synced.
+fn claim_destinations() -> MutexGuard<'static, ()> {
+    static DESTINATIONS: Mutex<()> = Mutex::new(());
+    DESTINATIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Renames or moves an entry within the workspace.
 fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
+    // `fs::rename` replaces an existing destination, so the check that it is free must not
+    // go stale before the rename.
+    let _claim = claim_destinations();
     let source = resolve_existing(root, from, false)?;
     let destination = resolve_destination(root, to)?;
     if destination.starts_with(&source) {
@@ -437,11 +457,14 @@ fn write_copy(root: &Path, path: String, bytes: &[u8]) -> Result<ExternalSaveRes
             "Copies must use the .md extension.",
         ));
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&destination)
-        .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
+    let mut file = {
+        let _claim = claim_destinations();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+            .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?
+    };
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
@@ -985,6 +1008,34 @@ mod tests {
         assert!(!paths.iter().any(|path| path.contains("hidden")
             || path.contains("wordyful")
             || path.ends_with(".txt")));
+    }
+
+    #[test]
+    fn concurrent_moves_to_one_destination_never_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let movers: Vec<_> = (0..16)
+            .map(|index| {
+                fs::write(root.join(format!("{index}.md")), index.to_string()).unwrap();
+                let root = root.clone();
+                thread::spawn(move || relocate(&root, &format!("{index}.md"), "Taken.md"))
+            })
+            .collect();
+        let results: Vec<_> = movers
+            .into_iter()
+            .map(|mover| mover.join().unwrap())
+            .collect();
+
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .all(|error| error.code == ErrorCode::AlreadyExists));
+        let documents = fs::read_dir(&root).unwrap().count();
+        assert_eq!(
+            documents, 16,
+            "every file survives, one of them as Taken.md"
+        );
     }
 
     #[test]

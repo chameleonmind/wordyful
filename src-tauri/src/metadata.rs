@@ -433,61 +433,79 @@ fn migrate_workspace(root: &Path) -> Result<(), AppError> {
     let database = metadata_directory.join("workspace.db");
     match migrate_database(&database, WORKSPACE_SCHEMA) {
         Ok(()) => Ok(()),
-        Err(error)
-            if error
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("newer schema")) =>
-        {
-            Err(error)
-        }
-        Err(first_error) => {
+        // Only a database SQLite could not use is set aside. A newer schema is kept as it
+        // is, and a busy database is healthy: another connection held it too long.
+        Err(MigrationError::Unusable(first_error)) => {
             if database.exists() {
                 let invalid = metadata_directory.join(format!(
                     "workspace.db.invalid-{}",
                     Utc::now().format("%Y%m%dT%H%M%S%.fZ")
                 ));
                 fs::rename(&database, invalid).map_err(|rename_error| {
-                    AppError::new(ErrorCode::DatabaseFailed, "Metadata migration failed.").detail(
-                        format!(
-                            "{}; preserve failed: {}",
-                            first_error.detail.unwrap_or_default(),
-                            rename_error
-                        ),
-                    )
+                    AppError::new(ErrorCode::DatabaseFailed, "Metadata migration failed.")
+                        .detail(format!("{first_error}; preserve failed: {rename_error}"))
                 })?;
             }
-            migrate_database(&database, WORKSPACE_SCHEMA)
+            Ok(migrate_database(&database, WORKSPACE_SCHEMA)?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Why a metadata database could not be migrated.
+#[derive(Debug)]
+enum MigrationError {
+    /// A newer Wordyful created the database. It must be left intact.
+    NewerSchema,
+    /// Another connection held the database past the busy timeout. The file is healthy.
+    Busy(rusqlite::Error),
+    /// SQLite could not use the database, which may be corrupt.
+    Unusable(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for MigrationError {
+    fn from(error: rusqlite::Error) -> Self {
+        match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                Self::Busy(error)
+            }
+            _ => Self::Unusable(error),
         }
     }
 }
 
-fn migrate_database(path: &Path, schema: &str) -> Result<(), AppError> {
-    let mut connection = Connection::open(path).map_err(database_error)?;
-    configure(&connection)?;
-    let transaction = immediate(&mut connection)?;
-    transaction.execute_batch(schema).map_err(database_error)?;
-    let version: Option<i64> = transaction
-        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+impl From<MigrationError> for AppError {
+    fn from(error: MigrationError) -> Self {
+        match error {
+            MigrationError::NewerSchema => AppError::new(
+                ErrorCode::DatabaseFailed,
+                "Metadata was created by a newer Wordyful version.",
+            ),
+            MigrationError::Busy(error) | MigrationError::Unusable(error) => database_error(error),
+        }
+    }
+}
+
+fn migrate_database(path: &Path, schema: &str) -> Result<(), MigrationError> {
+    let mut connection = Connection::open(path)?;
+    connection.execute_batch(CONNECTION_PRAGMAS)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute_batch(schema)?;
+    let version: Option<i64> =
+        transaction.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
             row.get(0)
-        })
-        .map_err(database_error)?;
+        })?;
     if version.unwrap_or(0) > SCHEMA_VERSION {
-        return Err(AppError::new(
-            ErrorCode::DatabaseFailed,
-            "Metadata was created by a newer Wordyful version.",
-        )
-        .detail("newer schema"));
+        return Err(MigrationError::NewerSchema);
     }
     if version.unwrap_or(0) < SCHEMA_VERSION {
-        transaction
-            .execute(
-                "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, ?2)",
-                params![SCHEMA_VERSION, now()],
-            )
-            .map_err(database_error)?;
+        transaction.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, ?2)",
+            params![SCHEMA_VERSION, now()],
+        )?;
     }
-    transaction.commit().map_err(database_error)
+    transaction.commit()?;
+    Ok(())
 }
 
 fn open_workspace(root: &Path) -> Result<Connection, AppError> {
@@ -520,11 +538,12 @@ fn open_global(app: &AppHandle) -> Result<Connection, AppError> {
     Ok(connection)
 }
 
+const CONNECTION_PRAGMAS: &str =
+    "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;";
+
 fn configure(connection: &Connection) -> Result<(), AppError> {
     connection
-        .execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;",
-        )
+        .execute_batch(CONNECTION_PRAGMAS)
         .map_err(database_error)
 }
 
@@ -776,6 +795,29 @@ mod tests {
             });
         assert!(preserved);
         assert!(open_workspace(root.path()).is_ok());
+    }
+
+    #[test]
+    fn a_busy_database_is_reported_and_never_set_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let mut holder = open_workspace(root.path()).unwrap();
+        upsert_document(&holder, &document("Draft.md")).unwrap();
+        // Holds the write lock past the busy timeout, as a slow write on a slow disk would.
+        let transaction = immediate(&mut holder).unwrap();
+
+        let error = migrate_workspace(root.path()).unwrap_err();
+        transaction.commit().unwrap();
+
+        assert_eq!(error.code, ErrorCode::DatabaseFailed);
+        assert!(!fs::read_dir(root.path().join(".wordyful"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".invalid-")));
+        let connection = open_workspace(root.path()).unwrap();
+        let documents: i64 = connection
+            .query_row("SELECT COUNT(*) FROM documents", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(documents, 1, "the healthy database keeps its metadata");
     }
 
     #[test]
