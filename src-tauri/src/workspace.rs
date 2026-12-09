@@ -2,17 +2,20 @@ use crate::error::{io_error, AppError, ErrorCode};
 use crate::filesystem_safety::{
     conditional_atomic_replace, read_markdown, AtomicWriteRequest as SafeWriteRequest, NoFaults,
 };
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
         Arc, Mutex,
     },
+    thread,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, State, Window};
 use unicode_normalization::UnicodeNormalization;
@@ -107,7 +110,12 @@ pub struct ExternalSaveResult {
     pub display_path: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// How long the watcher waits after the last visible change before it reports a burst.
+const WATCH_QUIET: Duration = Duration::from_millis(200);
+/// The longest a continuous stream of changes can delay a report.
+const WATCH_MAX_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum WorkspaceEvent {
     RescanRequired,
@@ -405,54 +413,29 @@ pub fn watch_workspace(
     let event_workspace_id = workspace_id.clone();
     let event_app = app.clone();
     let generation = Arc::clone(&session.generation);
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
-            Ok(event) => {
-                generation.fetch_add(1, Ordering::Relaxed);
-                for changed in &event.paths {
-                    if let Ok(relative) = changed.strip_prefix(&event_root) {
-                        if ignored_path(relative) {
-                            continue;
-                        }
-                        if is_markdown(relative) {
-                            let (modified_ns, size_bytes) = fs::metadata(changed)
-                                .map(|metadata| (modified_ns(&metadata), metadata.len()))
-                                .unwrap_or_else(|_| ("0".into(), 0));
-                            let _ = event_app.emit_to(
-                                &label,
-                                "workspace-event",
-                                serde_json::json!({
-                                    "workspaceId": event_workspace_id,
-                                    "event": WorkspaceEvent::ContentChanged {
-                                        path: transport_path(relative).unwrap_or_default(),
-                                        modified_ns,
-                                        size_bytes,
-                                    }
-                                }),
-                            );
-                        }
-                    }
+    let (sender, receiver) = mpsc::channel::<notify::Result<notify::Event>>();
+    // The coalescer thread ends on its own once the watcher, and with it `sender`, is dropped.
+    thread::Builder::new()
+        .name("wordyful-watcher".into())
+        .spawn(move || {
+            let mut emit = |event: WorkspaceEvent, detail: Option<String>| {
+                let mut payload = serde_json::json!({
+                    "workspaceId": event_workspace_id,
+                    "event": event,
+                });
+                if let Some(detail) = detail {
+                    payload["detail"] = detail.into();
                 }
-                let _ = event_app.emit_to(
-                    &label,
-                    "workspace-event",
-                    serde_json::json!({
-                        "workspaceId": event_workspace_id,
-                        "event": WorkspaceEvent::RescanRequired,
-                    }),
-                );
-            }
-            Err(error) => {
-                let _ = event_app.emit_to(
-                    &label,
-                    "workspace-event",
-                    serde_json::json!({
-                        "workspaceId": event_workspace_id,
-                        "event": WorkspaceEvent::RootUnavailable { reason: "watcher-error".into() },
-                        "detail": error.to_string(),
-                    }),
-                );
-            }
+                let _ = event_app.emit_to(&label, "workspace-event", payload);
+            };
+            coalesce_watch_events(
+                &event_root,
+                &receiver,
+                &generation,
+                WATCH_QUIET,
+                WATCH_MAX_DELAY,
+                &mut emit,
+            );
         })
         .map_err(|error| {
             AppError::new(
@@ -461,6 +444,16 @@ pub fn watch_workspace(
             )
             .detail(error.to_string())
         })?;
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let _ = sender.send(result);
+    })
+    .map_err(|error| {
+        AppError::new(
+            ErrorCode::PlatformUnavailable,
+            "The workspace could not be watched.",
+        )
+        .detail(error.to_string())
+    })?;
     watcher
         .watch(&root, RecursiveMode::Recursive)
         .map_err(|error| {
@@ -472,6 +465,121 @@ pub fn watch_workspace(
         })?;
     session.watcher = Some(watcher);
     Ok(())
+}
+
+/// The changes seen during one burst of watcher events.
+#[derive(Default)]
+struct WatchBatch {
+    rescan: bool,
+    /// Changed Markdown files, by transport path. Repeated events for a file collapse into one.
+    markdown: BTreeMap<String, PathBuf>,
+}
+
+impl WatchBatch {
+    /// Records one watcher event. Returns true when it touched something Wordyful shows.
+    /// Wordyful's own metadata, temp files, hidden files and plain reads do not count.
+    fn record(&mut self, root: &Path, event: &notify::Event) -> bool {
+        if matches!(event.kind, EventKind::Access(_)) {
+            return false;
+        }
+        // Overflow and path-less events are ambiguous: anything may have changed.
+        let mut relevant = event.need_rescan() || event.paths.is_empty();
+        for changed in &event.paths {
+            let Ok(relative) = changed.strip_prefix(root) else {
+                relevant = true;
+                continue;
+            };
+            if ignored_path(relative) {
+                continue;
+            }
+            relevant = true;
+            if is_markdown(relative) {
+                if let Ok(path) = transport_path(relative) {
+                    self.markdown.insert(path, changed.clone());
+                }
+            }
+        }
+        self.rescan |= relevant;
+        relevant
+    }
+
+    /// Emits one content event per changed Markdown file, then one rescan, and empties the batch.
+    fn flush(&mut self, emit: &mut impl FnMut(WorkspaceEvent, Option<String>)) {
+        for (path, absolute) in std::mem::take(&mut self.markdown) {
+            let (modified_ns, size_bytes) = fs::metadata(&absolute)
+                .map(|metadata| (modified_ns(&metadata), metadata.len()))
+                .unwrap_or_else(|_| ("0".into(), 0));
+            emit(
+                WorkspaceEvent::ContentChanged {
+                    path,
+                    modified_ns,
+                    size_bytes,
+                },
+                None,
+            );
+        }
+        if std::mem::take(&mut self.rescan) {
+            emit(WorkspaceEvent::RescanRequired, None);
+        }
+    }
+}
+
+/// Turns raw watcher results into workspace events. Only visible changes count, and a burst
+/// of them is reported once: after `quiet` passes with no further visible change, or
+/// `max_delay` after the burst began, whichever comes first. Returns once the watcher is dropped.
+fn coalesce_watch_events(
+    root: &Path,
+    receiver: &mpsc::Receiver<notify::Result<notify::Event>>,
+    generation: &AtomicU64,
+    quiet: Duration,
+    max_delay: Duration,
+    emit: &mut impl FnMut(WorkspaceEvent, Option<String>),
+) {
+    let mut batch = WatchBatch::default();
+    // When the pending burst began, and when it last saw a visible change.
+    let mut pending: Option<(Instant, Instant)> = None;
+    loop {
+        let received = match pending {
+            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some((first, last)) => {
+                let due = (last + quiet).min(first + max_delay);
+                let remaining = due.saturating_duration_since(Instant::now());
+                // Checked before receiving, so a steady stream cannot hold the report back.
+                if remaining.is_zero() {
+                    Err(RecvTimeoutError::Timeout)
+                } else {
+                    receiver.recv_timeout(remaining)
+                }
+            }
+        };
+        match received {
+            Ok(Ok(event)) => {
+                if batch.record(root, &event) {
+                    generation.fetch_add(1, Ordering::Relaxed);
+                    let now = Instant::now();
+                    pending = Some((pending.map_or(now, |(first, _)| first), now));
+                }
+            }
+            Ok(Err(error)) => {
+                batch.flush(emit);
+                pending = None;
+                emit(
+                    WorkspaceEvent::RootUnavailable {
+                        reason: "watcher-error".into(),
+                    },
+                    Some(error.to_string()),
+                );
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                batch.flush(emit);
+                pending = None;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                batch.flush(emit);
+                return;
+            }
+        }
+    }
 }
 
 fn scan_directory(
@@ -799,5 +907,160 @@ mod tests {
         assert!(!paths.iter().any(|path| path.contains("hidden")
             || path.contains("wordyful")
             || path.ends_with(".txt")));
+    }
+
+    fn change(path: PathBuf) -> notify::Event {
+        notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path)
+    }
+
+    /// Queues `events`, closes the channel and runs the coalescer until it drains them.
+    fn coalesce(
+        root: &Path,
+        events: Vec<notify::Result<notify::Event>>,
+        max_delay: Duration,
+    ) -> (Vec<(WorkspaceEvent, Option<String>)>, u64) {
+        let (sender, receiver) = mpsc::channel();
+        for event in events {
+            sender.send(event).unwrap();
+        }
+        drop(sender);
+        let generation = AtomicU64::new(0);
+        let mut emitted = Vec::new();
+        coalesce_watch_events(
+            root,
+            &receiver,
+            &generation,
+            Duration::from_secs(60),
+            max_delay,
+            &mut |event, detail| emitted.push((event, detail)),
+        );
+        (emitted, generation.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn watch_batch_ignores_metadata_hidden_and_access_events() {
+        let root = Path::new("/workspace");
+        let mut batch = WatchBatch::default();
+        for path in [
+            ".wordyful/workspace.db",
+            ".wordyful/workspace.db-wal",
+            ".wordyful",
+            ".wordyful-write-1234.tmp",
+            "Parts/.wordyful-write-5678.tmp",
+            ".hidden/Draft.md",
+        ] {
+            assert!(!batch.record(root, &change(root.join(path))), "{path}");
+        }
+        let read = notify::Event::new(EventKind::Access(notify::event::AccessKind::Open(
+            notify::event::AccessMode::Any,
+        )))
+        .add_path(root.join("Draft.md"));
+        assert!(!batch.record(root, &read));
+        assert!(!batch.rescan);
+        assert!(batch.markdown.is_empty());
+    }
+
+    #[test]
+    fn watch_batch_flags_visible_and_ambiguous_changes() {
+        let root = Path::new("/workspace");
+
+        let mut batch = WatchBatch::default();
+        assert!(batch.record(root, &change(root.join("Parts/Draft.md"))));
+        assert!(batch.rescan);
+        assert_eq!(
+            batch.markdown.keys().collect::<Vec<_>>(),
+            ["Parts/Draft.md"]
+        );
+
+        let mut batch = WatchBatch::default();
+        assert!(batch.record(root, &change(root.join("Folder"))));
+        assert!(batch.rescan);
+        assert!(batch.markdown.is_empty());
+
+        let mixed = change(root.join(".wordyful/workspace.db")).add_path(root.join("Draft.md"));
+        let overflow = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        for event in [
+            change(root.to_path_buf()),
+            change(PathBuf::from("/elsewhere/Draft.md")),
+            notify::Event::new(EventKind::Any),
+            overflow,
+            mixed,
+        ] {
+            let mut batch = WatchBatch::default();
+            assert!(batch.record(root, &event), "{event:?}");
+            assert!(batch.rescan, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn coalescer_turns_a_burst_into_one_rescan() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Draft.md"), b"draft").unwrap();
+        let mut events = Vec::new();
+        for _ in 0..5 {
+            events.push(Ok(change(root.path().join("Draft.md"))));
+            events.push(Ok(change(root.path().join(".wordyful/workspace.db"))));
+        }
+        let (emitted, generation) = coalesce(root.path(), events, Duration::from_secs(60));
+        assert_eq!(emitted.len(), 2, "{emitted:?}");
+        assert!(matches!(
+            &emitted[0],
+            (WorkspaceEvent::ContentChanged { path, size_bytes: 5, .. }, None) if path == "Draft.md"
+        ));
+        assert_eq!(emitted[1], (WorkspaceEvent::RescanRequired, None));
+        assert_eq!(generation, 5);
+    }
+
+    #[test]
+    fn coalescer_ignores_metadata_only_bursts() {
+        let root = tempfile::tempdir().unwrap();
+        let events = (0..5)
+            .map(|_| Ok(change(root.path().join(".wordyful/workspace.db"))))
+            .collect();
+        let (emitted, generation) = coalesce(root.path(), events, Duration::from_secs(60));
+        assert!(emitted.is_empty(), "{emitted:?}");
+        assert_eq!(generation, 0);
+    }
+
+    #[test]
+    fn coalescer_caps_latency_with_max_delay() {
+        let root = tempfile::tempdir().unwrap();
+        let events = vec![
+            Ok(change(root.path().join("Folder"))),
+            Ok(change(root.path().join("Folder"))),
+        ];
+        let (emitted, _) = coalesce(root.path(), events, Duration::ZERO);
+        assert_eq!(
+            emitted,
+            [
+                (WorkspaceEvent::RescanRequired, None),
+                (WorkspaceEvent::RescanRequired, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn coalescer_flushes_pending_changes_before_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let events = vec![
+            Ok(change(root.path().join("Draft.md"))),
+            Err(notify::Error::generic("watch lost")),
+        ];
+        let (emitted, _) = coalesce(root.path(), events, Duration::from_secs(60));
+        assert_eq!(emitted.len(), 3, "{emitted:?}");
+        assert!(matches!(
+            &emitted[0],
+            (WorkspaceEvent::ContentChanged { path, size_bytes: 0, .. }, None) if path == "Draft.md"
+        ));
+        assert_eq!(emitted[1], (WorkspaceEvent::RescanRequired, None));
+        assert_eq!(
+            emitted[2],
+            (
+                WorkspaceEvent::RootUnavailable {
+                    reason: "watcher-error".into()
+                },
+                Some("watch lost".into())
+            )
+        );
     }
 }
