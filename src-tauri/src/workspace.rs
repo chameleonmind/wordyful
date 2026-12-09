@@ -483,10 +483,15 @@ fn write_copy(
         ));
     }
     // A window with the destination's folder open can see the new file as soon as it exists.
-    // Holding the per-path save lock from before the file appears until its bytes are synced
-    // makes any save to it wait, then fail its hash check, instead of replacing the copy
-    // mid-write. Lock order: namespace, then path.
-    let namespace = share_namespace();
+    // Both locks are held from before the file appears until its bytes are synced: the path
+    // lock makes a save to it wait, then fail its hash check, and the namespace lock keeps it
+    // from being renamed to a name whose saves that path lock would not stop. Either way the
+    // copy cannot be replaced mid-write. Lock order: namespace, then path.
+    //
+    // Writing a temp file and moving it into place without replacing would avoid holding the
+    // namespace, but FAT and exFAT drives, a likely place for a rescued copy, support neither
+    // an exclusive rename nor hard links.
+    let _namespace = share_namespace();
     let path_lock = path_lock(&destination);
     let _path_guard = path_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let mut file = OpenOptions::new()
@@ -494,7 +499,6 @@ fn write_copy(
         .create_new(true)
         .open(&destination)
         .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
-    drop(namespace);
     on_created();
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
@@ -1183,6 +1187,43 @@ mod tests {
         assert_eq!(snapshot.path, "Copy.md");
         assert_eq!(snapshot.bytes, b"rescued text");
         assert_eq!(snapshot.content_hash, sha256(b"rescued text").to_string());
+    }
+
+    #[test]
+    fn a_copy_cannot_be_moved_and_saved_over_while_it_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let destination = root.join("Copy.md");
+        let mut other_window = None;
+        // While the copy is still empty, another window renames it and saves to its new name,
+        // and gets time to finish unless something holds it back.
+        let on_created = || {
+            let root = root.clone();
+            other_window = Some(thread::spawn(move || {
+                relocate(&root, "Copy.md", "Moved.md")?;
+                let request = AtomicWriteDto {
+                    workspace_id: "workspace".into(),
+                    path: "Moved.md".into(),
+                    bytes: b"other window".to_vec(),
+                    expected_hash: sha256(b"").to_string(),
+                    revision: 1,
+                };
+                replace_document(&root, &request, &mut NoFaults)
+            }));
+            thread::sleep(Duration::from_millis(200));
+        };
+
+        write_copy(
+            &root,
+            destination.to_string_lossy().into(),
+            b"rescued text",
+            on_created,
+        )
+        .unwrap();
+
+        let error = other_window.unwrap().join().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::ExternalConflict);
+        assert_eq!(fs::read(root.join("Moved.md")).unwrap(), b"rescued text");
     }
 
     #[test]
