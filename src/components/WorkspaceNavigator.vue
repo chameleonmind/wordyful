@@ -394,6 +394,10 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
           <span aria-hidden="true">•••</span>
         </button>
       </div>
+      <div v-if="state.liveUpdatesUnavailable" class="tree-notice">
+        <p>Changes made outside Wordyful will not appear here until you refresh.</p>
+        <button type="button" @click="controller.refreshWorkspace()">Refresh</button>
+      </div>
       <div role="tree" :aria-label="`${state.workspace?.displayName} files`">
         <button
           v-for="(entry, index) in visibleEntries"

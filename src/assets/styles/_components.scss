@@ -63,6 +63,25 @@
   font-size: 0.66rem;
 }
 
+.live-updates-status {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--warning);
+  font-size: 0.66rem;
+}
+
+.live-updates-status button,
+.tree-notice button {
+  min-height: 1.75rem;
+  border-radius: 6px;
+  padding: 0.25rem 0.5rem;
+  color: var(--warning);
+  background: var(--warning-soft);
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
 .resolve-conflict {
   min-height: 1.75rem;
   border-radius: 6px;
@@ -318,6 +337,20 @@
 
 .more-button {
   letter-spacing: 0.06em;
+}
+
+.tree-notice {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0.25rem 0.45rem 0.5rem 0.6rem;
+  color: var(--warning);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.tree-notice button {
+  flex: none;
 }
 
 .tree-entry {

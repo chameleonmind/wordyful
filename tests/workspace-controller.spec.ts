@@ -42,13 +42,14 @@ function stubWindow(): WindowAdapter {
   }
 }
 
-async function openWorkspace() {
+async function openWorkspace({ watchAvailable = true } = {}) {
   const filesystem = new InMemoryWorkspaceFilesystem({
     documents: {
       'Draft.md': encoder.encode('# Draft\n'),
       'Other.md': encoder.encode('# Other\n'),
     },
   })
+  filesystem.watchAvailable = watchAvailable
   const controller = new WorkspaceController({
     filesystem,
     metadata: new InMemoryMetadataRepository(),
@@ -64,6 +65,8 @@ async function openWorkspace() {
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+const paths = (controller: WorkspaceController) =>
+  controller.current.entries.map(({ path }) => path)
 
 describe('WorkspaceController watcher events', () => {
   it('does not rescan the tree when only file content changed', async () => {
@@ -82,6 +85,20 @@ describe('WorkspaceController watcher events', () => {
     controller.dispose()
   })
 
+  it('reloads a read-only document after an external content change', async () => {
+    const { controller, filesystem } = await openWorkspace()
+    await filesystem.replaceExternally('Other.md', encoder.encode('![Cover](cover.png)\n'))
+    await controller.openDocument('Other.md')
+    expect(controller.current.screen).toBe('document-read-only')
+
+    await filesystem.replaceExternally('Other.md', encoder.encode('# Other\n'))
+
+    await vi.waitFor(() => expect(controller.current.screen).toBe('document-editable'))
+    expect(controller.current.diagnostics).toEqual([])
+    expect(controller.current.externalReloaded).toBe(true)
+    controller.dispose()
+  })
+
   it('rescans the tree once when the tree changed', async () => {
     const { controller, filesystem, scan } = await openWorkspace()
     await filesystem.createDocument(filesystem.descriptor.id, 'New.md')
@@ -93,7 +110,6 @@ describe('WorkspaceController watcher events', () => {
 
   it('keeps the newer tree when an older scan finishes last', async () => {
     const { controller, filesystem, scan } = await openWorkspace()
-    const paths = () => controller.current.entries.map(({ path }) => path)
     const staleSnapshot = await filesystem.scan(filesystem.descriptor.id)
     let finishStaleScan = () => {}
     scan.mockImplementationOnce(
@@ -105,11 +121,67 @@ describe('WorkspaceController watcher events', () => {
     const staleRefresh = controller.refreshTree()
 
     await filesystem.createDocument(filesystem.descriptor.id, 'New.md')
-    await vi.waitFor(() => expect(paths()).toContain('New.md'))
+    await vi.waitFor(() => expect(paths(controller)).toContain('New.md'))
     finishStaleScan()
     await staleRefresh
 
-    expect(paths()).toContain('New.md')
+    expect(paths(controller)).toContain('New.md')
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController without live updates', () => {
+  it('opens the workspace when the folder watch cannot start', async () => {
+    const { controller } = await openWorkspace({ watchAvailable: false })
+    expect(controller.current.screen).toBe('document-editable')
+    expect(paths(controller)).toEqual(['Draft.md', 'Other.md'])
+    expect(controller.current.liveUpdatesUnavailable).toBe(true)
+    controller.dispose()
+  })
+
+  it('picks up outside changes when refreshed', async () => {
+    const { controller, filesystem } = await openWorkspace({ watchAvailable: false })
+    await filesystem.createDocument(filesystem.descriptor.id, 'New.md')
+    await filesystem.replaceExternally('Draft.md', encoder.encode('# External\n'))
+    await settle()
+    expect(paths(controller)).not.toContain('New.md')
+    expect(controller.current.externalReloaded).toBe(false)
+
+    await controller.refreshWorkspace()
+
+    expect(paths(controller)).toContain('New.md')
+    expect(controller.current.externalReloaded).toBe(true)
+    expect(controller.current.liveUpdatesUnavailable).toBe(true)
+    controller.dispose()
+  })
+
+  it('reloads a read-only document fixed outside Wordyful when refreshed', async () => {
+    const { controller, filesystem } = await openWorkspace({ watchAvailable: false })
+    await filesystem.replaceExternally('Other.md', encoder.encode('![Cover](cover.png)\n'))
+    await controller.openDocument('Other.md')
+    expect(controller.current.screen).toBe('document-read-only')
+
+    await filesystem.replaceExternally('Other.md', encoder.encode('# Other\n'))
+    await controller.refreshWorkspace()
+
+    expect(controller.current.screen).toBe('document-editable')
+    expect(controller.current.diagnostics).toEqual([])
+    expect(controller.current.externalReloaded).toBe(true)
+    controller.dispose()
+  })
+
+  it('resumes live updates when a refresh can start the watch', async () => {
+    const { controller, filesystem, scan } = await openWorkspace({ watchAvailable: false })
+    filesystem.watchAvailable = true
+
+    await controller.refreshWorkspace()
+    expect(controller.current.liveUpdatesUnavailable).toBe(false)
+
+    scan.mockClear()
+    await filesystem.createDocument(filesystem.descriptor.id, 'New.md')
+    await settle()
+    expect(scan).toHaveBeenCalledTimes(1)
+    expect(paths(controller)).toContain('New.md')
     controller.dispose()
   })
 })

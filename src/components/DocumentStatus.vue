@@ -8,10 +8,11 @@ const props = defineProps<{
   screen: ApplicationScreen
   saveState: SaveState
   metadataDegraded: boolean
+  liveUpdatesUnavailable: boolean
   conflictDialogOpen: boolean
 }>()
 
-const emit = defineEmits<{ resolve: [] }>()
+const emit = defineEmits<{ resolve: []; refresh: [] }>()
 
 const label = computed(() => {
   if (props.screen === 'document-loading') return 'Opening…'
@@ -44,5 +45,11 @@ const needsAttention = computed(() => ['failed', 'conflicted'].includes(props.sa
     >
       Resolve
     </button>
+    <div class="live-updates-status" aria-live="polite">
+      <template v-if="liveUpdatesUnavailable">
+        <p>Outside changes not tracked</p>
+        <button type="button" @click="emit('refresh')">Refresh</button>
+      </template>
+    </div>
   </div>
 </template>
