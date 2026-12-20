@@ -55,6 +55,22 @@ async function harness() {
   }
 }
 
+/** Records every write's text and holds the first one open until `release()`. */
+function gateFirstWrite(target: Awaited<ReturnType<typeof harness>>) {
+  const originalWrite = target.filesystem.atomicWrite.bind(target.filesystem)
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const writes: string[] = []
+  target.filesystem.atomicWrite = async (request: AtomicWriteRequest): Promise<FileSnapshot> => {
+    writes.push(new TextDecoder().decode(request.bytes))
+    if (writes.length === 1) await gate
+    return originalWrite(request)
+  }
+  return { writes, release: () => release() }
+}
+
 describe('PersistenceCoordinator', () => {
   it('uses a 750 ms trailing debounce and writes only the latest revision', async () => {
     vi.useFakeTimers()
@@ -83,17 +99,7 @@ describe('PersistenceCoordinator', () => {
   it('keeps a newer revision dirty and saves it after an in-flight write', async () => {
     vi.useFakeTimers()
     const target = await harness()
-    const originalWrite = target.filesystem.atomicWrite.bind(target.filesystem)
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    let writes = 0
-    target.filesystem.atomicWrite = async (request: AtomicWriteRequest): Promise<FileSnapshot> => {
-      writes += 1
-      if (writes === 1) await gate
-      return originalWrite(request)
-    }
+    const gate = gateFirstWrite(target)
 
     target.setMarkdown('# Revision one\n')
     target.coordinator.documentChanged(1)
@@ -101,13 +107,74 @@ describe('PersistenceCoordinator', () => {
     target.setMarkdown('# Revision two\n')
     target.coordinator.documentChanged(2)
     await vi.advanceTimersByTimeAsync(750)
-    expect(writes).toBe(1)
+    expect(gate.writes).toHaveLength(1)
     expect(target.coordinator.snapshot.saveState).toBe('scheduled')
-    release()
+    gate.release()
     await vi.runAllTimersAsync()
-    await vi.waitFor(() => expect(writes).toBe(2))
+    await vi.waitFor(() => expect(gate.writes).toHaveLength(2))
     expect(target.coordinator.snapshot.saveState).toBe('clean')
     vi.useRealTimers()
+  })
+
+  it('does not rewrite the same content when a manual save lands during an autosave', async () => {
+    vi.useFakeTimers()
+    const target = await harness()
+    const gate = gateFirstWrite(target)
+
+    target.setMarkdown('# One\n')
+    target.coordinator.documentChanged(1)
+    await vi.advanceTimersByTimeAsync(750)
+    await vi.waitFor(() => expect(gate.writes).toHaveLength(1))
+    target.setMarkdown('# Two\n')
+    target.coordinator.documentChanged(2)
+    const saved = target.coordinator.flush('manual')
+    gate.release()
+    expect(await saved).toBe(true)
+
+    const statesAfterSave = target.states.length
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.runAllTimersAsync()
+    expect(target.states.slice(statesAfterSave)).toEqual([])
+    expect(gate.writes).toEqual(['# One\n', '# Two\n'])
+    expect(target.coordinator.snapshot.saveState).toBe('clean')
+    vi.useRealTimers()
+  })
+
+  it('writes a newer revision once when a manual save waits on an autosave slower than the debounce', async () => {
+    vi.useFakeTimers()
+    const target = await harness()
+    const gate = gateFirstWrite(target)
+
+    target.setMarkdown('# One\n')
+    target.coordinator.documentChanged(1)
+    await vi.advanceTimersByTimeAsync(750)
+    await vi.waitFor(() => expect(gate.writes).toHaveLength(1))
+    target.setMarkdown('# Two\n')
+    target.coordinator.documentChanged(2)
+    const saved = target.coordinator.flush('manual')
+    await vi.advanceTimersByTimeAsync(800)
+    gate.release()
+    expect(await saved).toBe(true)
+
+    expect(gate.writes).toEqual(['# One\n', '# Two\n'])
+    expect(target.coordinator.snapshot.saveState).toBe('clean')
+    vi.useRealTimers()
+  })
+
+  it('writes once when two manual saves are requested together', async () => {
+    const target = await harness()
+    const write = vi.spyOn(target.filesystem, 'atomicWrite')
+    target.setMarkdown('# Once\n')
+    target.coordinator.documentChanged(1)
+
+    const results = await Promise.all([
+      target.coordinator.flush('manual'),
+      target.coordinator.flush('manual'),
+    ])
+
+    expect(results).toEqual([true, true])
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(target.coordinator.snapshot.saveState).toBe('clean')
   })
 
   it('turns a dirty external edit into a conflict without overwriting disk', async () => {

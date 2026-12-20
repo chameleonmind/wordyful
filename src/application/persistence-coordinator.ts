@@ -200,22 +200,38 @@ export class PersistenceCoordinator {
     }, delay)
   }
 
-  private async startSave(): Promise<boolean> {
+  // Synchronous until `inFlight` is claimed, so two callers can never both start a write.
+  private startSave(): Promise<boolean> {
     if (this.inFlight) return this.inFlight
     const session = this.session
-    if (!session || this.state.saveState === 'conflicted') return false
+    if (!session || this.state.saveState === 'conflicted') return Promise.resolve(false)
     const serialized = this.editor.serialize()
-    if (!serialized.ok) return true
+    if (!serialized.ok) return Promise.resolve(true)
+    // This save covers every revision so far; a pending timer could only rewrite the same bytes.
+    this.cancelTimer()
     const revision = session.revision
     const baseHash = session.baseSnapshot.contentHash
     const bytes = reassembleDocument(serialized.markdown, session.envelope)
-    const candidateHash = await hashBytes(bytes)
-    this.pendingCandidateHash = candidateHash
-    this.setState({ saveState: 'saving', error: undefined })
+    const save = this.runSave(session, revision, baseHash, bytes)
+    this.inFlight = save
+    return save
+  }
 
-    this.inFlight = this.performSave(session, revision, baseHash, bytes, candidateHash)
-    const result = await this.inFlight
-    this.inFlight = undefined
+  private async runSave(
+    session: EditableDocumentSession,
+    revision: number,
+    baseHash: string,
+    bytes: Uint8Array,
+  ): Promise<boolean> {
+    let result: boolean
+    try {
+      const candidateHash = await hashBytes(bytes)
+      this.pendingCandidateHash = candidateHash
+      this.setState({ saveState: 'saving', error: undefined })
+      result = await this.performSave(session, revision, baseHash, bytes, candidateHash)
+    } finally {
+      this.inFlight = undefined
+    }
 
     if (
       this.session === session &&
