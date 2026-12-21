@@ -439,15 +439,25 @@ fn wait_for_decision(
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        receiver
+        let event = receiver
             .recv_timeout(remaining)
             .expect("watcher emitted a relevant event before timeout")
             .expect("watcher event succeeded");
+        if !event.paths.iter().any(|changed| changed == path) {
+            continue;
+        }
         let decision = reconcile_watch_hint(path, base, pending).unwrap();
         if expected(&decision) {
             return decision;
         }
     }
+}
+
+/// Discards watcher events until none arrives for a moment, so that only what happens next
+/// can satisfy a later check.
+#[cfg(target_os = "macos")]
+fn drain_until_quiet(receiver: &mpsc::Receiver<notify::Result<notify::Event>>) {
+    while receiver.recv_timeout(Duration::from_millis(500)).is_ok() {}
 }
 
 #[cfg(target_os = "macos")]
@@ -456,6 +466,8 @@ fn real_watcher_hints_distinguish_self_write_from_external_write() {
     use notify::{RecursiveMode, Watcher};
 
     let (_root, path) = markdown_file(OLD_BYTES);
+    // Watchers report the real path, which for a temporary folder lies behind a symlink.
+    let path = fs::canonicalize(path).unwrap();
     let base = read_markdown(&path).unwrap();
     let (sender, receiver) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |event| {
@@ -484,7 +496,10 @@ fn real_watcher_hints_distinguish_self_write_from_external_write() {
         |decision| matches!(decision, WatchDecision::SelfWrite(_)),
     );
 
-    fs::write(&path, b"external after self-write").expect("write external version");
+    // The save replaced the file. Once its events have settled, only an event for the write
+    // in place below can satisfy the check that follows.
+    drain_until_quiet(&receiver);
+    fs::write(&path, b"external after self-write").expect("write external version in place");
     wait_for_decision(&receiver, &path, result.snapshot.hash, None, |decision| {
         matches!(decision, WatchDecision::ExternalChange(_))
     });
@@ -497,6 +512,7 @@ fn measures_twenty_one_mib_writes_and_watcher_observation() {
     use notify::{RecursiveMode, Watcher};
 
     let (_root, path) = markdown_file(OLD_BYTES);
+    let path = fs::canonicalize(path).unwrap();
     let (sender, receiver) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |event| {
         let _ = sender.send(event);

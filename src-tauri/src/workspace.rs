@@ -1541,67 +1541,133 @@ mod tests {
         assert_eq!(content_changes(&emitted), ["Draft.md"]);
     }
 
-    /// Saves through a real watch of the folder, with the shipped timings, so the watcher's
-    /// paths must match the ones saves record.
+    /// A real recursive watch of a folder, feeding the shipped coalescer with the shipped
+    /// timings, as `start_watcher` sets it up for a window.
+    #[cfg(target_os = "macos")]
+    struct RealWatch {
+        watcher: RecommendedWatcher,
+        coalescer: thread::JoinHandle<()>,
+        emitted: mpsc::Receiver<WorkspaceEvent>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl RealWatch {
+        /// Watches `root` for the window whose saves `self_writes` records.
+        fn start(root: &Path, self_writes: &Arc<SelfWrites>) -> Self {
+            let (sender, receiver) = mpsc::channel();
+            let (emitted_sender, emitted) = mpsc::channel();
+            let coalescer = {
+                let root = root.to_path_buf();
+                let self_writes = Arc::clone(self_writes);
+                thread::spawn(move || {
+                    coalesce_watch_events(
+                        &root,
+                        &receiver,
+                        &AtomicU64::new(0),
+                        &self_writes,
+                        WATCH_QUIET,
+                        WATCH_MAX_DELAY,
+                        &mut |event, _| {
+                            let _ = emitted_sender.send(event);
+                        },
+                    );
+                })
+            };
+            let mut watcher = notify::recommended_watcher(move |result| {
+                let _ = sender.send(result);
+            })
+            .unwrap();
+            watcher.watch(root, RecursiveMode::Recursive).unwrap();
+            Self {
+                watcher,
+                coalescer,
+                emitted,
+            }
+        }
+
+        /// The documents reported as changed before the watch goes quiet.
+        fn changed(&self) -> Vec<String> {
+            let mut paths = Vec::new();
+            while let Ok(event) = self.emitted.recv_timeout(WATCH_MAX_DELAY) {
+                if let WorkspaceEvent::ContentChanged { path, .. } = event {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            paths.sort();
+            paths
+        }
+
+        fn stop(self) {
+            drop(self.watcher);
+            self.coalescer.join().unwrap();
+        }
+    }
+
+    /// Saves through a real watch of the folder, so the watcher's paths must match the ones
+    /// saves record.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_real_watch_reports_saves_from_elsewhere_but_not_this_windows() {
-        use notify::Watcher as _;
-
         let root = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(root.path()).unwrap();
         fs::write(root.join("Draft.md"), b"base").unwrap();
         let this_window = Arc::new(SelfWrites::default());
-        let (sender, receiver) = mpsc::channel();
-        let (emitted_sender, emitted) = mpsc::channel();
-        let coalescer = {
-            let root = root.clone();
-            let this_window = Arc::clone(&this_window);
-            thread::spawn(move || {
-                coalesce_watch_events(
-                    &root,
-                    &receiver,
-                    &AtomicU64::new(0),
-                    &this_window,
-                    WATCH_QUIET,
-                    WATCH_MAX_DELAY,
-                    &mut |event, _| {
-                        let _ = emitted_sender.send(event);
-                    },
-                );
-            })
-        };
-        let mut watcher = notify::recommended_watcher(move |result| {
-            let _ = sender.send(result);
-        })
-        .unwrap();
-        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
-        // Whether a content event for Draft.md arrives before the watch goes quiet.
-        let draft_changed = || {
-            let mut events = Vec::new();
-            while let Ok(event) = emitted.recv_timeout(WATCH_MAX_DELAY) {
-                events.push(event);
-            }
-            events.iter().any(|event| match event {
-                WorkspaceEvent::ContentChanged { path, .. } => path == "Draft.md",
-                _ => false,
-            })
-        };
+        let watch = RealWatch::start(&root, &this_window);
 
         save(&root, &SelfWrites::default(), "Draft.md", b"base", b"other").unwrap();
-        assert!(draft_changed(), "another window's save");
+        assert_eq!(watch.changed(), ["Draft.md"], "another window's save");
 
-        save(&root, &this_window, "Draft.md", b"other", b"this").unwrap();
-        assert!(!draft_changed(), "this window's save");
+        // Every save replaces the file, and a write in place after it must still be seen.
+        // Losing the watch on a replaced file depends on timing, so this repeats.
+        let mut base = b"other".to_vec();
+        for round in 1..=3 {
+            let saved = format!("this window, save {round}").into_bytes();
+            save(&root, &this_window, "Draft.md", &base, &saved).unwrap();
+            let changed = watch.changed();
+            assert!(
+                changed.is_empty(),
+                "this window's save {round}: {changed:?}"
+            );
 
-        // Replaced, not written in place: notify's kqueue watch of a file can end when the
-        // file is replaced, so a later write in place is not reliably seen at all.
+            let outside = format!("outside, in place {round}").into_bytes();
+            fs::write(root.join("Draft.md"), &outside).unwrap();
+            assert_eq!(
+                watch.changed(),
+                ["Draft.md"],
+                "a write in place after save {round}"
+            );
+            base = outside;
+        }
+
         fs::write(root.join("outside.tmp"), b"outside, replaced").unwrap();
         fs::rename(root.join("outside.tmp"), root.join("Draft.md")).unwrap();
-        assert!(draft_changed(), "a replacement");
+        assert_eq!(watch.changed(), ["Draft.md"], "a replacement");
 
-        drop(watcher);
-        coalescer.join().unwrap();
+        watch.stop();
+    }
+
+    /// Documents that appear in a folder together are each watched for writes in place.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_watch_sees_writes_to_documents_that_appeared_together() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let watch = RealWatch::start(&root, &Arc::new(SelfWrites::default()));
+        let names = ["A.md", "B.md", "C.md"];
+
+        for name in names {
+            fs::write(root.join(name), b"new").unwrap();
+        }
+        watch.changed();
+
+        for name in names {
+            fs::write(root.join(name), b"changed in place").unwrap();
+        }
+        assert_eq!(watch.changed(), names);
+
+        watch.stop();
     }
 
     #[test]
