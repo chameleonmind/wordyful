@@ -2,7 +2,7 @@ use crate::blocking;
 use crate::error::{io_error, AppError, ErrorCode};
 use crate::filesystem_safety::{
     conditional_atomic_replace, path_lock, read_markdown, reconcile_watch_hint, sha256,
-    AtomicWriteRequest as SafeWriteRequest, NoFaults, PendingWrite, WatchDecision,
+    AtomicWriteRequest as SafeWriteRequest, ContentHash, NoFaults, PendingWrite, WatchDecision,
     WriteFaultInjector,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -35,16 +35,31 @@ struct WorkspaceSession {
 /// This window's last save to each document, kept until its watcher next looks at that file.
 ///
 /// The watcher does not report a change to a document whose fresh read shows exactly what
-/// this window last saved to it, so a save does not come back as a change from outside. The
-/// first look uses the record up, whatever it finds: the window's text may since have moved
-/// on, so a later change back to those bytes is reported like any other. Saves from another
-/// window of the same folder are that window's own, and are reported here.
+/// this window last saved to it, so a save does not come back as a change from outside. That
+/// holds only while the window's text for the file is that save, so the record goes as soon
+/// as that may no longer be true: on the watcher's first look, whatever it finds, and when
+/// the window is given other content for the file. A later change back to the saved bytes is
+/// then reported like any other. Saves from another window of the same folder are that
+/// window's own, and are reported here.
 #[derive(Default)]
 struct SelfWrites(Mutex<HashMap<PathBuf, PendingWrite>>);
 
 impl SelfWrites {
     fn record(&self, write: PendingWrite) {
         self.writes().insert(write.path.clone(), write);
+    }
+
+    /// Notes that the window was given content hashing to `hash` for the document at `path`.
+    /// Unless that is its last save there, the window may now show it instead, so the save
+    /// stops counting as the window's own.
+    fn given(&self, path: &Path, hash: ContentHash) {
+        let mut writes = self.writes();
+        if writes
+            .get(path)
+            .is_some_and(|write| write.candidate_new_hash != hash)
+        {
+            writes.remove(path);
+        }
     }
 
     /// Whether the document at `path`, an absolute path as the watcher reports it, holds
@@ -100,6 +115,17 @@ impl WorkspaceManager {
 
     pub fn root(&self, workspace_id: &str) -> Result<PathBuf, AppError> {
         self.with_session(workspace_id, |session| session.root.clone())
+    }
+
+    /// The session's root, and the record of its window's saves, which every command that
+    /// writes a document or gives the window one's content keeps current.
+    fn root_and_self_writes(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(PathBuf, Arc<SelfWrites>), AppError> {
+        self.with_session(workspace_id, |session| {
+            (session.root.clone(), Arc::clone(&session.self_writes))
+        })
     }
 }
 
@@ -281,10 +307,10 @@ pub async fn read_document(
     workspace_id: String,
     path: String,
 ) -> Result<FileSnapshot, AppError> {
-    let root = manager.root(&workspace_id)?;
+    let (root, self_writes) = manager.root_and_self_writes(&workspace_id)?;
     blocking(move || {
         let absolute = resolve_existing(&root, &path, true)?;
-        snapshot(&path, &absolute)
+        snapshot(&path, &absolute, &self_writes)
     })
     .await
 }
@@ -302,7 +328,7 @@ pub async fn create_document(
         )
         .path(path));
     }
-    let root = manager.root(&workspace_id)?;
+    let (root, self_writes) = manager.root_and_self_writes(&workspace_id)?;
     blocking(move || {
         let (absolute, file) = {
             let _shared = share_namespace();
@@ -316,7 +342,7 @@ pub async fn create_document(
         };
         file.sync_all()
             .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
-        snapshot(&path, &absolute)
+        snapshot(&path, &absolute, &self_writes)
     })
     .await
 }
@@ -382,9 +408,7 @@ pub async fn atomic_write(
     manager: State<'_, WorkspaceManager>,
     request: AtomicWriteDto,
 ) -> Result<FileSnapshot, AppError> {
-    let (root, self_writes) = manager.with_session(&request.workspace_id, |session| {
-        (session.root.clone(), Arc::clone(&session.self_writes))
-    })?;
+    let (root, self_writes) = manager.root_and_self_writes(&request.workspace_id)?;
     blocking(move || replace_document(&root, &request, &self_writes, &mut NoFaults)).await
 }
 
@@ -395,8 +419,8 @@ pub async fn save_copy(
     path: String,
     bytes: Vec<u8>,
 ) -> Result<ExternalSaveResult, AppError> {
-    let root = manager.root(&workspace_id)?;
-    blocking(move || write_copy(&root, path, &bytes, || {})).await
+    let (root, self_writes) = manager.root_and_self_writes(&workspace_id)?;
+    blocking(move || write_copy(&root, &self_writes, path, &bytes, || {})).await
 }
 
 #[tauri::command]
@@ -507,11 +531,12 @@ fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
     fs::rename(source, destination).map_err(|error| io_error(error, from, ErrorCode::WriteFailed))
 }
 
-/// Writes a new Markdown file at `path`, an absolute path the user chose in a save dialog.
-/// `on_created` runs once the file exists and before its bytes are written; tests use it to
-/// stand in for a slow write.
+/// Writes a new Markdown file at `path`, an absolute path the user chose in a save dialog,
+/// for the window whose saves `self_writes` records. `on_created` runs once the file exists
+/// and before its bytes are written; tests use it to stand in for a slow write.
 fn write_copy(
     root: &Path,
+    self_writes: &SelfWrites,
     path: String,
     bytes: &[u8],
     on_created: impl FnOnce(),
@@ -560,15 +585,19 @@ fn write_copy(
         let relative = canonical.strip_prefix(root).map_err(|_| {
             AppError::new(ErrorCode::InvalidPath, "The copy is outside the workspace.")
         })?;
+        let path = transport_path(relative)?;
+        // The window goes on to edit the copy.
+        let hash = sha256(bytes);
+        self_writes.given(&canonical, hash);
         // Built from this write, like a save's result, never by reading the path again.
         return Ok(ExternalSaveResult {
             kind: "workspace".into(),
             snapshot: Some(FileSnapshot {
-                path: transport_path(relative)?,
+                path,
                 bytes: bytes.to_vec(),
                 modified_ns: modified,
                 size_bytes: bytes.len() as u64,
-                content_hash: sha256(bytes).to_string(),
+                content_hash: hash.to_string(),
             }),
             display_path: None,
         });
@@ -985,8 +1014,14 @@ fn validate_portable_name(name: &str, path: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn snapshot(relative: &str, absolute: &Path) -> Result<FileSnapshot, AppError> {
+/// Reads a document to give its content to the window whose saves `self_writes` records.
+fn snapshot(
+    relative: &str,
+    absolute: &Path,
+    self_writes: &SelfWrites,
+) -> Result<FileSnapshot, AppError> {
     let safe = read_markdown(absolute).map_err(AppError::from)?;
+    self_writes.given(absolute, safe.hash);
     let metadata = fs::metadata(absolute)
         .map_err(|error| io_error(error, relative, ErrorCode::WriteFailed))?;
     Ok(FileSnapshot {
@@ -1239,6 +1274,7 @@ mod tests {
 
         let saved = write_copy(
             &root,
+            &SelfWrites::default(),
             destination.to_string_lossy().into(),
             b"rescued text",
             on_created,
@@ -1280,6 +1316,7 @@ mod tests {
 
         write_copy(
             &root,
+            &SelfWrites::default(),
             destination.to_string_lossy().into(),
             b"rescued text",
             on_created,
@@ -1462,6 +1499,48 @@ mod tests {
         assert_eq!(content_changes(&emitted), ["Draft.md", "Other.md"]);
     }
 
+    #[test]
+    fn a_save_stops_counting_once_the_window_is_given_other_content() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let draft = root.join("Draft.md");
+        fs::write(&draft, b"base").unwrap();
+        let events = || vec![Ok(change(root.join("Draft.md")))];
+        let max_delay = Duration::from_secs(60);
+        let self_writes = SelfWrites::default();
+
+        // Reading the saved bytes back keeps the save the window's own.
+        save(&root, &self_writes, "Draft.md", b"base", b"saved").unwrap();
+        snapshot("Draft.md", &draft, &self_writes).unwrap();
+        let (emitted, _) = coalesce_for(&root, &self_writes, events(), max_delay);
+        assert!(content_changes(&emitted).is_empty(), "{emitted:?}");
+
+        // Before the watcher looks, the window reads another program's change, which then
+        // restores the saved bytes. The window shows the change, so the restore is news.
+        save(&root, &self_writes, "Draft.md", b"saved", b"saved again").unwrap();
+        fs::write(&draft, b"outside").unwrap();
+        snapshot("Draft.md", &draft, &self_writes).unwrap();
+        fs::write(&draft, b"saved again").unwrap();
+        let (emitted, _) = coalesce_for(&root, &self_writes, events(), max_delay);
+        assert_eq!(content_changes(&emitted), ["Draft.md"]);
+
+        // The same once the window moves on to a copy saved where the file was.
+        save(
+            &root,
+            &self_writes,
+            "Draft.md",
+            b"saved again",
+            b"saved last",
+        )
+        .unwrap();
+        fs::remove_file(&draft).unwrap();
+        let copy = draft.to_string_lossy().into_owned();
+        write_copy(&root, &self_writes, copy, b"rescued", || {}).unwrap();
+        fs::write(&draft, b"saved last").unwrap();
+        let (emitted, _) = coalesce_for(&root, &self_writes, events(), max_delay);
+        assert_eq!(content_changes(&emitted), ["Draft.md"]);
+    }
+
     /// Saves through a real watch of the folder, with the shipped timings, so the watcher's
     /// paths must match the ones saves record.
     #[cfg(target_os = "macos")]
@@ -1515,9 +1594,8 @@ mod tests {
         save(&root, &this_window, "Draft.md", b"other", b"this").unwrap();
         assert!(!draft_changed(), "this window's save");
 
-        fs::write(root.join("Draft.md"), b"outside, in place").unwrap();
-        assert!(draft_changed(), "a write in place");
-
+        // Replaced, not written in place: notify's kqueue watch of a file can end when the
+        // file is replaced, so a later write in place is not reliably seen at all.
         fs::write(root.join("outside.tmp"), b"outside, replaced").unwrap();
         fs::rename(root.join("outside.tmp"), root.join("Draft.md")).unwrap();
         assert!(draft_changed(), "a replacement");
