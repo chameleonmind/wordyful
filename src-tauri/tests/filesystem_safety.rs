@@ -391,6 +391,23 @@ fn watcher_reconciliation_uses_fresh_hashes() {
 }
 
 #[test]
+fn watcher_reconciliation_counts_a_save_of_unchanged_bytes_as_self_write() {
+    let (_root, path) = markdown_file(OLD_BYTES);
+    let base = read_markdown(&path).unwrap();
+    let pending = PendingWrite {
+        path: path.clone(),
+        expected_old_hash: base.hash,
+        candidate_new_hash: base.hash,
+        revision: 1,
+    };
+
+    assert!(matches!(
+        reconcile_watch_hint(&path, base.hash, Some(&pending)).unwrap(),
+        WatchDecision::SelfWrite(_)
+    ));
+}
+
+#[test]
 fn documents_the_unavoidable_external_write_after_final_check() {
     let (_root, path) = markdown_file(OLD_BYTES);
     let expected_hash = read_markdown(&path).unwrap().hash;

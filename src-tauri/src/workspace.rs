@@ -1,8 +1,9 @@
 use crate::blocking;
 use crate::error::{io_error, AppError, ErrorCode};
 use crate::filesystem_safety::{
-    conditional_atomic_replace, path_lock, read_markdown, sha256,
-    AtomicWriteRequest as SafeWriteRequest, NoFaults, WriteFaultInjector,
+    conditional_atomic_replace, path_lock, read_markdown, reconcile_watch_hint, sha256,
+    AtomicWriteRequest as SafeWriteRequest, NoFaults, PendingWrite, WatchDecision,
+    WriteFaultInjector,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,41 @@ struct WorkspaceSession {
     window_label: String,
     watcher: Option<RecommendedWatcher>,
     generation: Arc<AtomicU64>,
+    self_writes: Arc<SelfWrites>,
+}
+
+/// This window's last save to each document, kept until its watcher next looks at that file.
+///
+/// The watcher does not report a change to a document whose fresh read shows exactly what
+/// this window last saved to it, so a save does not come back as a change from outside. The
+/// first look uses the record up, whatever it finds: the window's text may since have moved
+/// on, so a later change back to those bytes is reported like any other. Saves from another
+/// window of the same folder are that window's own, and are reported here.
+#[derive(Default)]
+struct SelfWrites(Mutex<HashMap<PathBuf, PendingWrite>>);
+
+impl SelfWrites {
+    fn record(&self, write: PendingWrite) {
+        self.writes().insert(write.path.clone(), write);
+    }
+
+    /// Whether the document at `path`, an absolute path as the watcher reports it, holds
+    /// this window's last save to it.
+    fn holds_own_write(&self, path: &Path) -> bool {
+        // Taken out before the read, so the read holds no lock a save waits on. A save that
+        // lands meanwhile records its own write again.
+        let Some(write) = self.writes().remove(path) else {
+            return false;
+        };
+        matches!(
+            reconcile_watch_hint(path, write.expected_old_hash, Some(&write)),
+            Ok(WatchDecision::SelfWrite(_))
+        )
+    }
+
+    fn writes(&self) -> MutexGuard<'_, HashMap<PathBuf, PendingWrite>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The open workspaces of every window.
@@ -186,6 +222,7 @@ pub async fn register_workspace(
                 window_label: window.label().to_owned(),
                 watcher: None,
                 generation: Arc::new(AtomicU64::new(1)),
+                self_writes: Arc::default(),
             },
         );
         WorkspaceDescriptor {
@@ -345,8 +382,10 @@ pub async fn atomic_write(
     manager: State<'_, WorkspaceManager>,
     request: AtomicWriteDto,
 ) -> Result<FileSnapshot, AppError> {
-    let root = manager.root(&request.workspace_id)?;
-    blocking(move || replace_document(&root, &request, &mut NoFaults)).await
+    let (root, self_writes) = manager.with_session(&request.workspace_id, |session| {
+        (session.root.clone(), Arc::clone(&session.self_writes))
+    })?;
+    blocking(move || replace_document(&root, &request, &self_writes, &mut NoFaults)).await
 }
 
 #[tauri::command]
@@ -367,21 +406,19 @@ pub async fn watch_workspace(
     workspace_id: String,
 ) -> Result<(), AppError> {
     let target = manager.with_session(&workspace_id, |session| {
-        session.watcher.is_none().then(|| {
-            (
-                session.root.clone(),
-                session.window_label.clone(),
-                Arc::clone(&session.generation),
-            )
+        session.watcher.is_none().then(|| WatchTarget {
+            root: session.root.clone(),
+            label: session.window_label.clone(),
+            generation: Arc::clone(&session.generation),
+            self_writes: Arc::clone(&session.self_writes),
         })
     })?;
-    let Some((root, label, generation)) = target else {
+    let Some(target) = target else {
         return Ok(());
     };
     // A recursive watch can visit every file in the folder, so it starts outside the lock.
     let event_workspace_id = workspace_id.clone();
-    let watcher =
-        blocking(move || start_watcher(app, event_workspace_id, root, label, generation)).await?;
+    let watcher = blocking(move || start_watcher(app, event_workspace_id, target)).await?;
     // Another call for this workspace may have finished first. Keep its watcher and drop this
     // one once the lock is released.
     let _unused = manager.with_session(&workspace_id, |session| {
@@ -418,6 +455,7 @@ fn own_namespace() -> RwLockWriteGuard<'static, ()> {
 fn replace_document(
     root: &Path,
     request: &AtomicWriteDto,
+    self_writes: &SelfWrites,
     injector: &mut impl WriteFaultInjector,
 ) -> Result<FileSnapshot, AppError> {
     // Held from resolving the path to the replacement, so no move can swap another file in
@@ -439,6 +477,9 @@ fn replace_document(
         injector,
     )
     .map_err(AppError::from)?;
+    // Recorded only once the write succeeded. Until then, and if it fails, any change the
+    // watcher sees is reported, which the frontend reconciles against its own save.
+    self_writes.record(written.write);
     // Built from the write itself, never by reading the path again: once the per-path lock
     // is released another save may replace the file, and this window must not adopt that
     // save's hash as the base of text it never had.
@@ -539,15 +580,28 @@ fn write_copy(
     })
 }
 
-/// Starts a recursive watch of `root` and the thread that turns its events into
-/// `workspace-event`s for the window `label`.
+/// What a workspace's watcher needs from its session.
+struct WatchTarget {
+    root: PathBuf,
+    /// The window its events go to.
+    label: String,
+    generation: Arc<AtomicU64>,
+    self_writes: Arc<SelfWrites>,
+}
+
+/// Starts a recursive watch of the target's root and the thread that turns its events into
+/// `workspace-event`s for the target's window.
 fn start_watcher(
     app: AppHandle,
     workspace_id: String,
-    root: PathBuf,
-    label: String,
-    generation: Arc<AtomicU64>,
+    target: WatchTarget,
 ) -> Result<RecommendedWatcher, AppError> {
+    let WatchTarget {
+        root,
+        label,
+        generation,
+        self_writes,
+    } = target;
     let event_root = root.clone();
     let (sender, receiver) = mpsc::channel::<notify::Result<notify::Event>>();
     // The coalescer thread ends on its own once the watcher, and with it `sender`, is dropped.
@@ -568,6 +622,7 @@ fn start_watcher(
                 &event_root,
                 &receiver,
                 &generation,
+                &self_writes,
                 WATCH_QUIET,
                 WATCH_MAX_DELAY,
                 &mut emit,
@@ -639,8 +694,16 @@ impl WatchBatch {
     }
 
     /// Emits one content event per changed Markdown file, then one rescan, and empties the batch.
-    fn flush(&mut self, emit: &mut impl FnMut(WorkspaceEvent, Option<String>)) {
+    /// A file that holds this window's own last save to it gets no content event.
+    fn flush(
+        &mut self,
+        self_writes: &SelfWrites,
+        emit: &mut impl FnMut(WorkspaceEvent, Option<String>),
+    ) {
         for (path, absolute) in std::mem::take(&mut self.markdown) {
+            if self_writes.holds_own_write(&absolute) {
+                continue;
+            }
             let (modified_ns, size_bytes) = fs::metadata(&absolute)
                 .map(|metadata| (metadata_modified_ns(&metadata), metadata.len()))
                 .unwrap_or_else(|_| ("0".into(), 0));
@@ -666,6 +729,7 @@ fn coalesce_watch_events(
     root: &Path,
     receiver: &mpsc::Receiver<notify::Result<notify::Event>>,
     generation: &AtomicU64,
+    self_writes: &SelfWrites,
     quiet: Duration,
     max_delay: Duration,
     emit: &mut impl FnMut(WorkspaceEvent, Option<String>),
@@ -696,7 +760,7 @@ fn coalesce_watch_events(
                 }
             }
             Ok(Err(error)) => {
-                batch.flush(emit);
+                batch.flush(self_writes, emit);
                 pending = None;
                 emit(
                     WorkspaceEvent::RootUnavailable {
@@ -706,11 +770,11 @@ fn coalesce_watch_events(
                 );
             }
             Err(RecvTimeoutError::Timeout) => {
-                batch.flush(emit);
+                batch.flush(self_writes, emit);
                 pending = None;
             }
             Err(RecvTimeoutError::Disconnected) => {
-                batch.flush(emit);
+                batch.flush(self_writes, emit);
                 return;
             }
         }
@@ -1111,7 +1175,7 @@ mod tests {
             Ok(())
         };
 
-        replace_document(&root, &request, &mut injector).unwrap();
+        replace_document(&root, &request, &SelfWrites::default(), &mut injector).unwrap();
         mover.unwrap().join().unwrap().unwrap();
 
         assert_eq!(fs::read(root.join("B.md")).unwrap(), b"saved A");
@@ -1139,7 +1203,8 @@ mod tests {
             Ok(())
         };
 
-        let saved = replace_document(&root, &request, &mut injector).unwrap();
+        let saved =
+            replace_document(&root, &request, &SelfWrites::default(), &mut injector).unwrap();
 
         assert_eq!(saved.bytes, b"this window");
         assert_eq!(
@@ -1167,7 +1232,7 @@ mod tests {
                     expected_hash: sha256(b"").to_string(),
                     revision: 1,
                 };
-                replace_document(&root, &request, &mut NoFaults)
+                replace_document(&root, &request, &SelfWrites::default(), &mut NoFaults)
             }));
             thread::sleep(Duration::from_millis(200));
         };
@@ -1208,7 +1273,7 @@ mod tests {
                     expected_hash: sha256(b"").to_string(),
                     revision: 1,
                 };
-                replace_document(&root, &request, &mut NoFaults)
+                replace_document(&root, &request, &SelfWrites::default(), &mut NoFaults)
             }));
             thread::sleep(Duration::from_millis(200));
         };
@@ -1274,6 +1339,16 @@ mod tests {
         events: Vec<notify::Result<notify::Event>>,
         max_delay: Duration,
     ) -> (Vec<(WorkspaceEvent, Option<String>)>, u64) {
+        coalesce_for(root, &SelfWrites::default(), events, max_delay)
+    }
+
+    /// Like `coalesce`, for the window whose saves `self_writes` records.
+    fn coalesce_for(
+        root: &Path,
+        self_writes: &SelfWrites,
+        events: Vec<notify::Result<notify::Event>>,
+        max_delay: Duration,
+    ) -> (Vec<(WorkspaceEvent, Option<String>)>, u64) {
         let (sender, receiver) = mpsc::channel();
         for event in events {
             sender.send(event).unwrap();
@@ -1285,11 +1360,170 @@ mod tests {
             root,
             &receiver,
             &generation,
+            self_writes,
             Duration::from_secs(60),
             max_delay,
             &mut |event, detail| emitted.push((event, detail)),
         );
         (emitted, generation.load(Ordering::Relaxed))
+    }
+
+    /// Saves `bytes` over `path`, whose contents must still be `base`, from the window whose
+    /// saves `self_writes` records.
+    fn save(
+        root: &Path,
+        self_writes: &SelfWrites,
+        path: &str,
+        base: &[u8],
+        bytes: &[u8],
+    ) -> Result<FileSnapshot, AppError> {
+        let request = AtomicWriteDto {
+            workspace_id: "workspace".into(),
+            path: path.into(),
+            bytes: bytes.to_vec(),
+            expected_hash: sha256(base).to_string(),
+            revision: 1,
+        };
+        replace_document(root, &request, self_writes, &mut NoFaults)
+    }
+
+    /// The paths of the content events in `emitted`.
+    fn content_changes(emitted: &[(WorkspaceEvent, Option<String>)]) -> Vec<&str> {
+        emitted
+            .iter()
+            .filter_map(|(event, _)| match event {
+                WorkspaceEvent::ContentChanged { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_save_does_not_come_back_as_a_change_from_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("Draft.md"), b"base").unwrap();
+        let self_writes = SelfWrites::default();
+        save(&root, &self_writes, "Draft.md", b"base", b"saved").unwrap();
+
+        let events = vec![Ok(change(root.join("Draft.md")))];
+        let (emitted, _) = coalesce_for(&root, &self_writes, events, Duration::from_secs(60));
+
+        assert_eq!(emitted, [(WorkspaceEvent::RescanRequired, None)]);
+    }
+
+    #[test]
+    fn a_save_counts_once_and_only_while_the_file_holds_it() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("Draft.md"), b"base").unwrap();
+        let draft = || vec![Ok(change(root.join("Draft.md")))];
+        let max_delay = Duration::from_secs(60);
+        let self_writes = SelfWrites::default();
+
+        // Another program writes over the save before the watcher looks.
+        save(&root, &self_writes, "Draft.md", b"base", b"saved").unwrap();
+        fs::write(root.join("Draft.md"), b"outside").unwrap();
+        let (emitted, _) = coalesce_for(&root, &self_writes, draft(), max_delay);
+        assert_eq!(content_changes(&emitted), ["Draft.md"]);
+
+        // The window reloaded the outside text, so a change back to the saved bytes is news.
+        fs::write(root.join("Draft.md"), b"saved").unwrap();
+        let (emitted, _) = coalesce_for(&root, &self_writes, draft(), max_delay);
+        assert_eq!(content_changes(&emitted), ["Draft.md"]);
+
+        // A save the watcher has already seen counts once.
+        save(&root, &self_writes, "Draft.md", b"saved", b"saved again").unwrap();
+        let (emitted, _) = coalesce_for(&root, &self_writes, draft(), max_delay);
+        assert!(content_changes(&emitted).is_empty(), "{emitted:?}");
+        let (emitted, _) = coalesce_for(&root, &self_writes, draft(), max_delay);
+        assert_eq!(content_changes(&emitted), ["Draft.md"]);
+    }
+
+    #[test]
+    fn saves_from_another_window_and_failed_saves_are_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("Draft.md"), b"base").unwrap();
+        fs::write(root.join("Other.md"), b"other").unwrap();
+        let this_window = SelfWrites::default();
+        let other_window = SelfWrites::default();
+
+        save(&root, &other_window, "Draft.md", b"base", b"other window").unwrap();
+        let error = save(&root, &this_window, "Other.md", b"stale", b"lost").unwrap_err();
+        assert_eq!(error.code, ErrorCode::ExternalConflict);
+        fs::write(root.join("Other.md"), b"lost").unwrap();
+
+        let events = vec![
+            Ok(change(root.join("Draft.md"))),
+            Ok(change(root.join("Other.md"))),
+        ];
+        let (emitted, _) = coalesce_for(&root, &this_window, events, Duration::from_secs(60));
+        assert_eq!(content_changes(&emitted), ["Draft.md", "Other.md"]);
+    }
+
+    /// Saves through a real watch of the folder, with the shipped timings, so the watcher's
+    /// paths must match the ones saves record.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_watch_reports_saves_from_elsewhere_but_not_this_windows() {
+        use notify::Watcher as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("Draft.md"), b"base").unwrap();
+        let this_window = Arc::new(SelfWrites::default());
+        let (sender, receiver) = mpsc::channel();
+        let (emitted_sender, emitted) = mpsc::channel();
+        let coalescer = {
+            let root = root.clone();
+            let this_window = Arc::clone(&this_window);
+            thread::spawn(move || {
+                coalesce_watch_events(
+                    &root,
+                    &receiver,
+                    &AtomicU64::new(0),
+                    &this_window,
+                    WATCH_QUIET,
+                    WATCH_MAX_DELAY,
+                    &mut |event, _| {
+                        let _ = emitted_sender.send(event);
+                    },
+                );
+            })
+        };
+        let mut watcher = notify::recommended_watcher(move |result| {
+            let _ = sender.send(result);
+        })
+        .unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        // Whether a content event for Draft.md arrives before the watch goes quiet.
+        let draft_changed = || {
+            let mut events = Vec::new();
+            while let Ok(event) = emitted.recv_timeout(WATCH_MAX_DELAY) {
+                events.push(event);
+            }
+            events.iter().any(|event| match event {
+                WorkspaceEvent::ContentChanged { path, .. } => path == "Draft.md",
+                _ => false,
+            })
+        };
+
+        save(&root, &SelfWrites::default(), "Draft.md", b"base", b"other").unwrap();
+        assert!(draft_changed(), "another window's save");
+
+        save(&root, &this_window, "Draft.md", b"other", b"this").unwrap();
+        assert!(!draft_changed(), "this window's save");
+
+        fs::write(root.join("Draft.md"), b"outside, in place").unwrap();
+        assert!(draft_changed(), "a write in place");
+
+        fs::write(root.join("outside.tmp"), b"outside, replaced").unwrap();
+        fs::rename(root.join("outside.tmp"), root.join("Draft.md")).unwrap();
+        assert!(draft_changed(), "a replacement");
+
+        drop(watcher);
+        coalescer.join().unwrap();
     }
 
     #[test]
