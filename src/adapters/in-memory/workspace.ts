@@ -211,14 +211,8 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
       throw appError('EXTERNAL_CONFLICT', 'The disk version changed.', path)
     current.bytes = cloneBytes(request.bytes)
     current.modifiedNs = this.nextTimestamp()
-    const snapshot = await this.snapshot(path, current)
-    this.changed({
-      type: 'content-changed',
-      path,
-      modifiedNs: snapshot.modifiedNs,
-      sizeBytes: snapshot.sizeBytes,
-    })
-    return snapshot
+    // Like the native watcher, which does not report a window's own saves.
+    return this.snapshot(path, current)
   }
 
   async saveCopy(

@@ -98,7 +98,8 @@ export interface WorkspaceFilesystem {
    * Reports changes under the workspace to `listener`. Calls `onStatus` once the watch has
    * started or failed to start, before any scan requested after this call completes. Such a
    * scan must not miss a change made in between, and a watch that fails to start must never
-   * fail it.
+   * fail it. A document `atomicWrite` saved need not be reported while it still holds the
+   * saved bytes; any other content it then holds, including another window's save, is.
    */
   watch(
     workspaceId: WorkspaceId,

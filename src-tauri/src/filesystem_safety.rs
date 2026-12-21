@@ -448,6 +448,8 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
     })
 }
 
+/// Decides what a watcher event for `path` means from a fresh read of the file. A file that
+/// holds exactly the `pending` write's bytes is that write, even when they match the base.
 pub fn reconcile_watch_hint(
     path: &Path,
     known_base_hash: ContentHash,
@@ -461,12 +463,12 @@ pub fn reconcile_watch_hint(
         Err(error) => return Err(error),
     };
 
-    if snapshot.hash == known_base_hash {
-        return Ok(WatchDecision::KnownBase(snapshot));
-    }
     if pending.is_some_and(|write| write.path == path && write.candidate_new_hash == snapshot.hash)
     {
         return Ok(WatchDecision::SelfWrite(snapshot));
+    }
+    if snapshot.hash == known_base_hash {
+        return Ok(WatchDecision::KnownBase(snapshot));
     }
     Ok(WatchDecision::ExternalChange(snapshot))
 }
