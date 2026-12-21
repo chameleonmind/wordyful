@@ -145,6 +145,47 @@ test('switching documents flushes content and resets undo history', async ({ pag
   await expect(page.locator('.ProseMirror')).toContainText('SESSION_ONLY')
 })
 
+test('text the editor cannot serialize is reported and blocks switching', async ({ page }) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', (error) => pageErrors.push(error.message))
+  // Milkdown throws while serializing when no schema entry matches a node.
+  const setParagraphsSerializable = (serializable: boolean) =>
+    page.evaluate((matches) => {
+      const editor = document.querySelector('.ProseMirror') as HTMLElement & {
+        pmViewDesc: { node: import('@milkdown/kit/prose/model').Node }
+      }
+      const { toMarkdown } = editor.pmViewDesc.node.type.schema.nodes.paragraph!.spec
+      toMarkdown.match = (node: { type: { name: string } }) =>
+        matches && node.type.name === 'paragraph'
+    }, serializable)
+
+  await page.goto('/')
+  const editor = page.locator('.ProseMirror')
+  const panel = page.getByRole('alertdialog')
+  await editor.click()
+  await setParagraphsSerializable(false)
+  await page.keyboard.type('LATEST_WORDS ')
+
+  await expect(page.getByText('Save failed', { exact: true })).toBeVisible({ timeout: 3_000 })
+  await expect(panel).toContainText('could not turn this document into Markdown')
+
+  await openDocument(page, 'Project notes.md')
+  await expect(page.locator('.navigator-trigger')).toContainText('A portable chapter.md')
+  await expect(editor).toContainText('LATEST_WORDS')
+  await page.keyboard.press('Escape')
+
+  await setParagraphsSerializable(true)
+  await panel.getByRole('button', { name: 'Retry' }).click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await expect(panel).toHaveCount(0)
+
+  await openDocument(page, 'Project notes.md')
+  await expect(editor).toContainText('Frontmatter is isolated')
+  await openDocument(page, 'A portable chapter.md')
+  await expect(editor).toContainText('LATEST_WORDS')
+  expect(pageErrors).toEqual([])
+})
+
 test('documented bold shortcut formats the current selection', async ({ page }) => {
   await page.goto('/')
   await page.evaluate(() => {

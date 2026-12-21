@@ -5,7 +5,7 @@ import { InMemoryWorkspaceFilesystem } from '../src/adapters/in-memory/workspace
 import { PersistenceCoordinator } from '../src/application/persistence-coordinator'
 import { prepareDocument } from '../src/domain/markdown'
 
-import type { AtomicWriteRequest, FileSnapshot } from '../src/domain/contracts'
+import type { AtomicWriteRequest, FileSnapshot, SerializeResult } from '../src/domain/contracts'
 import type { SelectionSnapshot } from '../src/domain/contracts'
 
 const encoder = new TextEncoder()
@@ -22,9 +22,9 @@ async function harness() {
     documents: { 'Draft.md': encoder.encode('# Draft\n') },
   })
   const metadata = new InMemoryMetadataRepository()
-  let markdown = '# Draft\n'
+  let serialized: SerializeResult = { ok: true, markdown: '# Draft\n' }
   const editor = {
-    serialize: () => ({ ok: true as const, markdown }),
+    serialize: () => serialized,
     getSelection: () => selection,
   }
   const states: string[] = []
@@ -50,7 +50,10 @@ async function harness() {
     coordinator,
     states,
     setMarkdown(next: string) {
-      markdown = next
+      serialized = { ok: true, markdown: next }
+    },
+    failSerialization() {
+      serialized = { ok: false, reason: 'serializer-error', detail: 'No match for node.' }
     },
   }
 }
@@ -211,6 +214,48 @@ describe('PersistenceCoordinator', () => {
         (await target.filesystem.readDocument('memory-workspace', 'Draft.md')).bytes,
       ),
     ).toBe('# Complete candidate\n')
+  })
+
+  it.each(['switch', 'close', 'manual'] as const)(
+    'fails a %s flush when the editor cannot serialize the document',
+    async (reason) => {
+      const target = await harness()
+      const write = vi.spyOn(target.filesystem, 'atomicWrite')
+      target.failSerialization()
+      target.coordinator.documentChanged(1)
+
+      expect(await target.coordinator.flush(reason)).toBe(false)
+      expect(write).not.toHaveBeenCalled()
+      expect(target.coordinator.snapshot).toMatchObject({
+        saveState: 'failed',
+        error: { code: 'UNSUPPORTED_CONTENT', path: 'Draft.md' },
+      })
+      expect(await target.coordinator.flush(reason)).toBe(false)
+
+      target.setMarkdown('# Recovered\n')
+      expect(await target.coordinator.retry()).toBe(true)
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(target.coordinator.snapshot).toMatchObject({ saveState: 'clean', error: undefined })
+    },
+  )
+
+  it('reports an autosave the editor cannot serialize and saves after the next edit', async () => {
+    vi.useFakeTimers()
+    const target = await harness()
+    const write = vi.spyOn(target.filesystem, 'atomicWrite')
+    target.failSerialization()
+    target.coordinator.documentChanged(1)
+    await vi.advanceTimersByTimeAsync(750)
+    expect(target.coordinator.snapshot.saveState).toBe('failed')
+    expect(write).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+
+    target.setMarkdown('# Next edit\n')
+    target.coordinator.documentChanged(2)
+    await vi.advanceTimersByTimeAsync(750)
+    await vi.waitFor(() => expect(target.coordinator.snapshot.saveState).toBe('clean'))
+    expect(write).toHaveBeenCalledTimes(1)
+    vi.useRealTimers()
   })
 
   it('keeps canonical success clean when metadata commit fails', async () => {
