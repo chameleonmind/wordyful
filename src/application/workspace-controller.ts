@@ -318,7 +318,6 @@ export class WorkspaceController {
 
   keepEditing(): void {
     this.patch({ closeBlocked: false, conflictDialogOpen: false })
-    this.editor.focus()
   }
 
   showConflict(): void {

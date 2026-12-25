@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { trapDialogFocus } from './dialog-focus'
+import ModalDialog from './ModalDialog.vue'
 
 import type { RecoveryDraft } from '../domain/contracts'
 
@@ -12,25 +12,19 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div class="modal-backdrop">
-    <dialog
-      open
-      class="recovery-dialog"
-      aria-modal="true"
-      aria-labelledby="recovery-title"
-      @keydown="trapDialogFocus"
-    >
-      <h2 id="recovery-title">Unsaved writing was found</h2>
-      <p>
-        A recovery draft from {{ new Date(draft.updatedAt).toLocaleString() }} differs from the
-        document on disk.
-      </p>
-      <div class="dialog-actions">
-        <button autofocus type="button" @click="emit('discard')">Discard Recovery</button>
-        <button type="button" class="confirm-action" @click="emit('restore')">
-          Restore as Local Copy…
-        </button>
-      </div>
-    </dialog>
-  </div>
+  <!-- Escape does nothing here: neither choice is a safe default. -->
+  <ModalDialog title-id="recovery-title">
+    <h2 id="recovery-title">Unsaved writing was found</h2>
+    <p>
+      A recovery draft from {{ new Date(draft.updatedAt).toLocaleString() }} differs from the
+      document on disk.
+    </p>
+    <div class="dialog-actions">
+      <button type="button" @click="emit('discard')">Discard Recovery</button>
+      <!-- Focused first so that a stray Enter cannot discard the draft. -->
+      <button autofocus type="button" class="confirm-action" @click="emit('restore')">
+        Restore as Local Copy…
+      </button>
+    </div>
+  </ModalDialog>
 </template>

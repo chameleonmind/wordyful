@@ -13,6 +13,8 @@ interface VisibleEntry extends TreeEntry {
 const props = defineProps<{
   state: ApplicationState
   controller: WorkspaceController
+  /** A modal dialog is open in front of the navigator, so Escape belongs to the dialog. */
+  modalOpen: boolean
 }>()
 
 const emit = defineEmits<{
@@ -318,7 +320,7 @@ function onTreeKeydown(event: KeyboardEvent, index: number) {
 
 // Escape unwinds one layer at a time: the entry menu, then an operation, then the navigator.
 function onWindowKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || !open.value) return
+  if (event.key !== 'Escape' || !open.value || props.modalOpen) return
   event.preventDefault()
   if (entryActionsOpen.value) closeEntryMenu(true)
   else if (activeOperation.value) cancelOperation()
