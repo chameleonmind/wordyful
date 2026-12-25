@@ -436,7 +436,7 @@ describe('WorkspaceController with an undecided recovery draft', () => {
     const filesystem: WorkspaceFilesystem = target.filesystem
     vi.spyOn(filesystem, 'saveCopy').mockImplementation(async () => {
       await target.changeOutside('# Changed outside\n')
-      return { kind: 'external' }
+      return { kind: 'external', displayPath: '/elsewhere/Draft.md' }
     })
 
     expect(await target.controller.restoreRecoveryAsCopy()).toBe(true)
