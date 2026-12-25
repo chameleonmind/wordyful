@@ -187,6 +187,10 @@ async function submitNamedOperation() {
   const operation = activeOperation.value
   if (!operation || operation === 'move' || operation === 'trash') return
   const kind: TreeEntry['kind'] = operation === 'create-folder' ? 'directory' : 'document'
+  if (operationName.value.trim().startsWith('.')) {
+    operationError.value = 'Names cannot start with a dot, because Wordyful hides those items.'
+    return
+  }
   const name = validatedName(operationName.value, kind)
   if (!name) {
     operationError.value =

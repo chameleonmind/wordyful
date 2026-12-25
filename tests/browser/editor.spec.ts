@@ -220,6 +220,27 @@ test('navigator creates, renames, and moves a document with keyboard-reachable c
   await expect(page.locator('.ProseMirror')).toBeVisible()
 })
 
+test('navigator rejects names that start with a dot', async ({ page }) => {
+  const error = page.getByText('Names cannot start with a dot, because Wordyful hides those items.')
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Browse files' }).click()
+
+  await page.getByRole('button', { name: 'New document' }).click()
+  await page.getByLabel('New document').fill('.ideas')
+  await page.getByRole('button', { name: 'Create' }).click()
+  await expect(error).toBeVisible()
+
+  await page.getByRole('button', { name: 'New folder' }).click()
+  await expect(error).toHaveCount(0)
+  await page.getByLabel('New folder').fill(' .ideas')
+  await page.getByRole('button', { name: 'Create' }).click()
+  await expect(error).toBeVisible()
+
+  await page.getByLabel('New folder').fill('ideas')
+  await page.getByRole('button', { name: 'Create' }).click()
+  await expect(page.getByRole('treeitem', { name: 'ideas' })).toBeVisible()
+})
+
 test('a new document with an empty paragraph remains editable after reopening', async ({
   page,
 }) => {
