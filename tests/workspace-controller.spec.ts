@@ -296,7 +296,7 @@ describe('WorkspaceController with an undecided recovery draft', () => {
         return () => {}
       },
     }
-    const { controller } = await openWorkspace({ metadata, window })
+    const { controller, filesystem } = await openWorkspace({ metadata, window })
     await controller.start()
     expect(controller.current.recoveryDraft).toBeDefined()
     return {
@@ -304,6 +304,17 @@ describe('WorkspaceController with an undecided recovery draft', () => {
       metadata,
       blur: () => blur(),
       requestClose: () => requestClose(),
+      changeOutside: async (markdown: string) => {
+        const { contentHash } = await filesystem.readDocument('memory-workspace', 'Draft.md')
+        await filesystem.atomicWrite({
+          workspaceId: 'memory-workspace',
+          path: 'Draft.md',
+          bytes: encoder.encode(markdown),
+          expectedHash: contentHash,
+          revision: 0,
+        })
+        await controller.refreshWorkspace()
+      },
       storedDraft: () => metadata.getRecoveryDraft('memory-workspace', 'Draft.md'),
     }
   }
@@ -328,6 +339,95 @@ describe('WorkspaceController with an undecided recovery draft', () => {
       target.controller.dispose()
     },
   )
+
+  it('stops asking on another document, and asks again on return', async () => {
+    const target = await openWithDraft()
+
+    await target.controller.openDocument('Other.md')
+    expect(target.controller.current.recoveryDraft).toBeUndefined()
+
+    await target.controller.openDocument('Draft.md')
+    expect(target.controller.current.recoveryDraft?.path).toBe('Draft.md')
+    target.controller.dispose()
+  })
+
+  it("asks about the next document's own draft", async () => {
+    const target = await openWithDraft()
+    await target.metadata.upsertRecoveryDraft('memory-workspace', {
+      path: 'Other.md',
+      baseHash: 'base',
+      markdownBytes: encoder.encode('# Other unsaved\n'),
+      createdAt: '2026-12-02T10:00:00.000Z',
+      updatedAt: '2026-12-02T10:00:00.000Z',
+    })
+
+    await target.controller.openDocument('Other.md')
+    expect(target.controller.current.recoveryDraft?.path).toBe('Other.md')
+    target.controller.dispose()
+  })
+
+  it('stops asking when a new document is created', async () => {
+    const target = await openWithDraft()
+    await target.controller.createDocument('New.md')
+    expect(target.controller.current.activePath).toBe('New.md')
+    expect(target.controller.current.recoveryDraft).toBeUndefined()
+    target.controller.dispose()
+  })
+
+  it('stops asking when the next document cannot be read', async () => {
+    const target = await openWithDraft()
+    expect(await target.controller.openDocument('Missing.md')).toBe(false)
+    expect(target.controller.current.recoveryDraft).toBeUndefined()
+    target.controller.dispose()
+  })
+
+  it('ignores a draft that is found after another document was opened', async () => {
+    const target = await openWithDraft()
+    await target.controller.openDocument('Other.md')
+
+    const lookUp = target.metadata.getRecoveryDraft.bind(target.metadata)
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const lookUps = vi
+      .spyOn(target.metadata, 'getRecoveryDraft')
+      .mockImplementation(async (workspaceId, path) => {
+        if (path === 'Draft.md') await held
+        return lookUp(workspaceId, path)
+      })
+    const slow = target.controller.openDocument('Draft.md')
+    await vi.waitFor(() => expect(lookUps).toHaveBeenCalled())
+    await target.controller.openDocument('Other.md')
+    release()
+    await slow
+
+    expect(target.controller.current.activePath).toBe('Other.md')
+    expect(target.controller.current.recoveryDraft).toBeUndefined()
+    target.controller.dispose()
+  })
+
+  it('keeps asking while the same document reloads, until disk matches the draft', async () => {
+    const target = await openWithDraft()
+    const prompts: boolean[] = []
+    target.controller.subscribe((state) => prompts.push(Boolean(state.recoveryDraft)))
+
+    await target.changeOutside('# Changed outside\n')
+    expect(target.controller.current.externalReloaded).toBe(true)
+    expect(prompts).not.toContain(false)
+
+    await target.changeOutside('# Unsaved\n')
+    expect(target.controller.current.recoveryDraft).toBeUndefined()
+    expect(await target.storedDraft()).toBeNull()
+    target.controller.dispose()
+  })
+
+  it('deletes the draft once the user restores it as a copy', async () => {
+    const target = await openWithDraft()
+    expect(await target.controller.restoreRecoveryAsCopy()).toBe(true)
+    expect(target.controller.current.activePath).toBe('Draft (Wordyful copy).md')
+    expect(target.controller.current.recoveryDraft).toBeUndefined()
+    expect(await target.storedDraft()).toBeNull()
+    target.controller.dispose()
+  })
 
   it('deletes the draft once the user discards it', async () => {
     const target = await openWithDraft()

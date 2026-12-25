@@ -377,7 +377,8 @@ export class WorkspaceController {
       } catch (error) {
         this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
       }
-      this.patch({ recoveryDraft: undefined })
+      // Loading the copy already ended this prompt; one shown since belongs to another document.
+      if (this.state.recoveryDraft === draft) this.patch({ recoveryDraft: undefined })
     }
     return saved
   }
@@ -448,6 +449,7 @@ export class WorkspaceController {
       activePath: path,
       diagnostics: [],
       externalReloaded: false,
+      recoveryDraft: undefined,
     })
     try {
       return await this.loadSnapshot(await this.filesystem.readDocument(workspace.id, path), focus)
@@ -464,6 +466,9 @@ export class WorkspaceController {
   private async loadSnapshot(snapshot: FileSnapshot, focus: boolean): Promise<boolean> {
     const workspace = this.state.workspace
     if (!workspace) return false
+    // A reload of the same document keeps its prompt, so an open dialog does not flash.
+    if (this.state.recoveryDraft && this.state.recoveryDraft.path !== snapshot.path)
+      this.patch({ recoveryDraft: undefined })
     const prepared = await prepareDocument(snapshot.bytes)
     this.snapshot = snapshot
     this.prepared = prepared
@@ -534,7 +539,10 @@ export class WorkspaceController {
       if (!draft) return
       if ((await hashBytes(draft.markdownBytes)) === snapshot.contentHash) {
         await this.metadata.discardRecoveryDraft(workspace.id, snapshot.path)
-      } else {
+        if (this.state.recoveryDraft?.path === snapshot.path)
+          this.patch({ recoveryDraft: undefined })
+      } else if (this.state.activePath === snapshot.path) {
+        // Otherwise another document was opened during the lookup, and must not get this prompt.
         this.patch({ recoveryDraft: draft })
       }
     } catch (error) {
