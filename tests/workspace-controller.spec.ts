@@ -4,7 +4,12 @@ import { InMemoryMetadataRepository } from '../src/adapters/in-memory/metadata'
 import { InMemoryWorkspaceFilesystem } from '../src/adapters/in-memory/workspace'
 import { WorkspaceController } from '../src/application/workspace-controller'
 
-import type { EditorPort, SelectionSnapshot, WindowAdapter } from '../src/domain/contracts'
+import type {
+  CloseDecision,
+  EditorPort,
+  SelectionSnapshot,
+  WindowAdapter,
+} from '../src/domain/contracts'
 
 const encoder = new TextEncoder()
 const selection: SelectionSnapshot = {
@@ -42,7 +47,11 @@ function stubWindow(): WindowAdapter {
   }
 }
 
-async function openWorkspace({ watchAvailable = true } = {}) {
+async function openWorkspace({
+  watchAvailable = true,
+  editor = stubEditor(),
+  window = stubWindow(),
+} = {}) {
   const filesystem = new InMemoryWorkspaceFilesystem({
     documents: {
       'Draft.md': encoder.encode('# Draft\n'),
@@ -53,8 +62,8 @@ async function openWorkspace({ watchAvailable = true } = {}) {
   const controller = new WorkspaceController({
     filesystem,
     metadata: new InMemoryMetadataRepository(),
-    window: stubWindow(),
-    editor: stubEditor(),
+    window,
+    editor,
     getScrollTop: () => 0,
     setScrollTop: () => {},
   })
@@ -182,6 +191,83 @@ describe('WorkspaceController without live updates', () => {
     await settle()
     expect(scan).toHaveBeenCalledTimes(1)
     expect(paths(controller)).toContain('New.md')
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController when the editor cannot serialize', () => {
+  async function openUnserializable() {
+    let serializable = false
+    let edit = (_event: { revision: number }) => {}
+    let requestClose = async (): Promise<CloseDecision> => 'close'
+    const close = vi.fn(async () => {})
+    const { controller, filesystem } = await openWorkspace({
+      editor: {
+        ...stubEditor(),
+        serialize: () =>
+          serializable
+            ? { ok: true, markdown: '# Latest\n' }
+            : { ok: false, reason: 'serializer-error', detail: 'No match for node.' },
+        onChange: (listener) => {
+          edit = listener
+          return () => {}
+        },
+      },
+      window: {
+        ...stubWindow(),
+        close,
+        requestClose: (handler) => {
+          requestClose = handler
+          return () => {}
+        },
+      },
+    })
+    await controller.start()
+    edit({ revision: 1 })
+    return {
+      controller,
+      filesystem,
+      close,
+      requestClose: () => requestClose(),
+      edit: (revision: number) => edit({ revision }),
+      makeSerializable() {
+        serializable = true
+      },
+    }
+  }
+
+  it('blocks switching and closing until a retry saves the text', async () => {
+    const target = await openUnserializable()
+    const { controller, filesystem } = target
+
+    expect(await controller.openDocument('Other.md')).toBe(false)
+    expect(controller.current).toMatchObject({ activePath: 'Draft.md', saveState: 'failed' })
+    expect(await target.requestClose()).toBe('cancel')
+    expect(controller.current).toMatchObject({
+      closeBlocked: true,
+      error: { code: 'UNSUPPORTED_CONTENT' },
+    })
+
+    target.makeSerializable()
+    expect(await controller.retrySave()).toBe(true)
+    expect(target.close).toHaveBeenCalledTimes(1)
+    const saved = await filesystem.readDocument(filesystem.descriptor.id, 'Draft.md')
+    expect(new TextDecoder().decode(saved.bytes)).toBe('# Latest\n')
+    controller.dispose()
+  })
+
+  it('gives up a blocked close when an edit follows, so a later close can succeed', async () => {
+    const target = await openUnserializable()
+    const { controller } = target
+    expect(await target.requestClose()).toBe('cancel')
+
+    target.makeSerializable()
+    target.edit(2)
+    expect(controller.current.closeBlocked).toBe(false)
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'), 3_000)
+
+    expect(target.close).not.toHaveBeenCalled()
+    expect(await target.requestClose()).toBe('close')
     controller.dispose()
   })
 })

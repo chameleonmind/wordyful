@@ -205,10 +205,22 @@ export class PersistenceCoordinator {
     if (this.inFlight) return this.inFlight
     const session = this.session
     if (!session || this.state.saveState === 'conflicted') return Promise.resolve(false)
-    const serialized = this.editor.serialize()
-    if (!serialized.ok) return Promise.resolve(true)
-    // This save covers every revision so far; a pending timer could only rewrite the same bytes.
+    // This save covers every revision so far; a pending timer could only repeat it.
     this.cancelTimer()
+    const serialized = this.editor.serialize()
+    if (!serialized.ok) {
+      this.setState({
+        saveState: 'failed',
+        error: {
+          code: 'UNSUPPORTED_CONTENT',
+          message:
+            'Wordyful could not turn this document into Markdown. Undoing your last change may help.',
+          detail: serialized.reason === 'serializer-error' ? serialized.detail : serialized.reason,
+          path: session.path,
+        },
+      })
+      return Promise.resolve(false)
+    }
     const revision = session.revision
     const baseHash = session.baseSnapshot.contentHash
     const bytes = reassembleDocument(serialized.markdown, session.envelope)

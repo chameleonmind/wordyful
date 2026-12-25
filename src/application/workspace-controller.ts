@@ -138,6 +138,9 @@ export class WorkspaceController {
 
   async start(): Promise<void> {
     this.unsubscribeEditor = this.editor.onChange(({ revision }) => {
+      // Editing again gives up the blocked close. The edit may be what lets the text be saved,
+      // and the save-error panel must not outlive that.
+      if (this.state.closeBlocked) this.patch({ closeBlocked: false })
       this.coordinator.documentChanged(revision)
     })
     this.unsubscribeBlur = this.window.onBlur(() => void this.coordinator.flush('blur'))

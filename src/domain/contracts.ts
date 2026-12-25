@@ -219,10 +219,20 @@ export interface SelectionSnapshot {
   coordinates?: { left: number; top: number; bottom: number }
 }
 
+/**
+ * `serializer-error` means the editor holds content it could not turn into Markdown. That
+ * content exists nowhere else, so callers must not treat it as saved.
+ */
+export type SerializeResult =
+  | { ok: true; markdown: string }
+  | { ok: false; reason: 'read-only' }
+  | { ok: false; reason: 'serializer-error'; detail: string }
+
 export interface EditorPort {
   mount(root: HTMLElement): Promise<void>
   load(input: EditorLoad): Promise<void>
-  serialize(): { ok: true; markdown: string } | { ok: false; reason: 'read-only' }
+  /** Never throws: a failure to serialize is returned. */
+  serialize(): SerializeResult
   focus(): void
   getScrollTop(): number
   restoreScrollTop(value: number): void

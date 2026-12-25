@@ -49,6 +49,7 @@ import type {
   EditorPort,
   MarkState,
   SelectionSnapshot,
+  SerializeResult,
   SupportedBlock,
   Unsubscribe,
 } from '../../domain/contracts'
@@ -260,9 +261,18 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.typewriter.setRestoring(false)
   }
 
-  serialize(): { ok: true; markdown: string } | { ok: false; reason: 'read-only' } {
+  serialize(): SerializeResult {
     if (!this.editor || this.mode !== 'editable') return { ok: false, reason: 'read-only' }
-    return { ok: true, markdown: this.editor.action(getMarkdown()) }
+    try {
+      return { ok: true, markdown: this.editor.action(getMarkdown()) }
+    } catch (error) {
+      // Milkdown throws on a node or mark it has no Markdown for.
+      return {
+        ok: false,
+        reason: 'serializer-error',
+        detail: error instanceof Error ? error.message : String(error),
+      }
+    }
   }
 
   focus(): void {
