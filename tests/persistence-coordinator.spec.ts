@@ -272,4 +272,21 @@ describe('PersistenceCoordinator', () => {
       metadataDegraded: true,
     })
   })
+
+  it('deletes the saved draft later when the metadata commit fails', async () => {
+    const target = await harness()
+    vi.spyOn(target.metadata, 'commitSuccessfulSave').mockRejectedValueOnce({
+      code: 'DATABASE_FAILED',
+      message: 'Metadata unavailable.',
+    })
+    target.setMarkdown('# Canonical\n')
+    target.coordinator.documentChanged(1)
+    await target.coordinator.flush('manual')
+    expect(await target.metadata.getRecoveryDraft('memory-workspace', 'Draft.md')).not.toBeNull()
+
+    await target.coordinator.flush('blur')
+
+    expect(await target.metadata.getRecoveryDraft('memory-workspace', 'Draft.md')).toBeNull()
+    expect(target.coordinator.snapshot.metadataDegraded).toBe(false)
+  })
 })

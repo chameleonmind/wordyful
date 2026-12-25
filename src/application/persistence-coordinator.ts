@@ -63,6 +63,8 @@ export class PersistenceCoordinator {
   private deadline = 0
   private inFlight?: Promise<boolean>
   private pendingCandidateHash?: string
+  /** The session whose last save reached disk but could not be committed to the metadata. */
+  private uncommittedSave?: EditableDocumentSession
   private disposed = false
 
   constructor(options: CoordinatorOptions) {
@@ -296,8 +298,10 @@ export class PersistenceCoordinator {
     const metadata = this.buildMetadata(snapshot)
     try {
       await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
+      this.uncommittedSave = undefined
       if (this.state.metadataDegraded) this.setState({ metadataDegraded: false })
     } catch (error) {
+      this.uncommittedSave = session
       this.markMetadataDegraded(error)
     }
 
@@ -388,14 +392,19 @@ export class PersistenceCoordinator {
     }
   }
 
+  // Nothing is being saved, so a recovery draft stays: the user may not have decided on it yet.
+  // The exception is a draft whose text did reach disk, left behind by a commit that failed.
   private async persistMetadataOnly(): Promise<void> {
     const session = this.session
     if (!session) return
     try {
-      await this.metadata.commitSuccessfulSave(
-        session.workspaceId,
-        this.buildMetadata(session.baseSnapshot),
-      )
+      const metadata = this.buildMetadata(session.baseSnapshot)
+      if (this.uncommittedSave === session) {
+        await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
+        this.uncommittedSave = undefined
+      } else {
+        await this.metadata.upsertDocumentState(session.workspaceId, metadata)
+      }
       if (this.state.metadataDegraded) this.setState({ metadataDegraded: false, error: undefined })
     } catch (error) {
       this.markMetadataDegraded(error)
