@@ -377,8 +377,9 @@ export class WorkspaceController {
       } catch (error) {
         this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
       }
-      // Loading the copy already ended this prompt; one shown since belongs to another document.
-      if (this.state.recoveryDraft === draft) this.patch({ recoveryDraft: undefined })
+      // Compared by path: a reload while the copy was being saved fetches the same draft again,
+      // while a prompt for another document must stay.
+      if (this.state.recoveryDraft?.path === draft.path) this.patch({ recoveryDraft: undefined })
     }
     return saved
   }

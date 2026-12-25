@@ -9,6 +9,7 @@ import type {
   EditorPort,
   SelectionSnapshot,
   WindowAdapter,
+  WorkspaceFilesystem,
 } from '../src/domain/contracts'
 
 const encoder = new TextEncoder()
@@ -301,6 +302,7 @@ describe('WorkspaceController with an undecided recovery draft', () => {
     expect(controller.current.recoveryDraft).toBeDefined()
     return {
       controller,
+      filesystem,
       metadata,
       blur: () => blur(),
       requestClose: () => requestClose(),
@@ -426,6 +428,46 @@ describe('WorkspaceController with an undecided recovery draft', () => {
     expect(target.controller.current.activePath).toBe('Draft (Wordyful copy).md')
     expect(target.controller.current.recoveryDraft).toBeUndefined()
     expect(await target.storedDraft()).toBeNull()
+    target.controller.dispose()
+  })
+
+  it('stops asking after a restore during which the document reloaded', async () => {
+    const target = await openWithDraft()
+    const filesystem: WorkspaceFilesystem = target.filesystem
+    vi.spyOn(filesystem, 'saveCopy').mockImplementation(async () => {
+      await target.changeOutside('# Changed outside\n')
+      return { kind: 'external' }
+    })
+
+    expect(await target.controller.restoreRecoveryAsCopy()).toBe(true)
+    expect(target.controller.current.externalReloaded).toBe(true)
+    expect(target.controller.current.recoveryDraft).toBeUndefined()
+    expect(await target.storedDraft()).toBeNull()
+    target.controller.dispose()
+  })
+
+  it("keeps another document's prompt that appears while a restore finishes", async () => {
+    const target = await openWithDraft()
+    await target.metadata.upsertRecoveryDraft('memory-workspace', {
+      path: 'Other.md',
+      baseHash: 'base',
+      markdownBytes: encoder.encode('# Other unsaved\n'),
+      createdAt: '2026-12-02T10:00:00.000Z',
+      updatedAt: '2026-12-02T10:00:00.000Z',
+    })
+    const discard = target.metadata.discardRecoveryDraft.bind(target.metadata)
+    vi.spyOn(target.metadata, 'discardRecoveryDraft').mockImplementation(
+      async (workspaceId, path) => {
+        // The copy is open by now, so the dialog is gone and the user can move on.
+        if (target.controller.current.activePath !== 'Draft.md')
+          await target.controller.openDocument('Other.md')
+        await discard(workspaceId, path)
+      },
+    )
+
+    expect(await target.controller.restoreRecoveryAsCopy()).toBe(true)
+    expect(target.controller.current.activePath).toBe('Other.md')
+    expect(target.controller.current.recoveryDraft?.path).toBe('Other.md')
     target.controller.dispose()
   })
 
