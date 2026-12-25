@@ -30,7 +30,7 @@ async function openConflict(page: Page) {
   await expect(conflictDialog(page)).toBeVisible({ timeout: 3_000 })
 }
 
-/** Opens a document that has a recovery draft, and counts the metadata commits that follow. */
+/** Opens a document that has a recovery draft, and counts the document-state writes that follow. */
 async function openRecovery(page: Page) {
   await page.goto('/')
   // The last step of startup. Any sooner and the first document could pick up the draft.
@@ -38,7 +38,7 @@ async function openRecovery(page: Page) {
   await page.evaluate(async (module) => {
     const { InMemoryMetadataRepository } = await import(module)
     const { prototype } = InMemoryMetadataRepository
-    const { commitSuccessfulSave } = prototype
+    const { upsertDocumentState } = prototype
     prototype.getRecoveryDraft = async (_workspace: string, path: string) => ({
       path,
       baseHash: 'base',
@@ -46,20 +46,20 @@ async function openRecovery(page: Page) {
       createdAt: '2026-12-01T10:00:00.000Z',
       updatedAt: '2026-12-01T10:00:00.000Z',
     })
-    prototype.commitSuccessfulSave = function (...args: unknown[]) {
+    prototype.upsertDocumentState = function (...args: unknown[]) {
       const root = document.documentElement
-      root.dataset.commits = String(Number(root.dataset.commits ?? 0) + 1)
-      return commitSuccessfulSave.apply(this, args)
+      root.dataset.stateWrites = String(Number(root.dataset.stateWrites ?? 0) + 1)
+      return upsertDocumentState.apply(this, args)
     }
   }, '/src/adapters/in-memory/metadata.ts')
   await page.getByRole('button', { name: 'Browse files' }).click()
   await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
   await expect(recoveryDialog(page)).toBeVisible()
-  await page.evaluate(() => delete document.documentElement.dataset.commits)
+  await page.evaluate(() => delete document.documentElement.dataset.stateWrites)
 }
 
-const commits = (page: Page) =>
-  page.evaluate(() => Number(document.documentElement.dataset.commits ?? 0))
+const stateWrites = (page: Page) =>
+  page.evaluate(() => Number(document.documentElement.dataset.stateWrites ?? 0))
 
 test('the conflict dialog takes focus and puts everything behind it out of reach', async ({
   page,
@@ -92,15 +92,15 @@ test('app shortcuts do nothing while a dialog is open', async ({ page }) => {
   await page.keyboard.press('Meta+Shift+o')
   await page.waitForTimeout(100)
 
-  // A save would commit metadata, and with it delete the draft being decided on.
-  expect(await commits(page)).toBe(0)
+  // Even with nothing to save, ⌘S would store the document's state.
+  expect(await stateWrites(page)).toBe(0)
   await expect(page.locator('#workspace-navigator')).toHaveCount(0)
   await expect(recoveryDialog(page)).toBeVisible()
 
   await recoveryDialog(page).getByRole('button', { name: 'Discard Recovery' }).click()
   await expect(recoveryDialog(page)).toHaveCount(0)
   await page.keyboard.press('Meta+s')
-  await expect.poll(() => commits(page)).toBe(1)
+  await expect.poll(() => stateWrites(page)).toBe(1)
   await page.keyboard.press('Meta+Shift+o')
   await expect(page.locator('#workspace-navigator')).toBeVisible()
 })

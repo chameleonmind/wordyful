@@ -51,6 +51,7 @@ async function openWorkspace({
   watchAvailable = true,
   editor = stubEditor(),
   window = stubWindow(),
+  metadata = new InMemoryMetadataRepository(),
 } = {}) {
   const filesystem = new InMemoryWorkspaceFilesystem({
     documents: {
@@ -61,7 +62,7 @@ async function openWorkspace({
   filesystem.watchAvailable = watchAvailable
   const controller = new WorkspaceController({
     filesystem,
-    metadata: new InMemoryMetadataRepository(),
+    metadata,
     window,
     editor,
     getScrollTop: () => 0,
@@ -269,5 +270,69 @@ describe('WorkspaceController when the editor cannot serialize', () => {
     expect(target.close).not.toHaveBeenCalled()
     expect(await target.requestClose()).toBe('close')
     controller.dispose()
+  })
+})
+
+describe('WorkspaceController with an undecided recovery draft', () => {
+  async function openWithDraft() {
+    const metadata = new InMemoryMetadataRepository()
+    await metadata.upsertRecoveryDraft('memory-workspace', {
+      path: 'Draft.md',
+      baseHash: 'base',
+      markdownBytes: encoder.encode('# Unsaved\n'),
+      createdAt: '2026-12-01T10:00:00.000Z',
+      updatedAt: '2026-12-01T10:00:00.000Z',
+    })
+    let blur = () => {}
+    let requestClose: () => Promise<CloseDecision> = async () => 'cancel'
+    const window: WindowAdapter = {
+      ...stubWindow(),
+      onBlur: (handler) => {
+        blur = handler
+        return () => {}
+      },
+      requestClose: (handler) => {
+        requestClose = handler
+        return () => {}
+      },
+    }
+    const { controller } = await openWorkspace({ metadata, window })
+    await controller.start()
+    expect(controller.current.recoveryDraft).toBeDefined()
+    return {
+      controller,
+      metadata,
+      blur: () => blur(),
+      requestClose: () => requestClose(),
+      storedDraft: () => metadata.getRecoveryDraft('memory-workspace', 'Draft.md'),
+    }
+  }
+
+  it.each(['blur', 'close', 'switch'] as const)(
+    'keeps the draft and still stores the position on %s',
+    async (reason) => {
+      const target = await openWithDraft()
+      expect(await target.metadata.getDocumentState('memory-workspace', 'Draft.md')).toBeNull()
+
+      if (reason === 'blur') target.blur()
+      else if (reason === 'close') expect(await target.requestClose()).toBe('close')
+      else expect(await target.controller.openDocument('Other.md')).toBe(true)
+
+      await vi.waitFor(async () =>
+        expect(
+          await target.metadata.getDocumentState('memory-workspace', 'Draft.md'),
+        ).toMatchObject({ cursorAnchor: 1, cursorHead: 1 }),
+      )
+      await settle()
+      expect(await target.storedDraft()).not.toBeNull()
+      target.controller.dispose()
+    },
+  )
+
+  it('deletes the draft once the user discards it', async () => {
+    const target = await openWithDraft()
+    await target.controller.discardRecovery()
+    expect(await target.storedDraft()).toBeNull()
+    target.controller.dispose()
   })
 })
