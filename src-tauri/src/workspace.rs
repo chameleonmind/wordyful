@@ -962,6 +962,15 @@ fn resolve_existing(
 
 fn resolve_destination(root: &Path, relative: &str) -> Result<PathBuf, AppError> {
     let parts = validate_relative(relative)?;
+    // The scan and the watcher skip dot-prefixed entries, so anything placed at such a path
+    // would exist on disk but never appear in the navigator.
+    if parts.iter().any(|part| part.starts_with('.')) {
+        return Err(AppError::new(
+            ErrorCode::InvalidPath,
+            "Names cannot start with a dot, because Wordyful hides those items.",
+        )
+        .path(relative));
+    }
     let final_name: String = parts
         .last()
         .expect("validated path has a final component")
@@ -1117,6 +1126,31 @@ mod tests {
                 .code,
             ErrorCode::AlreadyExists
         );
+    }
+
+    #[test]
+    fn destinations_reject_names_the_scan_hides() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        fs::create_dir(canonical_root.join("Parts")).unwrap();
+        fs::create_dir(canonical_root.join(".hidden")).unwrap();
+        fs::write(canonical_root.join("Draft.md"), b"draft").unwrap();
+        for path in [
+            ".ideas",
+            ".ideas.md",
+            ".md",
+            "Parts/.ideas.md",
+            ".hidden/Draft.md",
+        ] {
+            let error = resolve_destination(&canonical_root, path).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidPath, "{path}");
+            assert!(error.message.contains("start with a dot"), "{path}");
+
+            let error = relocate(&canonical_root, "Draft.md", path).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidPath, "{path}");
+        }
+        assert_eq!(fs::read(canonical_root.join("Draft.md")).unwrap(), b"draft");
+        assert!(resolve_destination(&canonical_root, "Parts/v1.2 ideas.md").is_ok());
     }
 
     #[cfg(unix)]
