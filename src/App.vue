@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { MilkdownEditorAdapter } from './adapters/milkdown/milkdown-adapter'
 import { createApplicationRuntime } from './application/runtime'
@@ -52,19 +52,38 @@ const activeDocument = computed(() =>
   state.value.entries.find(({ path }) => path === state.value.activePath),
 )
 
+const conflictOpen = computed(
+  () => state.value.saveState === 'conflicted' && state.value.conflictDialogOpen,
+)
+const modalOpen = computed(
+  () => conflictOpen.value || reloadConfirmation.value || Boolean(state.value.recoveryDraft),
+)
+
+// The editor cannot take focus while a modal is open, so it does once the last one is gone.
+// With the navigator open, focus stays on the item that led to the dialog.
+watch(
+  modalOpen,
+  (open) => {
+    if (!open && !navigatorOpen.value) port.focus()
+  },
+  { flush: 'post' },
+)
+
 function restoreNavigatorFocus() {
   void nextTick(() => navigatorButton.value?.focus())
 }
 
+// Window shortcuts still arrive while a modal is open. They do nothing then, but are still
+// consumed so that the webview does not act on them.
 function onWindowKeydown(event: KeyboardEvent) {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
-    void controller.manualSave()
+    if (!modalOpen.value) void controller.manualSave()
     return
   }
   if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'o') {
     event.preventDefault()
-    workspaceNavigator.value?.toggle()
+    if (!modalOpen.value) workspaceNavigator.value?.toggle()
   }
 }
 
@@ -175,6 +194,7 @@ onBeforeUnmount(async () => {
         v-model:open="navigatorOpen"
         :state="state"
         :controller="controller"
+        :modal-open="modalOpen"
         @document-opened="port.focus()"
         @restore-focus="restoreNavigatorFocus"
       />
@@ -182,7 +202,7 @@ onBeforeUnmount(async () => {
 
     <Teleport to="body">
       <ConflictDialog
-        v-if="state.saveState === 'conflicted' && state.conflictDialogOpen"
+        v-if="conflictOpen"
         @keep-editing="controller.keepEditing()"
         @save-copy="controller.saveLocalCopy()"
         @reload="reloadConfirmation = true"

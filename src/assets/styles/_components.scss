@@ -124,24 +124,13 @@
   color: var(--muted);
 }
 
-.modal-backdrop {
-  position: fixed;
-  z-index: 30;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  padding: 1rem;
+.modal-dialog::backdrop {
   background: oklch(0.16 0.015 140 / 0.28);
 }
 
-.modal-confirmation {
-  z-index: 32;
-}
-
-.recovery-dialog {
-  position: static;
-  width: min(100%, 28rem);
-  margin: 0;
+// The browser centers an open modal and scrolls it when it is taller than the window.
+.modal-dialog {
+  width: min(calc(100vw - 2rem), 28rem);
   border: 0;
   border-radius: 12px;
   padding: 1.25rem;
@@ -150,13 +139,13 @@
   box-shadow: 0 6px 8px oklch(0.16 0.015 140 / 0.16);
 }
 
-.recovery-dialog h2,
+.modal-dialog h2,
 .save-error-panel h2 {
   font-size: 1rem;
   font-weight: 750;
 }
 
-.recovery-dialog p,
+.modal-dialog p,
 .save-error-panel p {
   margin-top: 0.55rem;
   color: var(--muted);
