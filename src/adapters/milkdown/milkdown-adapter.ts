@@ -160,6 +160,7 @@ export class MilkdownEditorAdapter implements EditorPort {
   private view?: EditorView
   private mode: EditorLoad['mode'] = 'read-only-unsupported'
   private revision = 0
+  private loadsStarted = 0
   private suppressEvents = true
   private readonly typewriter = new TypewriterController()
   private readonly changeListeners = new Set<(event: { revision: number }) => void>()
@@ -172,9 +173,11 @@ export class MilkdownEditorAdapter implements EditorPort {
 
   async load(input: EditorLoad): Promise<void> {
     if (!this.root) throw new Error('EditorPort must be mounted before load().')
+    const load = ++this.loadsStarted
+    // Nothing is editable until an editor for this document exists.
+    this.mode = 'read-only-unsupported'
     await this.destroyEditor()
     this.root.replaceChildren()
-    this.mode = input.mode
     this.revision = 0
     this.suppressEvents = true
     this.typewriter.setRestoring(true)
@@ -192,71 +195,17 @@ export class MilkdownEditorAdapter implements EditorPort {
       return
     }
 
-    const observer = createObserverPlugin({
-      onDocumentChange: () => {
-        if (this.suppressEvents) return
-        this.revision += 1
-        const event = { revision: this.revision }
-        this.changeListeners.forEach((listener) => listener(event))
-      },
-      onSelectionChange: (view) => {
-        if (!this.suppressEvents) this.emitSelection(view)
-      },
-    })
-
-    this.editor = await Editor.make()
-      .config((ctx) => {
-        ctx.set(rootCtx, this.root!)
-        ctx.set(defaultValueCtx, input.markdown)
-        ctx.set(rootAttrsCtx, {
-          'aria-label': 'Document editor',
-          spellcheck: 'true',
-          autocorrect: 'off',
-          autocapitalize: 'off',
-        })
-        ctx.set(remarkStringifyOptionsCtx, {
-          bullet: '-',
-          emphasis: '*',
-          strong: '*',
-          fences: true,
-          fence: '`',
-          listItemIndent: 'one',
-          incrementListMarker: true,
-          rule: '-',
-          ruleRepetition: 3,
-          setext: false,
-          resourceLink: false,
-        })
-      })
-      .use(supportedSchemaPlugins)
-      .use(supportedCommandPlugins)
-      .use(supportedInputRulePlugins)
-      .use(supportedBehaviorPlugins)
-      .use(history)
-      .use(formattingKeymap)
-      .use(createSafePastePlugin())
-      .use(createTypewriterPlugin(this.typewriter))
-      .use(observer)
-      .use(editingKeymap)
-      .create()
-
-    this.view = this.editor.action((ctx) => ctx.get(editorViewCtx))
-    this.view.dom.setAttribute('spellcheck', 'true')
-    this.view.dom.setAttribute('autocorrect', 'off')
-    this.view.dom.setAttribute('autocapitalize', 'off')
-    this.view.dom.setAttribute('aria-label', 'Document editor')
-
-    if (input.selection) {
-      const max = this.view.state.doc.content.size
-      const anchor = Math.max(1, Math.min(input.selection.anchor, max))
-      const head = Math.max(1, Math.min(input.selection.head, max))
-      const transaction = this.view.state.tr.setSelection(
-        ProseTextSelection.create(this.view.state.doc, anchor, head),
-      )
-      this.view.dispatch(transaction)
+    try {
+      await this.createEditor(this.root, input)
+    } catch (error) {
+      // Milkdown can take seconds to give up. By then the editor may belong to a later load.
+      if (load === this.loadsStarted) {
+        await this.destroyEditor()
+        this.root.replaceChildren()
+      }
+      throw error
     }
-
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    this.mode = 'editable'
     this.suppressEvents = false
     this.typewriter.setRestoring(false)
   }
@@ -371,6 +320,77 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.root?.replaceChildren()
     this.changeListeners.clear()
     this.selectionListeners.clear()
+  }
+
+  private async createEditor(
+    root: HTMLElement,
+    input: Extract<EditorLoad, { mode: 'editable' }>,
+  ): Promise<void> {
+    const observer = createObserverPlugin({
+      onDocumentChange: () => {
+        if (this.suppressEvents) return
+        this.revision += 1
+        const event = { revision: this.revision }
+        this.changeListeners.forEach((listener) => listener(event))
+      },
+      onSelectionChange: (view) => {
+        if (!this.suppressEvents) this.emitSelection(view)
+      },
+    })
+
+    this.editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, root)
+        ctx.set(defaultValueCtx, input.markdown)
+        ctx.set(rootAttrsCtx, {
+          'aria-label': 'Document editor',
+          spellcheck: 'true',
+          autocorrect: 'off',
+          autocapitalize: 'off',
+        })
+        ctx.set(remarkStringifyOptionsCtx, {
+          bullet: '-',
+          emphasis: '*',
+          strong: '*',
+          fences: true,
+          fence: '`',
+          listItemIndent: 'one',
+          incrementListMarker: true,
+          rule: '-',
+          ruleRepetition: 3,
+          setext: false,
+          resourceLink: false,
+        })
+      })
+      .use(supportedSchemaPlugins)
+      .use(supportedCommandPlugins)
+      .use(supportedInputRulePlugins)
+      .use(supportedBehaviorPlugins)
+      .use(history)
+      .use(formattingKeymap)
+      .use(createSafePastePlugin())
+      .use(createTypewriterPlugin(this.typewriter))
+      .use(observer)
+      .use(editingKeymap)
+      .create()
+
+    this.view = this.editor.action((ctx) => ctx.get(editorViewCtx))
+    this.view.dom.setAttribute('spellcheck', 'true')
+    this.view.dom.setAttribute('autocorrect', 'off')
+    this.view.dom.setAttribute('autocapitalize', 'off')
+    this.view.dom.setAttribute('aria-label', 'Document editor')
+
+    if (input.selection) {
+      const max = this.view.state.doc.content.size
+      const anchor = Math.max(1, Math.min(input.selection.anchor, max))
+      const head = Math.max(1, Math.min(input.selection.head, max))
+      const transaction = this.view.state.tr.setSelection(
+        ProseTextSelection.create(this.view.state.doc, anchor, head),
+      )
+      this.view.dispatch(transaction)
+    }
+
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
   }
 
   private emitSelection(view: EditorView) {

@@ -52,6 +52,10 @@ const activeDocument = computed(() =>
   state.value.entries.find(({ path }) => path === state.value.activePath),
 )
 
+const editorFailed = computed(() =>
+  state.value.diagnostics.some(({ category }) => category === 'editor-failure'),
+)
+
 const conflictOpen = computed(
   () => state.value.saveState === 'conflicted' && state.value.conflictDialogOpen,
 )
@@ -159,7 +163,9 @@ onBeforeUnmount(async () => {
 
         <section v-if="state.diagnostics.length" class="unsupported-diagnostics" aria-live="polite">
           <h2>This document is protected</h2>
-          <p>Editing is off because saving could change syntax Wordyful does not support.</p>
+          <p v-if="!editorFailed">
+            Editing is off because saving could change syntax Wordyful does not support.
+          </p>
           <ul>
             <li v-for="item in state.diagnostics" :key="item.category">
               {{ item.message }}

@@ -230,6 +230,7 @@ export type SerializeResult =
 
 export interface EditorPort {
   mount(root: HTMLElement): Promise<void>
+  /** Rejects when the editor cannot be created; the port is then empty and read-only. */
   load(input: EditorLoad): Promise<void>
   /** Never throws: a failure to serialize is returned. */
   serialize(): SerializeResult

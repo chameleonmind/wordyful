@@ -274,6 +274,118 @@ describe('WorkspaceController when the editor cannot serialize', () => {
   })
 })
 
+describe('WorkspaceController when the editor cannot load a document', () => {
+  async function openWithFailingEditor() {
+    let failing = false
+    let edit = (_event: { revision: number }) => {}
+    const load = vi.fn<EditorPort['load']>(async ({ mode }) => {
+      if (failing && mode === 'editable') throw new Error('No match for node.')
+    })
+    const { controller, filesystem } = await openWorkspace({
+      editor: {
+        ...stubEditor(),
+        load,
+        onChange: (listener) => {
+          edit = listener
+          return () => {}
+        },
+      },
+    })
+    await controller.start()
+    failing = true
+    const expectProtected = (path: string, source: string) => {
+      expect(controller.current).toMatchObject({
+        screen: 'document-read-only',
+        activePath: path,
+        saveState: 'clean',
+        diagnostics: [{ category: 'editor-failure' }],
+      })
+      expect(load.mock.lastCall![0]).toMatchObject({ mode: 'read-only-unsupported', source })
+    }
+    return {
+      controller,
+      filesystem,
+      load,
+      edit: () => edit({ revision: 1 }),
+      expectProtected,
+      recover() {
+        failing = false
+      },
+    }
+  }
+
+  it('shows the source read-only, without a save session, until it can be loaded', async () => {
+    const target = await openWithFailingEditor()
+    const { controller } = target
+
+    expect(await controller.openDocument('Other.md')).toBe(true)
+    target.expectProtected('Other.md', '# Other\n')
+    expect(controller.current.error).toMatchObject({
+      code: 'UNSUPPORTED_CONTENT',
+      detail: 'No match for node.',
+    })
+
+    target.edit()
+    expect(controller.current.saveState).toBe('clean')
+    await controller.refreshTree()
+    target.expectProtected('Other.md', '# Other\n')
+
+    target.recover()
+    await controller.openDocument('Other.md')
+    expect(controller.current).toMatchObject({ screen: 'document-editable', diagnostics: [] })
+    controller.dispose()
+  })
+
+  it('keeps a document opened while the editor was still failing on another', async () => {
+    const target = await openWithFailingEditor()
+    const { controller } = target
+    let fail = () => {}
+    target.load.mockImplementationOnce(
+      () => new Promise((_, reject) => (fail = () => reject(new Error('Too late.')))),
+    )
+    target.load.mockClear()
+    const slow = controller.openDocument('Other.md')
+    await vi.waitFor(() => expect(target.load).toHaveBeenCalled())
+    target.recover()
+    await controller.openDocument('Draft.md')
+    target.edit()
+    fail()
+
+    expect(await slow).toBe(false)
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Draft.md',
+      saveState: 'dirty',
+    })
+    controller.dispose()
+  })
+
+  it.each(['refreshWorkspace', 'manualSave', 'reloadFromDisk'] as const)(
+    'protects the open document when %s reloads it',
+    async (reload) => {
+      const target = await openWithFailingEditor()
+      const { controller, filesystem } = target
+      const write = vi.spyOn(filesystem, 'atomicWrite')
+      const { contentHash } = await filesystem.readDocument('memory-workspace', 'Draft.md')
+      await filesystem.atomicWrite({
+        workspaceId: 'memory-workspace',
+        path: 'Draft.md',
+        bytes: encoder.encode('# Changed outside\n'),
+        expectedHash: contentHash,
+        revision: 0,
+      })
+      write.mockClear()
+
+      await controller[reload]()
+
+      target.expectProtected('Draft.md', '# Changed outside\n')
+      await controller.manualSave()
+      expect(write).not.toHaveBeenCalled()
+      controller.dispose()
+    },
+  )
+})
+
 describe('WorkspaceController with an undecided recovery draft', () => {
   async function openWithDraft() {
     const metadata = new InMemoryMetadataRepository()
