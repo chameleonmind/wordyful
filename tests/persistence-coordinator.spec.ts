@@ -17,9 +17,9 @@ const selection: SelectionSnapshot = {
   block: { type: 'paragraph' },
 }
 
-async function harness() {
+async function harness(source = '# Draft\n') {
   const filesystem = new InMemoryWorkspaceFilesystem({
-    documents: { 'Draft.md': encoder.encode('# Draft\n') },
+    documents: { 'Draft.md': encoder.encode(source) },
   })
   const metadata = new InMemoryMetadataRepository()
   let serialized: SerializeResult = { ok: true, markdown: '# Draft\n' }
@@ -47,6 +47,7 @@ async function harness() {
   return {
     filesystem,
     metadata,
+    editor,
     coordinator,
     states,
     setMarkdown(next: string) {
@@ -290,5 +291,44 @@ describe('PersistenceCoordinator', () => {
 
     expect(await target.metadata.getRecoveryDraft('memory-workspace', 'Draft.md')).toBeNull()
     expect(target.coordinator.snapshot.metadataDegraded).toBe(false)
+  })
+
+  it('counts the words it saved, not those typed during the save, and serializes once', async () => {
+    const target = await harness()
+    const gate = gateFirstWrite(target)
+    const serialize = vi.spyOn(target.editor, 'serialize')
+    const commit = vi.spyOn(target.metadata, 'commitSuccessfulSave')
+
+    target.setMarkdown('Three saved words\n')
+    target.coordinator.documentChanged(1)
+    const saved = target.coordinator.flush('manual')
+    await vi.waitFor(() => expect(gate.writes).toHaveLength(1))
+    target.setMarkdown('Three saved words and four more typed\n')
+    gate.release()
+    await saved
+
+    expect(commit).toHaveBeenCalledTimes(1)
+    expect(commit.mock.calls[0]?.[1]).toMatchObject({ wordCount: 3, readingTimeMinutes: 1 })
+    expect(serialize).toHaveBeenCalledTimes(1)
+  })
+
+  it('counts body words without frontmatter, and without serializing when nothing changed', async () => {
+    const target = await harness(
+      '\uFEFF---\r\ntitle: Not counted\r\n---\r\nIt’s four words long\r\n',
+    )
+    const serialize = vi.spyOn(target.editor, 'serialize')
+
+    await target.coordinator.flush('blur')
+
+    const state = await target.metadata.getDocumentState('memory-workspace', 'Draft.md')
+    expect(state?.wordCount).toBe(4)
+    expect(serialize).not.toHaveBeenCalled()
+
+    target.setMarkdown('Now only\n')
+    target.coordinator.documentChanged(1)
+    await target.coordinator.flush('manual')
+
+    const saved = await target.metadata.getDocumentState('memory-workspace', 'Draft.md')
+    expect(saved?.wordCount).toBe(2)
   })
 })
