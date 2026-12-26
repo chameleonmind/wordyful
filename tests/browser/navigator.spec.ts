@@ -71,3 +71,38 @@ test('the navigator names a folder that could not be read', async ({ page }) => 
   await expect(page.getByRole('treeitem', { name: 'Research' })).toBeVisible()
   await expect(page.getByRole('treeitem', { name: 'Long-form notes.md' })).toBeVisible()
 })
+
+test('a long folder name and path stay inside the navigator', async ({ page }) => {
+  const name = 'a-very-long-workspace-folder-name-without-any-spaces-in-it'
+  const path = `/private/tmp/some-long-folder-name/another-folder/${name}`
+  // The sample workspace opens on load, so its name and path are replaced as it is served.
+  await page.route('**/src/adapters/in-memory/workspace.ts', async (route) => {
+    const response = await route.fetch()
+    const body = (await response.text())
+      .replace('~/Documents/Manuscript', path)
+      .replace(/(["'])Manuscript\1/, JSON.stringify(name))
+    await route.fulfill({ response, body })
+  })
+  await page.setViewportSize({ width: 800, height: 600 })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Browse files' }).click()
+
+  const navigator = page.locator('#workspace-navigator')
+  const close = navigator.getByRole('button', { name: 'Close file browser' })
+  const labels = [
+    navigator.getByText(name, { exact: true }),
+    navigator.getByText(path, { exact: true }),
+  ]
+  const panelBox = (await navigator.boundingBox())!
+  const closeBox = (await close.boundingBox())!
+  expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(panelBox.x + panelBox.width)
+
+  for (const label of labels) {
+    const labelBox = (await label.boundingBox())!
+    expect(labelBox.x + labelBox.width).toBeLessThanOrEqual(closeBox.x)
+    await expect(label).toHaveCSS('text-overflow', 'ellipsis')
+  }
+  // The cut-off text can still be read in full.
+  await expect(labels[0]!).toHaveAttribute('title', name)
+  await expect(labels[1]!).toHaveAttribute('title', path)
+})

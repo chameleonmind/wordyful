@@ -245,6 +245,17 @@
   padding: 0.9rem 1rem 0.8rem 1.15rem;
 }
 
+.workspace-identity {
+  min-width: 0;
+}
+
+.workspace-name,
+.workspace-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .workspace-name {
   font-size: 0.92rem;
   font-weight: 680;
@@ -252,11 +263,8 @@
 
 .workspace-path {
   margin-top: 0.08rem;
-  overflow: hidden;
   color: var(--muted);
   font-size: 0.71rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .icon-button,
