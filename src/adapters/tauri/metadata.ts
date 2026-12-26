@@ -33,8 +33,7 @@ export class TauriMetadataRepository implements MetadataRepository {
   }
 
   async setWorkspaceState(workspaceId: WorkspaceId, patch: Partial<WorkspaceState>): Promise<void> {
-    const current = await this.getWorkspaceState(workspaceId)
-    await command('set_workspace_state', { workspaceId, patch: { ...current, ...patch } })
+    await command('set_workspace_state', { workspaceId, patch })
   }
 
   async getDocumentState(
