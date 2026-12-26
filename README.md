@@ -187,7 +187,7 @@ The browser suites run against in-memory adapters, so they do not measure the Ta
 | Job              | Runner | Checks                                                                                     |
 | ---------------- | ------ | ------------------------------------------------------------------------------------------ |
 | Frontend         | Ubuntu | Typecheck, production bundle, oxlint, ESLint, Prettier, Vitest                             |
-| Browser tests    | macOS  | Playwright; traces of failed tests are attached to the run                                 |
+| Browser tests    | macOS  | Playwright; the benchmark logs its timings but does not enforce its budgets; traces of failed tests are attached to the run                                 |
 | Rust             | macOS  | `cargo fmt --check`, Clippy with warnings as errors, `cargo test`                          |
 | Dependency audit | Ubuntu | `pnpm audit --prod` and `cargo audit` fail the run; `pnpm audit` with dev tools only reports |
 
