@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 
 const editorOf = (page: Page) => page.locator('.ProseMirror')
 const conflictDialog = (page: Page) =>
@@ -186,4 +186,42 @@ test('a dialog fits a small window and scrolls inside it', async ({ page }) => {
   expect(box.y + box.height).toBeLessThanOrEqual(480)
   await conflictDialog(page).getByRole('button', { name: 'Reload from Disk' }).click()
   await expect(reloadDialog(page)).toBeVisible()
+})
+
+test('colored buttons stay dark behind their white text on hover', async ({ page }) => {
+  const expectDarkOnHover = async (button: Locator) => {
+    const colors = () =>
+      button.evaluate((element) => {
+        const { color, backgroundColor } = getComputedStyle(element)
+        const lightness = (value: string) => Number(/^oklch\(([\d.]+)/.exec(value)?.[1])
+        return { text: lightness(color), background: lightness(backgroundColor) }
+      })
+    await page.mouse.move(0, 0)
+    const normal = await colors()
+    await button.hover()
+    const hovered = await colors()
+    expect(hovered.text).toBe(1)
+    expect(hovered.background).toBeLessThan(0.5)
+    expect(hovered.background).not.toBe(normal.background)
+  }
+
+  await openConflict(page)
+  await conflictDialog(page).getByRole('button', { name: 'Reload from Disk' }).click()
+  await expectDarkOnHover(reloadDialog(page).getByRole('button', { name: 'Discard and Reload' }))
+
+  await openRecovery(page)
+  await expectDarkOnHover(
+    recoveryDialog(page).getByRole('button', { name: 'Restore as Local Copy…' }),
+  )
+
+  await page.goto('/')
+  await editorOf(page).click()
+  await page.evaluate(async (module) => {
+    const { InMemoryWorkspaceFilesystem } = await import(module)
+    InMemoryWorkspaceFilesystem.prototype.atomicWrite = async () => {
+      throw new Error('The disk is full.')
+    }
+  }, '/src/adapters/in-memory/workspace.ts')
+  await page.keyboard.type('LOCAL_WORDS ')
+  await expectDarkOnHover(page.getByRole('alertdialog').getByRole('button', { name: 'Retry' }))
 })
