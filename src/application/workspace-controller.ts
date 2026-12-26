@@ -1,5 +1,10 @@
 import { PersistenceCoordinator } from './persistence-coordinator'
-import { hashBytes, prepareDocument, reassembleDocument } from '../domain/markdown'
+import {
+  hashBytes,
+  prepareDocument,
+  protectAfterEditorFailure,
+  reassembleDocument,
+} from '../domain/markdown'
 
 import type {
   AppError,
@@ -470,7 +475,7 @@ export class WorkspaceController {
     // A reload of the same document keeps its prompt, so an open dialog does not flash.
     if (this.state.recoveryDraft && this.state.recoveryDraft.path !== snapshot.path)
       this.patch({ recoveryDraft: undefined })
-    const prepared = await prepareDocument(snapshot.bytes)
+    let prepared = await prepareDocument(snapshot.bytes)
     this.snapshot = snapshot
     this.prepared = prepared
     let metadata
@@ -479,15 +484,32 @@ export class WorkspaceController {
     } catch (error) {
       this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
     }
+    let loadError: AppError | undefined
     if (prepared.mode === 'editable') {
-      await this.editor.load({
-        mode: 'editable',
-        documentId: snapshot.path,
-        markdown: prepared.body,
-        selection: metadata
-          ? { anchor: metadata.cursorAnchor, head: metadata.cursorHead }
-          : undefined,
-      })
+      try {
+        await this.editor.load({
+          mode: 'editable',
+          documentId: snapshot.path,
+          markdown: prepared.body,
+          selection: metadata
+            ? { anchor: metadata.cursorAnchor, head: metadata.cursorHead }
+            : undefined,
+        })
+      } catch (error) {
+        // Another document was loaded while the editor was failing: that one stays.
+        if (this.snapshot !== snapshot) return false
+        // Without an editor there must be no save session, so the source is shown read-only.
+        loadError = {
+          code: 'UNSUPPORTED_CONTENT',
+          message: 'The editor could not load this document.',
+          detail: error instanceof Error ? error.message : String(error),
+          path: snapshot.path,
+        }
+        prepared = protectAfterEditorFailure(prepared)
+        this.prepared = prepared
+      }
+    }
+    if (prepared.mode === 'editable') {
       this.coordinator.activate({
         workspaceId: workspace.id,
         path: snapshot.path,
@@ -523,7 +545,7 @@ export class WorkspaceController {
         activePath: snapshot.path,
         diagnostics: prepared.diagnostics,
         saveState: 'clean',
-        error: undefined,
+        error: loadError,
       })
     }
     await this.window.setTitle(

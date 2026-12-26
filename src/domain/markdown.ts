@@ -22,6 +22,7 @@ export type UnsupportedCategory =
   | 'directives'
   | 'custom-containers'
   | 'unknown-syntax'
+  | 'editor-failure'
 
 export interface SourcePosition {
   line: number
@@ -133,6 +134,7 @@ const messages: Record<UnsupportedCategory, string> = {
   directives: 'Markdown directives are not editable yet.',
   'custom-containers': 'Custom containers are not editable yet.',
   'unknown-syntax': 'This file contains syntax outside the supported Markdown model.',
+  'editor-failure': 'The editor could not load this document, so it is shown as plain text.',
 }
 
 function diagnostic(category: UnsupportedCategory, position?: SourcePosition): MarkdownDiagnostic {
@@ -386,6 +388,18 @@ export async function prepareDocument(bytes: Uint8Array): Promise<PreparedDocume
     normalizedAst: normalize(strictAst),
     envelope: split.envelope,
     byteHash,
+  }
+}
+
+/** The read-only form of a document that is supported, but that the editor failed to load. */
+export function protectAfterEditorFailure(
+  prepared: Extract<PreparedDocument, { mode: 'editable' }>,
+): PreparedDocument {
+  return {
+    mode: 'read-only-unsupported',
+    source: prepared.source,
+    diagnostics: [diagnostic('editor-failure')],
+    byteHash: prepared.byteHash,
   }
 }
 
