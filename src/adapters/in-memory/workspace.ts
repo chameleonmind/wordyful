@@ -52,6 +52,8 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   readonly descriptor: WorkspaceDescriptor
   /** While false, a new watch fails to start, as one can on some volumes. */
   watchAvailable = true
+  /** Folders whose contents a scan cannot read, as when permission is missing. */
+  readonly unreadableDirectories = new Set<RelativePath>()
   private readonly documents = new Map<RelativePath, MemoryDocument>()
   private readonly directories = new Set<RelativePath>()
   private readonly listeners = new Set<(event: WorkspaceEvent) => void>()
@@ -92,7 +94,10 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
 
   async scan(workspaceId: WorkspaceId): Promise<TreeSnapshot> {
     this.assertWorkspace(workspaceId)
-    const entries: TreeEntry[] = [
+    const skipped = [...this.unreadableDirectories].filter((path) => this.directories.has(path))
+    const readable = ({ path }: TreeEntry) =>
+      !skipped.some((directory) => path.startsWith(`${directory}/`))
+    const entries = [
       ...[...this.directories].map((path): TreeEntry => ({
         path,
         kind: 'directory',
@@ -105,14 +110,14 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
         name: nameOf(path),
         parentPath: parentPath(path),
       })),
-    ]
+    ].filter(readable)
     entries.sort((left, right) => {
       if (left.parentPath !== right.parentPath)
         return (left.parentPath ?? '').localeCompare(right.parentPath ?? '')
       if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1
       return left.name.localeCompare(right.name, undefined, { sensitivity: 'base' })
     })
-    return { generation: this.generation, entries }
+    return { generation: this.generation, entries, skipped: skipped.sort() }
   }
 
   async readDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {

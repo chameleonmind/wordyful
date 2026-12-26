@@ -141,6 +141,26 @@ describe('WorkspaceController watcher events', () => {
   })
 })
 
+describe('WorkspaceController with an unreadable folder', () => {
+  it('keeps the readable tree and names a folder it could not read', async () => {
+    const { controller, filesystem } = await openWorkspace()
+    await filesystem.createDirectory(filesystem.descriptor.id, 'Locked')
+    await filesystem.createDocument(filesystem.descriptor.id, 'Locked/Secret.md')
+    filesystem.unreadableDirectories.add('Locked')
+
+    await controller.refreshTree()
+    expect(controller.current.screen).toBe('document-editable')
+    expect(paths(controller)).toEqual(['Locked', 'Draft.md', 'Other.md'])
+    expect(controller.current.skippedPaths).toEqual(['Locked'])
+
+    filesystem.unreadableDirectories.clear()
+    await controller.refreshTree()
+    expect(paths(controller)).toContain('Locked/Secret.md')
+    expect(controller.current.skippedPaths).toEqual([])
+    controller.dispose()
+  })
+})
+
 describe('WorkspaceController without live updates', () => {
   it('opens the workspace when the folder watch cannot start', async () => {
     const { controller } = await openWorkspace({ watchAvailable: false })

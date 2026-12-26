@@ -17,6 +17,7 @@ import type { ApplicationState } from './application/workspace-controller'
 const emptyState: ApplicationState = {
   screen: 'welcome',
   entries: [],
+  skippedPaths: [],
   recentWorkspaces: [],
   diagnostics: [],
   saveState: 'clean',

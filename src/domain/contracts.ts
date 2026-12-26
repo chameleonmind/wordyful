@@ -41,6 +41,12 @@ export interface TreeEntry {
 export interface TreeSnapshot {
   generation: number
   entries: TreeEntry[]
+  /**
+   * Paths of the items that could not be read. For display only: a name that is not valid
+   * Unicode is approximated. An unreadable folder stays in `entries`, without its contents,
+   * if its own name could be read.
+   */
+  skipped: string[]
 }
 
 export interface FileSnapshot {

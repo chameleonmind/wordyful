@@ -37,6 +37,8 @@ export interface ApplicationState {
   screen: ApplicationScreen
   workspace?: WorkspaceDescriptor
   entries: TreeEntry[]
+  /** Items the last scan could not read, by path, for display only. */
+  skippedPaths: string[]
   recentWorkspaces: RecentWorkspace[]
   activePath?: string
   diagnostics: MarkdownDiagnostic[]
@@ -73,6 +75,7 @@ export class WorkspaceController {
   private state: ApplicationState = {
     screen: 'welcome',
     entries: [],
+    skippedPaths: [],
     recentWorkspaces: [],
     diagnostics: [],
     saveState: 'clean',
@@ -420,6 +423,7 @@ export class WorkspaceController {
       this.scanApplied = request
       this.patch({
         entries: snapshot.entries,
+        skippedPaths: snapshot.skipped,
         screen: this.state.activePath
           ? this.prepared?.mode === 'read-only-unsupported'
             ? 'document-read-only'
