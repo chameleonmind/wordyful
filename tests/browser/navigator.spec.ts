@@ -24,3 +24,24 @@ test('the navigator says when a new window cannot be opened', async ({ page }) =
   await newWindow.click()
   await expect(error).toHaveCount(0)
 })
+
+test('choosing the open document keeps its undo history and cursor', async ({ page }) => {
+  await page.goto('/')
+  const editor = page.locator('.ProseMirror')
+  const paragraph = editor.locator('p').first()
+  await paragraph.click()
+  await page.keyboard.type('FIRST')
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible({ timeout: 3_000 })
+
+  await page.getByRole('button', { name: 'Browse files' }).click()
+  await page.getByRole('treeitem', { name: 'A portable chapter.md' }).click()
+  await expect(page.locator('#workspace-navigator')).toHaveCount(0)
+  await expect(editor).toBeFocused()
+
+  await page.keyboard.type('SECOND')
+  await expect(paragraph).toContainText('FIRSTSECOND')
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(paragraph).not.toContainText('SECOND')
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(paragraph).not.toContainText('FIRST')
+})

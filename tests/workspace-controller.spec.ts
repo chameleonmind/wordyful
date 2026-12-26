@@ -612,3 +612,60 @@ describe('WorkspaceController with an undecided recovery draft', () => {
     target.controller.dispose()
   })
 })
+
+describe('WorkspaceController opening the document that is already open', () => {
+  it.each([
+    ['editable', '# Other\n', 'document-editable'],
+    ['read-only', '![Cover](cover.png)\n', 'document-read-only'],
+  ])('leaves the open document as it is when it is %s', async (_, markdown, screen) => {
+    const editor = stubEditor()
+    const { controller, filesystem } = await openWorkspace({ editor })
+    await filesystem.replaceExternally('Other.md', encoder.encode(markdown))
+    await controller.openDocument('Other.md')
+    const load = vi.spyOn(editor, 'load')
+    const focus = vi.spyOn(editor, 'focus')
+    const read = vi.spyOn(filesystem, 'readDocument')
+
+    expect(await controller.openDocument('Other.md', false)).toBe(true)
+    expect(focus).not.toHaveBeenCalled()
+    expect(await controller.openDocument('Other.md')).toBe(true)
+    expect(focus).toHaveBeenCalledTimes(1)
+
+    expect(load).not.toHaveBeenCalled()
+    expect(read).not.toHaveBeenCalled()
+    expect(controller.current.screen).toBe(screen)
+    controller.dispose()
+  })
+
+  it('leaves a renamed document as it is', async () => {
+    const editor = stubEditor()
+    const { controller } = await openWorkspace({ editor })
+    await controller.renameEntry('Draft.md', 'Renamed.md')
+    const load = vi.spyOn(editor, 'load')
+
+    expect(await controller.openDocument('Renamed.md')).toBe(true)
+    expect(load).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it.each([false, true])(
+    'tries again when the document could not be read (tree refreshed: %s)',
+    async (refreshed) => {
+      const { controller, filesystem } = await openWorkspace()
+      vi.spyOn(filesystem, 'readDocument').mockRejectedValueOnce({
+        code: 'IO_FAILED',
+        message: 'The document could not be read.',
+      })
+      expect(await controller.openDocument('Other.md')).toBe(false)
+      expect(controller.current.activePath).toBe('Other.md')
+      // The refresh replaces the error screen although the document never loaded.
+      if (refreshed) await controller.refreshTree()
+
+      const read = vi.spyOn(filesystem, 'readDocument')
+      expect(await controller.openDocument('Other.md')).toBe(true)
+      expect(read).toHaveBeenCalledWith('memory-workspace', 'Other.md')
+      expect(controller.current.screen).toBe('document-editable')
+      controller.dispose()
+    },
+  )
+})
