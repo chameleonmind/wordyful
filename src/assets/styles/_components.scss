@@ -186,6 +186,10 @@
   background: var(--primary);
 }
 
+.dialog-actions .confirm-action:hover {
+  background: oklch(0.25 0.085 140);
+}
+
 .dialog-actions .danger-text {
   color: var(--warning);
 }
@@ -193,6 +197,10 @@
 .dialog-actions .danger-confirm {
   color: var(--paper);
   background: var(--warning);
+}
+
+.dialog-actions .danger-confirm:hover {
+  background: oklch(0.41 0.14 38);
 }
 
 .save-error-panel {
