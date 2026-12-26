@@ -92,3 +92,18 @@ describe('TauriWorkspaceFilesystem watch', () => {
     expect(onStatus).not.toHaveBeenCalled()
   })
 })
+
+describe('TauriWorkspaceFilesystem errors', () => {
+  it('reports an unexpected failure as a read or a write, whichever was attempted', async () => {
+    invoke.mockRejectedValue('unexpected failure')
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.scan('workspace')).rejects.toMatchObject({ code: 'READ_FAILED' })
+    await expect(filesystem.readDocument('workspace', 'a.md')).rejects.toMatchObject({
+      code: 'READ_FAILED',
+    })
+    await expect(filesystem.createDirectory('workspace', 'Notes')).rejects.toMatchObject({
+      code: 'WRITE_FAILED',
+    })
+  })
+})

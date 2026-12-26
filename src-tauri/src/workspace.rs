@@ -95,7 +95,7 @@ impl WorkspaceManager {
     fn sessions(&self) -> Result<MutexGuard<'_, HashMap<String, WorkspaceSession>>, AppError> {
         self.sessions
             .lock()
-            .map_err(|_| AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable."))
+            .map_err(|_| AppError::new(ErrorCode::ReadFailed, "Workspace state is unavailable."))
     }
 
     /// Returns the ID of the window's session for `root`, starting one if it has none.
@@ -854,7 +854,7 @@ fn scan_tree(root: &Path, generation: u64) -> Result<TreeSnapshot, AppError> {
         skipped: Vec::new(),
     };
     scan_directory(root, root, &mut tree)
-        .map_err(|error| io_error(error, &root.to_string_lossy(), ErrorCode::WriteFailed))?;
+        .map_err(|error| io_error(error, &root.to_string_lossy(), ErrorCode::ReadFailed))?;
     tree.entries.sort_by(|left, right| {
         left.parent_path
             .cmp(&right.parent_path)
@@ -1088,8 +1088,8 @@ fn snapshot(
 ) -> Result<FileSnapshot, AppError> {
     let safe = read_markdown(absolute).map_err(AppError::from)?;
     self_writes.given(absolute, safe.hash);
-    let metadata = fs::metadata(absolute)
-        .map_err(|error| io_error(error, relative, ErrorCode::WriteFailed))?;
+    let metadata =
+        fs::metadata(absolute).map_err(|error| io_error(error, relative, ErrorCode::ReadFailed))?;
     Ok(FileSnapshot {
         path: relative.into(),
         bytes: safe.bytes,
@@ -1312,6 +1312,28 @@ mod tests {
             scan_tree(root.path(), 1).unwrap_err().code,
             ErrorCode::PermissionDenied
         );
+    }
+
+    #[test]
+    fn a_failed_scan_is_a_read_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("Draft.md");
+        fs::write(&file, b"draft").unwrap();
+        // Listing a file fails with an error that has no code of its own.
+        assert_eq!(scan_tree(&file, 1).unwrap_err().code, ErrorCode::ReadFailed);
+    }
+
+    #[test]
+    fn an_unavailable_session_lock_is_not_a_write_failure() {
+        let manager = WorkspaceManager::default();
+        thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _sessions = manager.sessions.lock().unwrap();
+                panic!("poison the session lock");
+            });
+            assert!(holder.join().is_err());
+        });
+        assert_eq!(manager.root("any").unwrap_err().code, ErrorCode::ReadFailed);
     }
 
     // macOS volumes refuse such names, so only Linux can create one.
