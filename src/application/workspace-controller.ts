@@ -224,6 +224,11 @@ export class WorkspaceController {
 
   async openDocument(path: string, focus = true): Promise<boolean> {
     if (!this.state.workspace) return false
+    if (this.isShown(path)) {
+      // Loading it again would reset the undo history, cursor, and scroll position.
+      if (focus) this.editor.focus()
+      return true
+    }
     if (this.state.activePath && !(await this.coordinator.flush('switch'))) return false
     return this.loadDocument(path, focus)
   }
@@ -675,6 +680,20 @@ export class WorkspaceController {
         void this.refreshTree()
       })
     }
+  }
+
+  /**
+   * The active path alone is not enough: it also names a document that is still loading, or that
+   * could not be read or loaded into the editor. Opening one of those again must try again.
+   */
+  private isShown(path: string): boolean {
+    return (
+      path === this.state.activePath &&
+      path === this.snapshot?.path &&
+      this.state.screen !== 'document-loading' &&
+      this.state.screen !== 'fatal-workspace-error' &&
+      !this.state.diagnostics.some(({ category }) => category === 'editor-failure')
+    )
   }
 
   private pathContains(parent: string, child?: string): boolean {
