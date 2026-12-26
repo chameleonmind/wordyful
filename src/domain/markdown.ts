@@ -413,6 +413,11 @@ export function reassembleDocument(bodyMarkdown: string, envelope: MarkdownEnvel
   return result
 }
 
+/** The text after the BOM and frontmatter, with the line endings the document has on disk. */
+export function decodeBody(bytes: Uint8Array, envelope: MarkdownEnvelope): string {
+  return utf8Decoder.decode(bytes.subarray(envelope.prefix.length))
+}
+
 export function parseNormalizedAst(markdown: string): NormalizedMarkdownNode {
   return normalize(strictProcessor.parse(markdown) as MarkdownNode)
 }

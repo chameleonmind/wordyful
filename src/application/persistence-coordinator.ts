@@ -1,4 +1,4 @@
-import { hashBytes, reassembleDocument } from '../domain/markdown'
+import { decodeBody, hashBytes, reassembleDocument } from '../domain/markdown'
 
 import type {
   AppError,
@@ -295,7 +295,7 @@ export class PersistenceCoordinator {
     }
 
     session.baseSnapshot = snapshot
-    const metadata = this.buildMetadata(snapshot)
+    const metadata = this.buildMetadata(snapshot, session.envelope)
     try {
       await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
       this.uncommittedSave = undefined
@@ -371,11 +371,15 @@ export class PersistenceCoordinator {
     }
   }
 
-  private buildMetadata(snapshot: FileSnapshot): DocumentMetadata {
+  // Words are counted in the bytes on disk: the editor may already hold newer text, and
+  // serializing it again is slow for a long document.
+  private buildMetadata(
+    snapshot: FileSnapshot,
+    envelope: EditableDocumentSession['envelope'],
+  ): DocumentMetadata {
     const selection = this.editor.getSelection()
-    const serialized = this.editor.serialize()
-    const markdown = serialized.ok ? serialized.markdown : ''
-    const wordCount = [...markdown.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)].length
+    const body = decodeBody(snapshot.bytes, envelope)
+    const wordCount = [...body.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)].length
     const now = new Date().toISOString()
     return {
       path: snapshot.path,
@@ -398,7 +402,7 @@ export class PersistenceCoordinator {
     const session = this.session
     if (!session) return
     try {
-      const metadata = this.buildMetadata(session.baseSnapshot)
+      const metadata = this.buildMetadata(session.baseSnapshot, session.envelope)
       if (this.uncommittedSave === session) {
         await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
         this.uncommittedSave = undefined
