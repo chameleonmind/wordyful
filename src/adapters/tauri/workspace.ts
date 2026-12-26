@@ -49,6 +49,7 @@ async function unlessCancelled<T>(result: Promise<T>): Promise<T | null> {
 }
 
 export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
+  readonly canOpenInDefaultEditor = true
   private watchReady?: Promise<WatchStatus>
   async openWorkspace(): Promise<WorkspaceDescriptor | null> {
     // Rust shows the folder picker, so the webview never names the folder to open.
@@ -88,6 +89,10 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
 
   async trashEntry(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
     await command('trash_entry', { workspaceId, path })
+  }
+
+  async openInDefaultEditor(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
+    await command('open_in_default_editor', { workspaceId, path }, 'PLATFORM_UNAVAILABLE')
   }
 
   async atomicWrite(request: AtomicWriteRequest): Promise<FileSnapshot> {

@@ -406,6 +406,43 @@ describe('WorkspaceController when the editor cannot load a document', () => {
   )
 })
 
+describe('WorkspaceController opening a document in the default editor', () => {
+  async function openReadOnly() {
+    const target = await openWorkspace()
+    await target.filesystem.replaceExternally('Other.md', encoder.encode('![Cover](cover.png)\n'))
+    await target.controller.openDocument('Other.md')
+    expect(target.controller.current.screen).toBe('document-read-only')
+    return target
+  }
+
+  it('opens the active document and changes nothing in Wordyful', async () => {
+    const { controller, filesystem } = await openReadOnly()
+    const open = vi.spyOn(filesystem, 'openInDefaultEditor')
+    const write = vi.spyOn(filesystem, 'atomicWrite')
+    const before = controller.current
+
+    await expect(controller.openInDefaultEditor()).resolves.toBeUndefined()
+
+    expect(open).toHaveBeenCalledExactlyOnceWith(filesystem.descriptor.id, 'Other.md')
+    expect(write).not.toHaveBeenCalled()
+    expect(controller.current).toEqual(before)
+    controller.dispose()
+  })
+
+  it('returns why the document could not be opened and leaves the state alone', async () => {
+    const { controller, filesystem } = await openReadOnly()
+    vi.spyOn(filesystem, 'openInDefaultEditor').mockRejectedValue(new Error('no application'))
+    const before = controller.current
+
+    await expect(controller.openInDefaultEditor()).resolves.toMatchObject({
+      code: 'PLATFORM_UNAVAILABLE',
+      detail: 'no application',
+    })
+    expect(controller.current).toEqual(before)
+    controller.dispose()
+  })
+})
+
 describe('WorkspaceController opening a workspace window', () => {
   it('returns why the window could not be opened and leaves the state alone', async () => {
     const window: WindowAdapter = {

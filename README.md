@@ -27,7 +27,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 
 - **Folder workspaces.** Open a folder (or a recent one) and browse its `.md` files in an overlay navigator. You can create, rename, move, and trash documents and folders. One workspace per window.
 - **Prose-first editing.** A custom Milkdown/ProseMirror editor with no block handles, slash menus, or visible Markdown punctuation.
-- **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why, so Wordyful never rewrites syntax it does not understand.
+- **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why and offers to open the file in your default editor, so Wordyful never rewrites syntax it does not understand.
 - **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, or the window closes. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten.
 - **Conflict handling and recovery.** Clean files reload automatically when they change on disk. If you have unsaved edits when that happens, autosave pauses and you choose to keep editing, save a copy, or reload. A recovery draft is kept until each write succeeds, and Wordyful offers it back if it differs from the file on disk.
 - **Typewriter mode.** Keeps the line you are typing at a fixed height in the window.

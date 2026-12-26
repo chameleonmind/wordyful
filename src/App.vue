@@ -34,6 +34,7 @@ const workspaceNavigator = ref<InstanceType<typeof WorkspaceNavigator>>()
 const state = ref<ApplicationState>(emptyState)
 const navigatorOpen = ref(false)
 const reloadConfirmation = ref(false)
+const defaultEditorError = ref('')
 
 const port = new MilkdownEditorAdapter()
 const runtime = createApplicationRuntime()
@@ -73,6 +74,21 @@ watch(
   },
   { flush: 'post' },
 )
+
+watch(
+  () => state.value.activePath,
+  () => {
+    defaultEditorError.value = ''
+  },
+)
+
+async function openInDefaultEditor() {
+  const path = state.value.activePath
+  defaultEditorError.value = ''
+  const error = await controller.openInDefaultEditor()
+  // Another document may have been opened meanwhile, and must not get this message.
+  if (state.value.activePath === path) defaultEditorError.value = error?.message ?? ''
+}
 
 function restoreNavigatorFocus() {
   void nextTick(() => navigatorButton.value?.focus())
@@ -175,6 +191,14 @@ onBeforeUnmount(async () => {
               </span>
             </li>
           </ul>
+          <button
+            v-if="runtime.filesystem.canOpenInDefaultEditor"
+            type="button"
+            @click="openInDefaultEditor"
+          >
+            Open in Default Editor
+          </button>
+          <p v-if="defaultEditorError">{{ defaultEditorError }}</p>
         </section>
 
         <p v-if="state.externalReloaded" class="reload-notice" role="status">
