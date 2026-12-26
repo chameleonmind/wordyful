@@ -633,6 +633,27 @@ describe('WorkspaceController with an undecided recovery draft', () => {
   })
 })
 
+describe('WorkspaceController moving onto a path with stale metadata', () => {
+  it('does not give a renamed document the draft of one removed outside the app', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    await metadata.upsertRecoveryDraft('memory-workspace', {
+      path: 'Gone.md',
+      baseHash: 'base',
+      markdownBytes: encoder.encode('# Gone\n'),
+      createdAt: '2026-12-01T10:00:00.000Z',
+      updatedAt: '2026-12-01T10:00:00.000Z',
+    })
+    const { controller } = await openWorkspace({ metadata })
+
+    expect(await controller.renameEntry('Other.md', 'Gone.md')).toBe(true)
+    expect(await controller.openDocument('Gone.md')).toBe(true)
+    await settle()
+    expect(controller.current.recoveryDraft).toBeUndefined()
+    expect(await metadata.getRecoveryDraft('memory-workspace', 'Gone.md')).toBeNull()
+    controller.dispose()
+  })
+})
+
 describe('WorkspaceController opening the document that is already open', () => {
   it.each([
     ['editable', '# Other\n', 'document-editable'],
