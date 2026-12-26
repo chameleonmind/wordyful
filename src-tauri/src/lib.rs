@@ -4,6 +4,7 @@ pub mod metadata;
 pub mod workspace;
 
 use error::{AppError, ErrorCode};
+use tauri::{webview::PageLoadEvent, Manager, WindowEvent};
 
 /// Runs blocking filesystem or SQLite work on Tauri's blocking thread pool.
 ///
@@ -24,6 +25,21 @@ where
 pub fn run() {
     tauri::Builder::default()
         .manage(workspace::WorkspaceManager::default())
+        .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                window
+                    .state::<workspace::WorkspaceManager>()
+                    .release_window(window.label());
+            }
+        })
+        // A page that starts loading replaces the one that knew the window's session.
+        .on_page_load(|webview, payload| {
+            if payload.event() == PageLoadEvent::Started {
+                webview
+                    .state::<workspace::WorkspaceManager>()
+                    .release_window(webview.window().label());
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![

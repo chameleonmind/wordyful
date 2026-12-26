@@ -20,7 +20,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter, State, Window};
+use tauri::{AppHandle, Emitter, Manager, State, Window};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
@@ -81,7 +81,8 @@ impl SelfWrites {
     }
 }
 
-/// The open workspaces of every window.
+/// The open workspaces of every window. A window has at most one session, which lasts until
+/// the window closes or loads its page again.
 ///
 /// Commands run concurrently, so `sessions` is held only to look a session up or change it,
 /// never across filesystem work.
@@ -95,6 +96,52 @@ impl WorkspaceManager {
         self.sessions
             .lock()
             .map_err(|_| AppError::new(ErrorCode::WriteFailed, "Workspace state is unavailable."))
+    }
+
+    /// Returns the ID of the window's session for `root`, starting one if it has none.
+    ///
+    /// Registering the same folder again keeps the session, so commands already running under
+    /// its ID stay valid and its watcher keeps reporting.
+    fn register(&self, window_label: &str, root: &Path) -> Result<String, AppError> {
+        let mut sessions = self.sessions()?;
+        if let Some((id, existing)) = sessions
+            .iter()
+            .find(|(_, session)| session.window_label == window_label)
+        {
+            if existing.root != root {
+                return Err(AppError::new(
+                    ErrorCode::InvalidPath,
+                    "Open another folder in a new Wordyful window.",
+                ));
+            }
+            return Ok(id.clone());
+        }
+        let id = Uuid::new_v4().to_string();
+        sessions.insert(
+            id.clone(),
+            WorkspaceSession {
+                root: root.to_path_buf(),
+                window_label: window_label.to_owned(),
+                watcher: None,
+                generation: Arc::new(AtomicU64::new(1)),
+                self_writes: Arc::default(),
+            },
+        );
+        Ok(id)
+    }
+
+    /// Ends the window's session and stops its watcher, because the window closed or the page
+    /// that knew the session's ID is gone.
+    pub(crate) fn release_window(&self, window_label: &str) {
+        let Ok(mut sessions) = self.sessions() else {
+            return;
+        };
+        let released: Vec<_> = sessions
+            .extract_if(|_, session| session.window_label == window_label)
+            .collect();
+        // Stopping a watcher can wait on its thread, so that happens without the lock.
+        drop(sessions);
+        drop(released);
     }
 
     /// Looks up a session and copies what a command needs out of it.
@@ -231,39 +278,24 @@ pub async fn register_workspace(
         Ok(root)
     })
     .await?;
-    let descriptor = {
-        let mut sessions = manager.sessions()?;
-        if let Some(existing) = sessions
-            .values()
-            .find(|session| session.window_label == window.label())
-        {
-            if existing.root != root {
-                return Err(AppError::new(
-                    ErrorCode::InvalidPath,
-                    "Open another folder in a new Wordyful window.",
-                ));
-            }
-        }
-        let id = Uuid::new_v4().to_string();
-        sessions.insert(
-            id.clone(),
-            WorkspaceSession {
-                root: root.clone(),
-                window_label: window.label().to_owned(),
-                watcher: None,
-                generation: Arc::new(AtomicU64::new(1)),
-                self_writes: Arc::default(),
-            },
-        );
-        WorkspaceDescriptor {
-            id,
-            display_name: root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Workspace")
-                .to_owned(),
-            display_path: root.to_string_lossy().into_owned(),
-        }
+    let id = manager.register(window.label(), &root)?;
+    // The window may have closed while the folder was checked. Its sessions were then released
+    // before this one existed, and nothing else would release it.
+    if app.get_webview_window(window.label()).is_none() {
+        manager.release_window(window.label());
+        return Err(AppError::new(
+            ErrorCode::InvalidPath,
+            "The window was closed before the folder opened.",
+        ));
+    }
+    let descriptor = WorkspaceDescriptor {
+        id,
+        display_name: root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Workspace")
+            .to_owned(),
+        display_path: root.to_string_lossy().into_owned(),
     };
     // Best effort: the session is registered, so a failure here must not fail the command.
     let display_name = descriptor.display_name.clone();
@@ -1572,6 +1604,66 @@ mod tests {
             "a temp file in use by a running write must stay"
         );
         assert!(document.exists());
+    }
+
+    #[test]
+    fn registering_the_same_folder_again_keeps_the_session() {
+        let manager = WorkspaceManager::default();
+        let first = manager.register("main", Path::new("/novel")).unwrap();
+        assert_eq!(
+            manager.register("main", Path::new("/novel")).unwrap(),
+            first
+        );
+        assert_eq!(manager.sessions().unwrap().len(), 1);
+
+        let error = manager.register("main", Path::new("/notes")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+        assert_eq!(manager.root(&first).unwrap(), Path::new("/novel"));
+
+        let other_window = manager
+            .register("workspace-2", Path::new("/novel"))
+            .unwrap();
+        assert_ne!(other_window, first);
+    }
+
+    #[test]
+    fn releasing_a_window_ends_only_its_session_and_stops_the_watcher() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::default();
+        let closed = manager.register("main", root.path()).unwrap();
+        let open = manager.register("workspace-2", root.path()).unwrap();
+        // The watcher owns the sender, so the channel closes once the watcher is dropped.
+        let (sender, receiver) = mpsc::channel::<notify::Result<notify::Event>>();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = sender.send(event);
+        })
+        .unwrap();
+        watcher
+            .watch(root.path(), RecursiveMode::Recursive)
+            .unwrap();
+        manager
+            .with_session(&closed, |session| session.watcher = Some(watcher))
+            .unwrap();
+
+        manager.release_window("main");
+
+        assert_eq!(
+            manager.root(&closed).unwrap_err().code,
+            ErrorCode::InvalidPath
+        );
+        assert_eq!(manager.root(&open).unwrap(), root.path());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("the watcher is still running"),
+            }
+        }
+
+        // The window's next page starts over, and may open another folder.
+        let reopened = manager.register("main", Path::new("/notes")).unwrap();
+        assert_ne!(reopened, closed);
     }
 
     fn change(path: PathBuf) -> notify::Event {
