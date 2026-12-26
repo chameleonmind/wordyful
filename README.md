@@ -70,8 +70,8 @@ Markdown input rules also work as you type: `# `–`### `, `> `, `- `, `1. `, ` 
 
 ### Prerequisites
 
-- Node.js 22 LTS or newer, and [pnpm](https://pnpm.io) 9 or newer
-- For the desktop app: a stable Rust toolchain (via [rustup](https://rustup.rs)) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform (on macOS, the Xcode Command Line Tools)
+- Node.js 22.22.2 or newer in the 22.x line, 24.15 or newer in 24.x, or 26 and later, and [pnpm](https://pnpm.io) 9 or newer
+- For the desktop app: a stable Rust toolchain, 1.91 or newer (via [rustup](https://rustup.rs)) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform (on macOS, the Xcode Command Line Tools)
 - For browser tests: a Playwright Chromium build (`pnpm exec playwright install chromium`)
 
 ### Install
@@ -80,7 +80,7 @@ Markdown input rules also work as you type: `# `–`### `, `> `, `- `, `1. `, ` 
 pnpm install
 ```
 
-pnpm 10 and later block dependency build scripts by default. The two this project needs, `esbuild` and `@parcel/watcher`, are approved in `pnpm-workspace.yaml`.
+pnpm 10 and later block dependency build scripts by default. The one this project needs, `@parcel/watcher`, is approved in `pnpm-workspace.yaml`.
 
 ### Run
 

@@ -1,10 +1,12 @@
 allowBuilds:
   '@parcel/watcher': true
-  esbuild: true
 
 overrides:
   # Paste XSS fix landed in 1.42.3 (CHA-332); Milkdown's own range (^1.41.3) still allows older
   # releases. Capped below 1.43: 1.43.x breaks Safari/WebKit composition confirmed with Enter, and
-  # 1.44.x drops caret moves made right before Backspace (fails "Backspace at the start of the
+  # 1.44.0 to 1.45.0 drop caret moves made right before Backspace (fails "Backspace at the start of the
   # first list item" in tests/browser/editor.spec.ts). Revisit when upgrading Milkdown.
   prosemirror-view: ~1.42.3
+  # micromark-extension-math asks for ^0.16.0, which has a security advisory (CHA-333). Only its
+  # HTML output uses KaTeX, and Wordyful only parses math to detect it.
+  micromark-extension-math>katex: ^0.18.2
