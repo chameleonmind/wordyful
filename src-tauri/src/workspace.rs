@@ -184,11 +184,19 @@ pub struct WorkspaceDescriptor {
     pub display_path: String,
 }
 
+/// Declared in the order a folder lists them: folders before documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EntryKind {
+    Directory,
+    Document,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeEntry {
     pub path: String,
-    pub kind: String,
+    pub kind: EntryKind,
     pub name: String,
     pub parent_path: Option<String>,
 }
@@ -858,7 +866,7 @@ fn scan_tree(root: &Path, generation: u64) -> Result<TreeSnapshot, AppError> {
     tree.entries.sort_by(|left, right| {
         left.parent_path
             .cmp(&right.parent_path)
-            .then_with(|| right.kind.cmp(&left.kind))
+            .then_with(|| left.kind.cmp(&right.kind))
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
             .then_with(|| left.name.cmp(&right.name))
     });
@@ -897,11 +905,10 @@ fn scan_directory(root: &Path, directory: &Path, tree: &mut TreeSnapshot) -> io:
         tree.entries.push(TreeEntry {
             parent_path: path.rsplit_once('/').map(|(parent, _)| parent.to_owned()),
             kind: if is_directory {
-                "directory"
+                EntryKind::Directory
             } else {
-                "document"
-            }
-            .into(),
+                EntryKind::Document
+            },
             name,
             path,
         });
@@ -1251,6 +1258,43 @@ mod tests {
         assert!(!paths.iter().any(|path| path.contains("hidden")
             || path.contains("wordyful")
             || path.ends_with(".txt")));
+    }
+
+    #[test]
+    fn scanning_lists_folders_before_documents() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("Parts/Zoo")).unwrap();
+        fs::create_dir(root.path().join("archive")).unwrap();
+        for path in ["beta.md", "Alpha.md", "Parts/Attic.md"] {
+            fs::write(root.path().join(path), b"text").unwrap();
+        }
+
+        let tree = scan_tree(root.path(), 1).unwrap();
+
+        let entries: Vec<_> = tree
+            .entries
+            .iter()
+            .map(|entry| (&*entry.path, entry.kind))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("archive", EntryKind::Directory),
+                ("Parts", EntryKind::Directory),
+                ("Alpha.md", EntryKind::Document),
+                ("beta.md", EntryKind::Document),
+                ("Parts/Zoo", EntryKind::Directory),
+                ("Parts/Attic.md", EntryKind::Document),
+            ]
+        );
+    }
+
+    #[test]
+    fn entry_kinds_serialize_as_the_frontend_expects() {
+        assert_eq!(
+            serde_json::to_value([EntryKind::Directory, EntryKind::Document]).unwrap(),
+            serde_json::json!(["directory", "document"])
+        );
     }
 
     /// Takes away all access to a folder until dropped, so that its parent can be removed.
