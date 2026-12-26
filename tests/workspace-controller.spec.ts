@@ -386,6 +386,28 @@ describe('WorkspaceController when the editor cannot load a document', () => {
   )
 })
 
+describe('WorkspaceController opening a workspace window', () => {
+  it('returns why the window could not be opened and leaves the state alone', async () => {
+    const window: WindowAdapter = {
+      ...stubWindow(),
+      openWorkspaceWindow: () => Promise.reject(new Error('not allowed')),
+    }
+    const { controller } = await openWorkspace({ window })
+    const before = controller.current
+
+    await expect(controller.openWorkspaceWindow()).resolves.toMatchObject({
+      code: 'PLATFORM_UNAVAILABLE',
+      detail: 'not allowed',
+    })
+    expect(controller.current).toEqual(before)
+  })
+
+  it('returns nothing when the window opened', async () => {
+    const { controller } = await openWorkspace()
+    await expect(controller.openWorkspaceWindow()).resolves.toBeUndefined()
+  })
+})
+
 describe('WorkspaceController with an undecided recovery draft', () => {
   async function openWithDraft() {
     const metadata = new InMemoryMetadataRepository()

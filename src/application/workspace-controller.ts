@@ -196,11 +196,16 @@ export class WorkspaceController {
     }
   }
 
-  async openWorkspaceWindow(): Promise<void> {
+  /**
+   * Returns the failure instead of storing it in the state, where it would replace the reason
+   * shown for a failed save or an unavailable workspace.
+   */
+  async openWorkspaceWindow(): Promise<AppError | undefined> {
     try {
       await this.window.openWorkspaceWindow()
+      return undefined
     } catch (error) {
-      this.patch({ error: normalizeAppError(error, 'PLATFORM_UNAVAILABLE') })
+      return normalizeAppError(error, 'PLATFORM_UNAVAILABLE')
     }
   }
 

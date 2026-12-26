@@ -36,6 +36,7 @@ const entryMenuStyle = ref({ top: '0px', left: '0px' })
 const operationName = ref('')
 const operationDestination = ref('root')
 const operationError = ref('')
+const newWindowError = ref('')
 
 const selectedEntry = computed(() =>
   props.state.entries.find(({ path }) => path === selectedEntryPath.value),
@@ -117,6 +118,7 @@ async function show() {
 
 function close(restoreTrigger = true) {
   open.value = false
+  newWindowError.value = ''
   closeEntryMenu()
   cancelOperation()
   if (restoreTrigger) emit('restore-focus')
@@ -249,6 +251,11 @@ async function confirmTrash() {
   selectedEntryPath.value = props.state.activePath
   cancelOperation()
   closeEntryMenu()
+}
+
+async function openWorkspaceWindow() {
+  newWindowError.value = ''
+  newWindowError.value = (await props.controller.openWorkspaceWindow())?.message ?? ''
 }
 
 function positionEntryMenu() {
@@ -520,7 +527,8 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
       </div>
     </section>
 
-    <button type="button" class="new-workspace-window" @click="controller.openWorkspaceWindow()">
+    <p v-if="newWindowError" class="new-window-error" role="alert">{{ newWindowError }}</p>
+    <button type="button" class="new-workspace-window" @click="openWorkspaceWindow">
       Open Workspace in New Window
     </button>
     <p class="navigator-shortcut">⌘⇧O to open · Esc to close</p>
