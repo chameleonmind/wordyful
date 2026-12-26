@@ -8,7 +8,6 @@ const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() 
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen }))
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 
 const tree: TreeSnapshot = { generation: 1, entries: [], skipped: [] }
 const watchFailure = {
@@ -38,6 +37,46 @@ beforeEach(() => {
   invoke.mockReset()
   listen.mockReset()
   listen.mockResolvedValue(() => {})
+})
+
+describe('TauriWorkspaceFilesystem opening', () => {
+  const descriptor = { id: 'workspace', displayName: 'Novel', displayPath: '/writing/Novel' }
+
+  it('has Rust show the folder picker and sends it no path', async () => {
+    invoke.mockResolvedValue(descriptor)
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.openWorkspace()).resolves.toEqual(descriptor)
+
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('choose_workspace', undefined)
+  })
+
+  it('returns null when the folder picker is dismissed', async () => {
+    invoke.mockRejectedValue({ code: 'CANCELLED', message: 'Cancelled.' })
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.openWorkspace()).resolves.toBeNull()
+  })
+
+  it('reports a chosen folder that could not be opened', async () => {
+    const failure = { code: 'PERMISSION_DENIED', message: 'No permission.' }
+    invoke.mockRejectedValue(failure)
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.openWorkspace()).rejects.toEqual(failure)
+  })
+
+  it('reopens a recent folder, and reports one Rust refuses', async () => {
+    invoke.mockResolvedValueOnce(descriptor)
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.reopenWorkspace('/writing/Novel')).resolves.toEqual(descriptor)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('reopen_workspace', { path: '/writing/Novel' })
+
+    const refusal = { code: 'INVALID_PATH', message: 'Not in the recent list.' }
+    invoke.mockRejectedValueOnce(refusal)
+    await expect(filesystem.reopenWorkspace('/etc')).rejects.toEqual(refusal)
+  })
 })
 
 describe('TauriWorkspaceFilesystem watch', () => {

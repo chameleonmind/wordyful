@@ -349,9 +349,39 @@ pub async fn forget_recent_workspace(app: AppHandle, path: String) -> Result<(),
     .await
 }
 
+/// Fails with `INVALID_PATH` unless `path` is exactly the path of a recent workspace.
+pub fn require_recent(app: &AppHandle, path: &str) -> Result<(), AppError> {
+    find_recent(&open_global(app)?, path)
+}
+
+fn find_recent(connection: &Connection, path: &str) -> Result<(), AppError> {
+    connection
+        .query_row(
+            "SELECT 1 FROM recent_workspaces WHERE canonical_path = ?1",
+            [path],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(database_error)?
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidPath,
+                "This folder is no longer in the recent list. Open a new window to choose it again.",
+            )
+            .path(path)
+        })
+}
+
 pub fn record_recent(app: &AppHandle, root: &Path, display_name: &str) -> Result<(), AppError> {
-    let mut connection = open_global(app)?;
-    let transaction = immediate(&mut connection)?;
+    insert_recent(&mut open_global(app)?, root, display_name)
+}
+
+fn insert_recent(
+    connection: &mut Connection,
+    root: &Path,
+    display_name: &str,
+) -> Result<(), AppError> {
+    let transaction = immediate(connection)?;
     transaction
         .execute(
             "INSERT INTO recent_workspaces(canonical_path, bookmark, display_name, last_opened_at)
@@ -898,6 +928,42 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM documents", [], |row| row.get(0))
             .unwrap();
         assert_eq!((documents, drafts), (1, 0));
+    }
+
+    #[test]
+    fn only_a_folder_in_the_recent_list_can_be_reopened() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("app.db");
+        migrate_database(&database, GLOBAL_SCHEMA).unwrap();
+        let mut connection = Connection::open(database).unwrap();
+        let refused = |connection: &Connection, path: &str| {
+            find_recent(connection, path).unwrap_err().code == ErrorCode::InvalidPath
+        };
+        assert!(refused(&connection, "/writing/novel"));
+
+        insert_recent(&mut connection, Path::new("/writing/novel"), "novel").unwrap();
+
+        assert!(find_recent(&connection, "/writing/novel").is_ok());
+        for path in [
+            "",
+            "/",
+            "/writing",
+            "/writing/novel/",
+            "/writing/novel/drafts",
+            "/writing/novel/../../etc",
+            "/writing/Novel",
+            "/writing/%",
+        ] {
+            assert!(refused(&connection, path), "{path}");
+        }
+
+        // Ten newer folders push the first one off the list.
+        for index in 0..10 {
+            let root = format!("/writing/{index}");
+            insert_recent(&mut connection, Path::new(&root), "newer").unwrap();
+        }
+        assert!(refused(&connection, "/writing/novel"));
+        assert!(find_recent(&connection, "/writing/0").is_ok());
     }
 
     #[test]
