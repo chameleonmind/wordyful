@@ -411,6 +411,14 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
         <p>Changes made outside Wordyful will not appear here until you refresh.</p>
         <button type="button" @click="controller.refreshWorkspace()">Refresh</button>
       </div>
+      <div v-if="state.skippedPaths.length" class="tree-notice skipped-notice">
+        <p id="skipped-notice-title">
+          Wordyful could not read these items, so what they contain is not shown:
+        </p>
+        <ul aria-labelledby="skipped-notice-title">
+          <li v-for="(path, index) in state.skippedPaths" :key="index">{{ path }}</li>
+        </ul>
+      </div>
       <div role="tree" :aria-label="`${state.workspace?.displayName} files`">
         <button
           v-for="(entry, index) in visibleEntries"

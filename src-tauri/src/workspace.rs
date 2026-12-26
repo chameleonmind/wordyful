@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -151,6 +151,10 @@ pub struct TreeEntry {
 pub struct TreeSnapshot {
     pub generation: u64,
     pub entries: Vec<TreeEntry>,
+    /// Paths of the items that could not be read, for display only: a name that is not valid
+    /// Unicode is approximated. A folder listed here is also in `entries`, without its contents,
+    /// if its own name could be read.
+    pub skipped: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -283,22 +287,7 @@ pub async fn scan_workspace(
             session.generation.load(Ordering::Relaxed),
         )
     })?;
-    blocking(move || {
-        let mut entries = Vec::new();
-        scan_directory(&root, &root, &mut entries)?;
-        entries.sort_by(|left, right| {
-            left.parent_path
-                .cmp(&right.parent_path)
-                .then_with(|| right.kind.cmp(&left.kind))
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-                .then_with(|| left.name.cmp(&right.name))
-        });
-        Ok(TreeSnapshot {
-            generation,
-            entries,
-        })
-    })
-    .await
+    blocking(move || scan_tree(&root, generation)).await
 }
 
 #[tauri::command]
@@ -824,59 +813,75 @@ fn coalesce_watch_events(
     }
 }
 
-fn scan_directory(
-    root: &Path,
-    directory: &Path,
-    entries: &mut Vec<TreeEntry>,
-) -> Result<(), AppError> {
-    let children = fs::read_dir(directory)
-        .map_err(|error| io_error(error, &directory.to_string_lossy(), ErrorCode::WriteFailed))?;
+/// Scans the workspace. Items that cannot be read are reported in the snapshot, and only a
+/// root that cannot be listed fails the scan.
+fn scan_tree(root: &Path, generation: u64) -> Result<TreeSnapshot, AppError> {
+    let mut tree = TreeSnapshot {
+        generation,
+        entries: Vec::new(),
+        skipped: Vec::new(),
+    };
+    scan_directory(root, root, &mut tree)
+        .map_err(|error| io_error(error, &root.to_string_lossy(), ErrorCode::WriteFailed))?;
+    tree.entries.sort_by(|left, right| {
+        left.parent_path
+            .cmp(&right.parent_path)
+            .then_with(|| right.kind.cmp(&left.kind))
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    tree.skipped.sort();
+    Ok(tree)
+}
+
+/// Adds everything below `directory` to `tree`. Fails only if `directory` itself cannot be
+/// listed, and then adds nothing.
+fn scan_directory(root: &Path, directory: &Path, tree: &mut TreeSnapshot) -> io::Result<()> {
+    let children = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
     for child in children {
-        let child = child.map_err(|error| io_error(error, "", ErrorCode::WriteFailed))?;
-        let name = child.file_name();
-        let name_string = name.to_string_lossy().into_owned();
-        if name_string.starts_with('.') || name_string == ".wordyful" {
+        let name = child.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
             continue;
         }
-        let file_type = child
-            .file_type()
-            .map_err(|error| io_error(error, &name_string, ErrorCode::WriteFailed))?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let relative = child
-            .path()
-            .strip_prefix(root)
-            .map_err(|_| {
-                AppError::new(
-                    ErrorCode::InvalidPath,
-                    "A scanned path escaped the workspace.",
-                )
-            })?
-            .to_path_buf();
-        let relative_string = transport_path(&relative)?;
-        let parent_path = relative.parent().and_then(|parent| {
-            if parent.as_os_str().is_empty() {
-                None
-            } else {
-                transport_path(parent).ok()
+        let absolute = child.path();
+        let relative = absolute.strip_prefix(root).unwrap_or(&absolute);
+        let file_type = match child.file_type() {
+            Ok(file_type) => file_type,
+            // Deleted since its folder was listed.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                tree.skipped.push(display_path(relative));
+                continue;
             }
+        };
+        let is_directory = file_type.is_dir();
+        if !is_directory && !(file_type.is_file() && is_markdown(&absolute)) {
+            continue;
+        }
+        let Ok(path) = transport_path(relative) else {
+            tree.skipped.push(display_path(relative));
+            continue;
+        };
+        tree.entries.push(TreeEntry {
+            parent_path: path.rsplit_once('/').map(|(parent, _)| parent.to_owned()),
+            kind: if is_directory {
+                "directory"
+            } else {
+                "document"
+            }
+            .into(),
+            name,
+            path,
         });
-        if file_type.is_dir() {
-            entries.push(TreeEntry {
-                path: relative_string,
-                kind: "directory".into(),
-                name: name_string,
-                parent_path,
-            });
-            scan_directory(root, &child.path(), entries)?;
-        } else if file_type.is_file() && is_markdown(&child.path()) {
-            entries.push(TreeEntry {
-                path: relative_string,
-                kind: "document".into(),
-                name: name_string,
-                parent_path,
-            });
+        if is_directory {
+            match scan_directory(root, &absolute, tree) {
+                Ok(()) => {}
+                // Deleted since its folder was listed, so its own entry goes too.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    tree.entries.pop();
+                }
+                Err(_) => tree.skipped.push(display_path(relative)),
+            }
         }
     }
     Ok(())
@@ -1107,6 +1112,14 @@ fn transport_path(path: &Path) -> Result<String, AppError> {
     Ok(parts?.join("/"))
 }
 
+/// A relative path to show to the user, even if it is not valid Unicode.
+fn display_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,14 +1211,92 @@ mod tests {
         fs::write(root.path().join("Draft.MD"), b"draft").unwrap();
         fs::write(root.path().join("notes.txt"), b"notes").unwrap();
         fs::write(root.path().join(".hidden.md"), b"hidden").unwrap();
-        let mut entries = Vec::new();
-        scan_directory(root.path(), root.path(), &mut entries).unwrap();
-        let paths: Vec<_> = entries.into_iter().map(|entry| entry.path).collect();
+        let tree = scan_tree(root.path(), 1).unwrap();
+        assert!(tree.skipped.is_empty());
+        let paths: Vec<_> = tree.entries.into_iter().map(|entry| entry.path).collect();
         assert!(paths.contains(&"Empty".into()));
         assert!(paths.contains(&"Draft.MD".into()));
         assert!(!paths.iter().any(|path| path.contains("hidden")
             || path.contains("wordyful")
             || path.ends_with(".txt")));
+    }
+
+    /// Takes away all access to a folder until dropped, so that its parent can be removed.
+    #[cfg(unix)]
+    struct Unreadable(PathBuf);
+
+    #[cfg(unix)]
+    impl Unreadable {
+        fn new(path: PathBuf) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanning_reports_an_unreadable_folder_and_keeps_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("Parts/Locked")).unwrap();
+        fs::write(root.path().join("Parts/Locked/Secret.md"), b"secret").unwrap();
+        fs::write(root.path().join("Parts/Open.md"), b"open").unwrap();
+        fs::write(root.path().join("Zebra.md"), b"zebra").unwrap();
+        let locked = Unreadable::new(root.path().join("Parts/Locked"));
+        if fs::read_dir(&locked.0).is_ok() {
+            eprintln!("skipped: this user can read every folder");
+            return;
+        }
+
+        let tree = scan_tree(root.path(), 1).unwrap();
+
+        let mut paths: Vec<_> = tree.entries.iter().map(|entry| &*entry.path).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["Parts", "Parts/Locked", "Parts/Open.md", "Zebra.md"]
+        );
+        assert_eq!(tree.skipped, ["Parts/Locked"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanning_fails_when_the_root_is_unreadable() {
+        let root = tempfile::tempdir().unwrap();
+        let locked = Unreadable::new(root.path().to_path_buf());
+        if fs::read_dir(&locked.0).is_ok() {
+            eprintln!("skipped: this user can read every folder");
+            return;
+        }
+        assert_eq!(
+            scan_tree(root.path(), 1).unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+    }
+
+    // macOS volumes refuse such names, so only Linux can create one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scanning_reports_names_that_are_not_unicode() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(OsStr::from_bytes(b"bad\xff.md")), b"").unwrap();
+        fs::write(root.path().join(OsStr::from_bytes(b"bad\xff.txt")), b"").unwrap();
+        fs::write(root.path().join("Draft.md"), b"draft").unwrap();
+
+        let tree = scan_tree(root.path(), 1).unwrap();
+
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(tree.entries[0].path, "Draft.md");
+        assert_eq!(tree.skipped, ["bad\u{fffd}.md"]);
     }
 
     fn names_in(directory: &Path) -> Vec<String> {

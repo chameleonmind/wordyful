@@ -10,7 +10,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
 
-const tree: TreeSnapshot = { generation: 1, entries: [] }
+const tree: TreeSnapshot = { generation: 1, entries: [], skipped: [] }
 const watchFailure = {
   code: 'PLATFORM_UNAVAILABLE',
   message: 'The workspace could not be watched.',

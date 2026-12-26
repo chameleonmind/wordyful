@@ -45,3 +45,29 @@ test('choosing the open document keeps its undo history and cursor', async ({ pa
   await page.keyboard.press('ControlOrMeta+z')
   await expect(paragraph).not.toContainText('FIRST')
 })
+
+test('the navigator names a folder that could not be read', async ({ page }) => {
+  await page.goto('/')
+  await expect(page).toHaveTitle('Manuscript — Wordyful')
+  await page.evaluate(async (module) => {
+    const { InMemoryWorkspaceFilesystem } = await import(module)
+    const { prototype } = InMemoryWorkspaceFilesystem
+    const { scan } = prototype
+    prototype.scan = function (workspaceId: string) {
+      this.unreadableDirectories.add('Research')
+      return scan.call(this, workspaceId)
+    }
+  }, '/src/adapters/in-memory/workspace.ts')
+  await page.getByRole('button', { name: 'Browse files' }).click()
+  const skipped = page.getByRole('list', { name: /could not read these items/ })
+  await expect(skipped).toHaveCount(0)
+
+  // Any change to the tree scans it again.
+  await page.getByRole('button', { name: 'New folder' }).click()
+  await page.getByRole('textbox', { name: 'New folder' }).fill('Ideas')
+  await page.getByRole('button', { name: 'Create', exact: true }).click()
+
+  await expect(skipped.getByRole('listitem')).toHaveText(['Research'])
+  await expect(page.getByRole('treeitem', { name: 'Research' })).toBeVisible()
+  await expect(page.getByRole('treeitem', { name: 'Long-form notes.md' })).toBeVisible()
+})

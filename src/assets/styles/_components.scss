@@ -349,6 +349,19 @@
   flex: none;
 }
 
+.skipped-notice {
+  display: block;
+}
+
+.skipped-notice ul {
+  margin: 0.25rem 0 0;
+  padding-left: 1rem;
+}
+
+.skipped-notice li {
+  overflow-wrap: anywhere;
+}
+
 .tree-entry {
   display: flex;
   width: 100%;
