@@ -520,7 +520,11 @@ fn replace_document(
 fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
     let _exclusive = own_namespace();
     let source = resolve_existing(root, from, false)?;
-    let destination = resolve_destination(root, to)?;
+    let destination = destination_path(root, to)?;
+    let respells_source = from != to && is_same_entry(&source, &destination);
+    if destination.exists() && !respells_source {
+        return Err(AppError::from_code(ErrorCode::AlreadyExists).path(to));
+    }
     if destination.starts_with(&source) {
         return Err(AppError::new(
             ErrorCode::InvalidPath,
@@ -529,6 +533,16 @@ fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
         .path(to));
     }
     fs::rename(source, destination).map_err(|error| io_error(error, from, ErrorCode::WriteFailed))
+}
+
+/// Whether `destination` is another spelling of `source`, a canonical path, rather than an
+/// entry of its own. A case-insensitive volume finds `notes.md` under `Notes.md` too.
+///
+/// Canonical paths are compared, not file IDs: hard links share an ID, but they are separate
+/// entries. A symbolic link is an entry too, although its canonical path is its target's.
+fn is_same_entry(source: &Path, destination: &Path) -> bool {
+    !destination.is_symlink()
+        && fs::canonicalize(destination).is_ok_and(|canonical| canonical == source)
 }
 
 /// Writes a new Markdown file at `path`, an absolute path the user chose in a save dialog,
@@ -960,7 +974,17 @@ fn resolve_existing(
     Ok(canonical)
 }
 
+/// The path for a new entry, which must not exist yet.
 fn resolve_destination(root: &Path, relative: &str) -> Result<PathBuf, AppError> {
+    let destination = destination_path(root, relative)?;
+    if destination.exists() {
+        return Err(AppError::from_code(ErrorCode::AlreadyExists).path(relative));
+    }
+    Ok(destination)
+}
+
+/// The path an entry would get at `relative`, whether or not something is already there.
+fn destination_path(root: &Path, relative: &str) -> Result<PathBuf, AppError> {
     let parts = validate_relative(relative)?;
     // The scan and the watcher skip dot-prefixed entries, so anything placed at such a path
     // would exist on disk but never appear in the navigator.
@@ -990,11 +1014,7 @@ fn resolve_destination(root: &Path, relative: &str) -> Result<PathBuf, AppError>
         )
         .path(relative));
     }
-    let destination = parent.join(final_name);
-    if destination.exists() {
-        return Err(AppError::from_code(ErrorCode::AlreadyExists).path(relative));
-    }
-    Ok(destination)
+    Ok(parent.join(final_name))
 }
 
 fn validate_portable_name(name: &str, path: &str) -> Result<(), AppError> {
@@ -1186,6 +1206,69 @@ mod tests {
         assert!(!paths.iter().any(|path| path.contains("hidden")
             || path.contains("wordyful")
             || path.ends_with(".txt")));
+    }
+
+    fn names_in(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_rename_can_change_only_the_case_of_a_name() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::create_dir(root.join("parts")).unwrap();
+        fs::write(root.join("parts/notes.md"), b"notes").unwrap();
+        if !root.join("PARTS").exists() {
+            eprintln!("skipped: the volume is case-sensitive");
+            return;
+        }
+
+        relocate(&root, "parts/notes.md", "parts/Notes.md").unwrap();
+        relocate(&root, "parts", "Parts").unwrap();
+
+        assert_eq!(names_in(&root), ["Parts"]);
+        assert_eq!(names_in(&root.join("Parts")), ["Notes.md"]);
+        assert_eq!(fs::read(root.join("Parts/Notes.md")).unwrap(), b"notes");
+
+        // Another entry that differs only by case is still a collision.
+        fs::write(root.join("Other.md"), b"other").unwrap();
+        for (from, to) in [
+            ("Parts/Notes.md", "other.md"),
+            ("Other.md", "parts"),
+            ("Other.md", "Other.md"),
+        ] {
+            let error = relocate(&root, from, to).unwrap_err();
+            assert_eq!(error.code, ErrorCode::AlreadyExists, "{from} to {to}");
+        }
+        assert_eq!(
+            relocate(&root, "Parts", "parts/Parts").unwrap_err().code,
+            ErrorCode::InvalidPath
+        );
+        assert_eq!(names_in(&root), ["Other.md", "Parts"]);
+        assert_eq!(fs::read(root.join("Other.md")).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_cannot_replace_a_link_to_the_same_file() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("notes.md"), b"notes").unwrap();
+        fs::hard_link(root.join("notes.md"), root.join("hard.md")).unwrap();
+        symlink(root.join("notes.md"), root.join("soft.md")).unwrap();
+
+        for to in ["hard.md", "soft.md"] {
+            let error = relocate(&root, "notes.md", to).unwrap_err();
+            assert_eq!(error.code, ErrorCode::AlreadyExists, "{to}");
+        }
+        assert_eq!(names_in(&root), ["hard.md", "notes.md", "soft.md"]);
+        assert!(root.join("soft.md").is_symlink());
     }
 
     #[test]
