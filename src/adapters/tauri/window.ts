@@ -1,7 +1,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
 
-import type { CloseDecision, WindowAdapter } from '../../domain/contracts'
+import type { AppError, CloseDecision, WindowAdapter } from '../../domain/contracts'
 
 export class TauriWindowAdapter implements WindowAdapter {
   private readonly window = getCurrentWindow()
@@ -9,13 +9,25 @@ export class TauriWindowAdapter implements WindowAdapter {
 
   async openWorkspaceWindow(): Promise<void> {
     const label = `workspace-${crypto.randomUUID()}`
-    new WebviewWindow(label, {
+    const created = new WebviewWindow(label, {
       url: '/',
       title: 'Wordyful',
       width: 800,
       height: 600,
       minWidth: 640,
       minHeight: 480,
+    })
+    // The constructor returns before the window exists; only these events tell how it went.
+    await new Promise<void>((resolve, reject) => {
+      void created.once('tauri://created', () => resolve())
+      void created.once('tauri://error', ({ payload }) => {
+        const error: AppError = {
+          code: 'PLATFORM_UNAVAILABLE',
+          message: 'A new window could not be opened.',
+          detail: String(payload),
+        }
+        reject(error)
+      })
     })
   }
 

@@ -161,6 +161,7 @@ export interface MetadataRepository {
 export type CloseDecision = 'close' | 'cancel'
 
 export interface WindowAdapter {
+  /** Resolves once the window exists; rejects with an `AppError` when it cannot be created. */
   openWorkspaceWindow(): Promise<void>
   setTitle(title: string): Promise<void>
   close(): Promise<void>
