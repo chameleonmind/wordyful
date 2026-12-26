@@ -1,8 +1,9 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { open, save } from '@tauri-apps/plugin-dialog'
+import { open } from '@tauri-apps/plugin-dialog'
 
 import type {
+  AppError,
   AppErrorCode,
   AtomicWriteRequest,
   ExternalSaveResult,
@@ -94,18 +95,18 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
     bytes: Uint8Array,
     suggestedName: string,
   ): Promise<ExternalSaveResult | null> {
-    const path = await save({
-      title: 'Save a copy',
-      defaultPath: suggestedName,
-      filters: [{ name: 'Markdown', extensions: ['md'] }],
-    })
-    if (!path) return null
-    const result = await command<
-      { kind: 'workspace'; snapshot: WireSnapshot } | { kind: 'external'; displayPath: string }
-    >('save_copy', { workspaceId, path, bytes: Array.from(bytes) })
-    return result.kind === 'workspace'
-      ? { kind: 'workspace', snapshot: snapshot(result.snapshot) }
-      : result
+    try {
+      // Rust shows the save dialog, so the destination never passes through the webview.
+      const result = await command<
+        { kind: 'workspace'; snapshot: WireSnapshot } | { kind: 'external'; displayPath: string }
+      >('save_copy', { workspaceId, suggestedName, bytes: Array.from(bytes) })
+      return result.kind === 'workspace'
+        ? { kind: 'workspace', snapshot: snapshot(result.snapshot) }
+        : result
+    } catch (error) {
+      if ((error as AppError).code === 'CANCELLED') return null
+      throw error
+    }
   }
 
   watch(

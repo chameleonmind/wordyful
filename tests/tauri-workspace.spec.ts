@@ -8,7 +8,7 @@ const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() 
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen }))
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 
 const tree: TreeSnapshot = { generation: 1, entries: [], skipped: [] }
 const watchFailure = {
@@ -90,6 +90,48 @@ describe('TauriWorkspaceFilesystem watch', () => {
     await filesystem.scan('workspace')
 
     expect(onStatus).not.toHaveBeenCalled()
+  })
+})
+
+describe('TauriWorkspaceFilesystem saveCopy', () => {
+  const bytes = new Uint8Array([104, 105])
+
+  it('sends Rust a suggested name, never a path, and returns the copy it wrote', async () => {
+    const saved = {
+      path: 'Draft copy.md',
+      bytes: [104, 105],
+      modifiedNs: '1',
+      sizeBytes: 2,
+      contentHash: 'hash',
+    }
+    invoke.mockResolvedValue({ kind: 'workspace', snapshot: saved })
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.saveCopy('workspace', bytes, 'Draft copy.md')).resolves.toEqual({
+      kind: 'workspace',
+      snapshot: { ...saved, bytes },
+    })
+
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('save_copy', {
+      workspaceId: 'workspace',
+      suggestedName: 'Draft copy.md',
+      bytes: [104, 105],
+    })
+  })
+
+  it('returns null when the save dialog is dismissed', async () => {
+    invoke.mockRejectedValue({ code: 'CANCELLED', message: 'Cancelled.' })
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.saveCopy('workspace', bytes, 'Draft copy.md')).resolves.toBeNull()
+  })
+
+  it('reports a copy that could not be written', async () => {
+    const failure = { code: 'ALREADY_EXISTS', message: 'An item with this name already exists.' }
+    invoke.mockRejectedValue(failure)
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.saveCopy('workspace', bytes, 'Draft copy.md')).rejects.toEqual(failure)
   })
 })
 

@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State, Window};
+use tauri_plugin_dialog::{DialogExt, FilePath};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
@@ -441,15 +442,33 @@ pub async fn atomic_write(
     blocking(move || replace_document(&root, &request, &self_writes, &mut NoFaults)).await
 }
 
+/// Asks the user where to save a copy and writes it there. Fails with `CANCELLED` if they
+/// dismiss the dialog.
+///
+/// The webview supplies the bytes and a name to start from, never the destination, so script
+/// running in it cannot write a file the user did not choose.
 #[tauri::command]
 pub async fn save_copy(
+    window: Window,
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
-    path: String,
+    suggested_name: String,
     bytes: Vec<u8>,
 ) -> Result<ExternalSaveResult, AppError> {
     let (root, self_writes) = manager.root_and_self_writes(&workspace_id)?;
-    blocking(move || write_copy(&root, &self_writes, path, &bytes, || {})).await
+    validate_suggested_name(&suggested_name)?;
+    let dialog = window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Save a copy")
+        .set_file_name(suggested_name)
+        .add_filter("Markdown", &["md"]);
+    blocking(move || {
+        let destination = chosen_destination(dialog.blocking_save_file())?;
+        write_copy(&root, &self_writes, &destination, &bytes, || {})
+    })
+    .await
 }
 
 #[tauri::command]
@@ -574,18 +593,38 @@ fn is_same_entry(source: &Path, destination: &Path) -> bool {
         && fs::canonicalize(destination).is_ok_and(|canonical| canonical == source)
 }
 
-/// Writes a new Markdown file at `path`, an absolute path the user chose in a save dialog,
-/// for the window whose saves `self_writes` records. `on_created` runs once the file exists
-/// and before its bytes are written; tests use it to stand in for a slow write.
+/// Checks the name a save dialog starts with. It comes from the webview, and some platforms'
+/// dialogs follow a path given as a name, so it must be a file name alone. The name of any
+/// document a window can open passes.
+fn validate_suggested_name(name: &str) -> Result<(), AppError> {
+    validate_relative(name)?;
+    if name.contains('/') {
+        return Err(AppError::from_code(ErrorCode::InvalidPath).path(name));
+    }
+    Ok(())
+}
+
+/// The path the user chose in a save dialog, or `CANCELLED` if they dismissed it.
+fn chosen_destination(chosen: Option<FilePath>) -> Result<PathBuf, AppError> {
+    chosen
+        .ok_or_else(|| AppError::from_code(ErrorCode::Cancelled))?
+        .simplified()
+        .into_path()
+        .map_err(|error| AppError::from_code(ErrorCode::InvalidPath).detail(error.to_string()))
+}
+
+/// Writes a new Markdown file at `destination`, an absolute path the user chose in a save
+/// dialog, for the window whose saves `self_writes` records. `on_created` runs once the file
+/// exists and before its bytes are written; tests use it to stand in for a slow write.
 fn write_copy(
     root: &Path,
     self_writes: &SelfWrites,
-    path: String,
+    destination: &Path,
     bytes: &[u8],
     on_created: impl FnOnce(),
 ) -> Result<ExternalSaveResult, AppError> {
-    let destination = PathBuf::from(&path);
-    if !is_markdown(&destination) {
+    let path = destination.to_string_lossy().into_owned();
+    if !is_markdown(destination) {
         return Err(AppError::new(
             ErrorCode::InvalidPath,
             "Copies must use the .md extension.",
@@ -601,12 +640,12 @@ fn write_copy(
     // namespace, but FAT and exFAT drives, a likely place for a rescued copy, support neither
     // an exclusive rename nor hard links.
     let _namespace = share_namespace();
-    let path_lock = path_lock(&destination);
+    let path_lock = path_lock(destination);
     let _path_guard = path_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&destination)
+        .open(destination)
         .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
     on_created();
     file.write_all(bytes)
@@ -623,7 +662,7 @@ fn write_copy(
         .as_ref()
         .is_some_and(|parent| parent.starts_with(root))
     {
-        let canonical = fs::canonicalize(&destination)
+        let canonical = fs::canonicalize(destination)
             .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
         let relative = canonical.strip_prefix(root).map_err(|_| {
             AppError::new(ErrorCode::InvalidPath, "The copy is outside the workspace.")
@@ -1581,7 +1620,7 @@ mod tests {
         let saved = write_copy(
             &root,
             &SelfWrites::default(),
-            destination.to_string_lossy().into(),
+            &destination,
             b"rescued text",
             on_created,
         )
@@ -1623,7 +1662,7 @@ mod tests {
         write_copy(
             &root,
             &SelfWrites::default(),
-            destination.to_string_lossy().into(),
+            &destination,
             b"rescued text",
             on_created,
         )
@@ -1632,6 +1671,91 @@ mod tests {
         let error = other_window.unwrap().join().unwrap().unwrap_err();
         assert_eq!(error.code, ErrorCode::ExternalConflict);
         assert_eq!(fs::read(root.join("Moved.md")).unwrap(), b"rescued text");
+    }
+
+    #[test]
+    fn a_copy_outside_the_workspace_reports_only_where_it_went() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let destination = elsewhere.path().join("Copy.md");
+
+        let saved = write_copy(
+            &root,
+            &SelfWrites::default(),
+            &destination,
+            b"rescued text",
+            || {},
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"rescued text");
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::json!({
+                "kind": "external",
+                "displayPath": destination.to_string_lossy(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_copy_never_replaces_a_file_or_takes_another_extension() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let existing = root.join("Existing.md");
+        fs::write(&existing, b"keep").unwrap();
+        let copy = |destination: &Path| {
+            write_copy(
+                &root,
+                &SelfWrites::default(),
+                destination,
+                b"rescued text",
+                || {},
+            )
+            .unwrap_err()
+            .code
+        };
+
+        assert_eq!(copy(&existing), ErrorCode::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"keep");
+
+        let script = root.join(".zshrc");
+        assert_eq!(copy(&script), ErrorCode::InvalidPath);
+        assert!(!script.exists());
+    }
+
+    #[test]
+    fn a_save_dialog_starts_with_a_file_name_and_never_a_path() {
+        for name in ["Draft (Wordyful copy).md", "Notes: día 1?.md", "a.b.md"] {
+            assert!(validate_suggested_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "",
+            "..",
+            "/etc/Copy.md",
+            "../Copy.md",
+            "Folder/Copy.md",
+            "Copy.md/",
+            "Folder\\Copy.md",
+            "Copy\n.md",
+        ] {
+            let error = validate_suggested_name(name).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidPath, "{name}");
+        }
+    }
+
+    #[test]
+    fn dismissing_the_save_dialog_is_a_cancellation() {
+        assert_eq!(
+            chosen_destination(None).unwrap_err().code,
+            ErrorCode::Cancelled
+        );
+        let chosen = std::env::temp_dir().join("Copy.md");
+        assert_eq!(
+            chosen_destination(Some(FilePath::Path(chosen.clone()))).unwrap(),
+            chosen
+        );
     }
 
     #[test]
@@ -1900,8 +2024,7 @@ mod tests {
         )
         .unwrap();
         fs::remove_file(&draft).unwrap();
-        let copy = draft.to_string_lossy().into_owned();
-        write_copy(&root, &self_writes, copy, b"rescued", || {}).unwrap();
+        write_copy(&root, &self_writes, &draft, b"rescued", || {}).unwrap();
         fs::write(&draft, b"saved last").unwrap();
         let (emitted, _) = coalesce_for(&root, &self_writes, events(), max_delay);
         assert_eq!(content_changes(&emitted), ["Draft.md"]);

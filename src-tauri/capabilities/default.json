@@ -10,7 +10,6 @@
     "core:window:allow-destroy",
     "core:webview:allow-create-webview-window",
     "opener:default",
-    "dialog:allow-open",
-    "dialog:allow-save"
+    "dialog:allow-open"
   ]
 }
