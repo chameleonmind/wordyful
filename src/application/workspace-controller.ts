@@ -319,6 +319,19 @@ export class WorkspaceController {
     }
   }
 
+  /** Returns the failure instead of storing it, as `openWorkspaceWindow` does. */
+  async openInDefaultEditor(): Promise<AppError | undefined> {
+    const workspace = this.state.workspace
+    const path = this.state.activePath
+    if (!workspace || !path) return undefined
+    try {
+      await this.filesystem.openInDefaultEditor(workspace.id, path)
+      return undefined
+    } catch (error) {
+      return normalizeAppError(error, 'PLATFORM_UNAVAILABLE')
+    }
+  }
+
   async reloadFromDisk(): Promise<boolean> {
     const path = this.state.activePath
     if (!path || !this.state.workspace) return false

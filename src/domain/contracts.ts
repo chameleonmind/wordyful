@@ -95,6 +95,10 @@ export interface WorkspaceFilesystem {
   renameEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
   moveEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
   trashEntry(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
+  /** False where documents cannot be handed to another app, as in a browser. */
+  readonly canOpenInDefaultEditor: boolean
+  /** Opens the document as it is on disk in the app the system uses for its type. */
+  openInDefaultEditor(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
   atomicWrite(request: AtomicWriteRequest): Promise<FileSnapshot>
   saveCopy(
     workspaceId: WorkspaceId,

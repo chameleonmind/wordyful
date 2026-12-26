@@ -174,6 +174,29 @@ describe('TauriWorkspaceFilesystem saveCopy', () => {
   })
 })
 
+describe('TauriWorkspaceFilesystem openInDefaultEditor', () => {
+  it('names the document by workspace and relative path', async () => {
+    invoke.mockResolvedValue(null)
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await filesystem.openInDefaultEditor('workspace', 'Parts/One.md')
+
+    expect(filesystem.canOpenInDefaultEditor).toBe(true)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_in_default_editor', {
+      workspaceId: 'workspace',
+      path: 'Parts/One.md',
+    })
+  })
+
+  it('passes on why the document could not be opened', async () => {
+    const failure = { code: 'NOT_FOUND', message: 'The file or folder no longer exists.' }
+    invoke.mockRejectedValue(failure)
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.openInDefaultEditor('workspace', 'a.md')).rejects.toEqual(failure)
+  })
+})
+
 describe('TauriWorkspaceFilesystem errors', () => {
   it('reports an unexpected failure as a read or a write, whichever was attempted', async () => {
     invoke.mockRejectedValue('unexpected failure')

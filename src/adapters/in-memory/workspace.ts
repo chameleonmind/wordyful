@@ -52,6 +52,8 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   readonly descriptor: WorkspaceDescriptor
   /** While false, a new watch fails to start, as one can on some volumes. */
   watchAvailable = true
+  /** While true, the app offers to open documents elsewhere, as on the desktop. */
+  canOpenInDefaultEditor = false
   /** Folders whose contents a scan cannot read, as when permission is missing. */
   readonly unreadableDirectories = new Set<RelativePath>()
   private readonly documents = new Map<RelativePath, MemoryDocument>()
@@ -205,6 +207,8 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
       if (document.startsWith(`${normalized}/`)) this.documents.delete(document)
     this.changed({ type: 'removed', path: normalized, kind: 'directory' })
   }
+
+  async openInDefaultEditor(): Promise<void> {}
 
   async atomicWrite(request: AtomicWriteRequest): Promise<FileSnapshot> {
     this.assertWorkspace(request.workspaceId)

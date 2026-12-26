@@ -41,7 +41,6 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             workspace::choose_workspace,
             workspace::reopen_workspace,
@@ -52,6 +51,7 @@ pub fn run() {
             workspace::rename_entry,
             workspace::move_entry,
             workspace::trash_entry,
+            workspace::open_in_default_editor,
             workspace::atomic_write,
             workspace::save_copy,
             workspace::watch_workspace,

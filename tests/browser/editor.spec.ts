@@ -38,6 +38,45 @@ test('unsupported input never creates an editable or saving session', async ({ p
   await expect(page.getByText('Read only', { exact: true })).toBeVisible()
 })
 
+test('a read-only document can be opened in the default editor on the desktop only', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await openDocument(page, 'Imported document.md')
+  const open = page.getByRole('button', { name: 'Open in Default Editor' })
+  await expect(page.getByText('Images are not editable yet.')).toBeVisible()
+  await expect(open).toHaveCount(0)
+
+  // From the next document on, stand in for the desktop app, where the first attempt fails.
+  await page.evaluate(async (module) => {
+    const { InMemoryWorkspaceFilesystem } = await import(module)
+    const { prototype } = InMemoryWorkspaceFilesystem
+    const { readDocument, openInDefaultEditor } = prototype
+    prototype.readDocument = function (workspaceId: string, path: string) {
+      this.canOpenInDefaultEditor = true
+      return readDocument.call(this, workspaceId, path)
+    }
+    prototype.openInDefaultEditor = async () => {
+      prototype.openInDefaultEditor = openInDefaultEditor
+      throw { code: 'PLATFORM_UNAVAILABLE', message: 'No other app could open this document.' }
+    }
+  }, '/src/adapters/in-memory/workspace.ts')
+  const error = page.getByText('No other app could open this document.')
+
+  await openDocument(page, 'Early fragment.md')
+  await open.click()
+  await expect(error).toBeVisible()
+
+  // The next attempt succeeds, so the message goes away.
+  await open.click()
+  await expect(error).toHaveCount(0)
+
+  // An editable document has nothing to open elsewhere.
+  await openDocument(page, 'Project notes.md')
+  await expect(page.locator('.ProseMirror')).toBeEditable()
+  await expect(open).toHaveCount(0)
+})
+
 test('read-only source remains focusable and copyable at a constrained width', async ({
   page,
   context,

@@ -9,6 +9,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt::Display,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Component, Path, PathBuf},
@@ -476,6 +477,25 @@ pub async fn trash_entry(
     .await
 }
 
+/// Opens a document in the app the system uses for its type.
+///
+/// The webview names a document in its workspace and has no opener permission of its own, so
+/// script running in it cannot open any other file, or a URL.
+#[tauri::command]
+pub async fn open_in_default_editor(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    blocking(move || {
+        open_document(&root, &path, |document| {
+            tauri_plugin_opener::open_path(document, None::<&str>)
+        })
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn atomic_write(
     manager: State<'_, WorkspaceManager>,
@@ -634,6 +654,23 @@ fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
 fn is_same_entry(source: &Path, destination: &Path) -> bool {
     !destination.is_symlink()
         && fs::canonicalize(destination).is_ok_and(|canonical| canonical == source)
+}
+
+/// Passes the document at `relative` to `open`, which hands it to another app.
+fn open_document<E: Display>(
+    root: &Path,
+    relative: &str,
+    open: impl FnOnce(&Path) -> Result<(), E>,
+) -> Result<(), AppError> {
+    let absolute = resolve_existing(root, relative, true)?;
+    open(&absolute).map_err(|error| {
+        AppError::new(
+            ErrorCode::PlatformUnavailable,
+            "No other app could open this document.",
+        )
+        .path(relative)
+        .detail(error.to_string())
+    })
 }
 
 /// Checks the name a save dialog starts with. It comes from the webview, and some platforms'
@@ -1321,6 +1358,62 @@ mod tests {
                 .code,
             ErrorCode::InvalidPath
         );
+    }
+
+    #[test]
+    fn only_a_document_in_the_workspace_opens_in_another_app() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = fs::canonicalize(directory.path()).unwrap();
+        let root = parent.join("Workspace");
+        fs::create_dir_all(root.join("Parts/Folder.md")).unwrap();
+        fs::create_dir(root.join(".wordyful")).unwrap();
+        for file in [
+            "Workspace/Parts/One.md",
+            "Workspace/Parts/script.sh",
+            "Workspace/.wordyful/Hidden.md",
+            "Outside.md",
+        ] {
+            fs::write(parent.join(file), b"text").unwrap();
+        }
+
+        let mut opened = None;
+        open_document(&root, "Parts/One.md", |document| {
+            opened = Some(document.to_path_buf());
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(opened, Some(root.join("Parts/One.md")));
+
+        let outside = parent.join("Outside.md");
+        for (path, code) in [
+            ("Parts/Missing.md", ErrorCode::NotFound),
+            ("Parts/script.sh", ErrorCode::InvalidPath),
+            ("Parts/Folder.md", ErrorCode::InvalidPath),
+            ("Parts", ErrorCode::InvalidPath),
+            (".wordyful/Hidden.md", ErrorCode::InvalidPath),
+            ("../Outside.md", ErrorCode::InvalidPath),
+            (outside.to_str().unwrap(), ErrorCode::InvalidPath),
+            ("https://example.com/a.md", ErrorCode::NotFound),
+        ] {
+            let error = open_document(&root, path, |document| -> Result<(), io::Error> {
+                panic!("opened {}", document.display())
+            })
+            .unwrap_err();
+            assert_eq!(error.code, code, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_document_no_app_opens_is_reported_as_such() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        fs::write(root.join("Draft.md"), b"draft").unwrap();
+
+        let error = open_document(&root, "Draft.md", |_| Err("no application")).unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::PlatformUnavailable);
+        assert_eq!(error.path.as_deref(), Some("Draft.md"));
+        assert_eq!(error.detail.as_deref(), Some("no application"));
     }
 
     #[test]
