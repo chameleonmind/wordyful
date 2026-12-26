@@ -364,9 +364,13 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
     aria-label="Files and folders"
   >
     <div class="navigator-heading">
-      <div>
-        <p class="workspace-name">{{ state.workspace?.displayName }}</p>
-        <p class="workspace-path">{{ state.workspace?.displayPath }}</p>
+      <div class="workspace-identity">
+        <p class="workspace-name" :title="state.workspace?.displayName">
+          {{ state.workspace?.displayName }}
+        </p>
+        <p class="workspace-path" :title="state.workspace?.displayPath">
+          {{ state.workspace?.displayPath }}
+        </p>
       </div>
       <button class="icon-button" type="button" aria-label="Close file browser" @click="close()">
         <svg viewBox="0 0 24 24" aria-hidden="true">
