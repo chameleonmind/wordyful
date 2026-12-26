@@ -266,30 +266,73 @@ enum WorkspaceEvent {
     },
 }
 
+/// Asks the user for a folder and opens it in the window. Fails with `CANCELLED` if they
+/// dismiss the dialog.
+///
+/// The webview never supplies the folder, so script running in it cannot open one the user
+/// did not choose.
 #[tauri::command]
-pub async fn register_workspace(
+pub async fn choose_workspace(
+    app: AppHandle,
+    window: Window,
+    manager: State<'_, WorkspaceManager>,
+) -> Result<WorkspaceDescriptor, AppError> {
+    let dialog = window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Open writing folder");
+    let root = blocking(move || {
+        let chosen = chosen_path(dialog.blocking_pick_folder())?;
+        workspace_root(&chosen)
+    })
+    .await?;
+    open_session(app, &window, &manager, root).await
+}
+
+/// Opens a folder from the recent list again. `path` comes from the webview, so it must be
+/// exactly a path in that list, which only holds folders the user chose in a dialog.
+#[tauri::command]
+pub async fn reopen_workspace(
     app: AppHandle,
     window: Window,
     manager: State<'_, WorkspaceManager>,
     path: String,
 ) -> Result<WorkspaceDescriptor, AppError> {
+    let recents = app.clone();
     let root = blocking(move || {
-        let root = fs::canonicalize(&path)
-            .map_err(|error| io_error(error, &path, ErrorCode::InvalidPath))?;
-        let metadata =
-            fs::metadata(&root).map_err(|error| io_error(error, &path, ErrorCode::InvalidPath))?;
-        if !metadata.is_dir() {
-            return Err(AppError::new(
-                ErrorCode::InvalidPath,
-                "Choose a folder to open as a workspace.",
-            ));
-        }
-        Ok(root)
+        crate::metadata::require_recent(&recents, &path)?;
+        workspace_root(Path::new(&path))
     })
     .await?;
+    open_session(app, &window, &manager, root).await
+}
+
+/// The canonical path of the folder at `path`, which must be a directory.
+fn workspace_root(path: &Path) -> Result<PathBuf, AppError> {
+    let failed =
+        |error: io::Error| io_error(error, &path.to_string_lossy(), ErrorCode::InvalidPath);
+    let root = fs::canonicalize(path).map_err(failed)?;
+    if !fs::metadata(&root).map_err(failed)?.is_dir() {
+        return Err(AppError::new(
+            ErrorCode::InvalidPath,
+            "Choose a folder to open as a workspace.",
+        ));
+    }
+    Ok(root)
+}
+
+/// Starts the window's session for `root`, a canonical path the user chose, now or earlier,
+/// and records it as the most recent workspace.
+async fn open_session(
+    app: AppHandle,
+    window: &Window,
+    manager: &WorkspaceManager,
+    root: PathBuf,
+) -> Result<WorkspaceDescriptor, AppError> {
     let id = manager.register(window.label(), &root)?;
-    // The window may have closed while the folder was checked. Its sessions were then released
-    // before this one existed, and nothing else would release it.
+    // The window may have closed while the folder was chosen or checked. Its sessions were then
+    // released before this one existed, and nothing else would release it.
     if app.get_webview_window(window.label()).is_none() {
         manager.release_window(window.label());
         return Err(AppError::new(
@@ -465,7 +508,7 @@ pub async fn save_copy(
         .set_file_name(suggested_name)
         .add_filter("Markdown", &["md"]);
     blocking(move || {
-        let destination = chosen_destination(dialog.blocking_save_file())?;
+        let destination = chosen_path(dialog.blocking_save_file())?;
         write_copy(&root, &self_writes, &destination, &bytes, || {})
     })
     .await
@@ -604,8 +647,8 @@ fn validate_suggested_name(name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// The path the user chose in a save dialog, or `CANCELLED` if they dismissed it.
-fn chosen_destination(chosen: Option<FilePath>) -> Result<PathBuf, AppError> {
+/// The path the user chose in a dialog, or `CANCELLED` if they dismissed it.
+fn chosen_path(chosen: Option<FilePath>) -> Result<PathBuf, AppError> {
     chosen
         .ok_or_else(|| AppError::from_code(ErrorCode::Cancelled))?
         .simplified()
@@ -1746,14 +1789,11 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_the_save_dialog_is_a_cancellation() {
-        assert_eq!(
-            chosen_destination(None).unwrap_err().code,
-            ErrorCode::Cancelled
-        );
+    fn dismissing_a_dialog_is_a_cancellation() {
+        assert_eq!(chosen_path(None).unwrap_err().code, ErrorCode::Cancelled);
         let chosen = std::env::temp_dir().join("Copy.md");
         assert_eq!(
-            chosen_destination(Some(FilePath::Path(chosen.clone()))).unwrap(),
+            chosen_path(Some(FilePath::Path(chosen.clone()))).unwrap(),
             chosen
         );
     }
@@ -1794,6 +1834,19 @@ mod tests {
             "a temp file in use by a running write must stay"
         );
         assert!(document.exists());
+    }
+
+    #[test]
+    fn a_workspace_root_is_the_canonical_path_of_a_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(directory.path()).unwrap();
+        fs::create_dir(canonical.join("Novel")).unwrap();
+        fs::write(canonical.join("Draft.md"), b"text").unwrap();
+        let root = |name: &str| workspace_root(&canonical.join(name));
+
+        assert_eq!(root("Novel/../Novel").unwrap(), canonical.join("Novel"));
+        assert_eq!(root("Draft.md").unwrap_err().code, ErrorCode::InvalidPath);
+        assert_eq!(root("Missing").unwrap_err().code, ErrorCode::NotFound);
     }
 
     #[test]

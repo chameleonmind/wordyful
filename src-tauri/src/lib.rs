@@ -43,7 +43,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            workspace::register_workspace,
+            workspace::choose_workspace,
+            workspace::reopen_workspace,
             workspace::scan_workspace,
             workspace::read_document,
             workspace::create_document,

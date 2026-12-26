@@ -26,7 +26,6 @@
   "dependencies": {
     "@milkdown/kit": "7.27.0",
     "@tauri-apps/api": "^2.13.0",
-    "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "dompurify": "3.5.2",
     "remark-directive": "4.0.0",

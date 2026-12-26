@@ -1,6 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { open } from '@tauri-apps/plugin-dialog'
 
 import type {
   AppError,
@@ -39,16 +38,25 @@ async function command<T>(
   }
 }
 
+/** Resolves to `null` if the user dismissed the dialog the command showed. */
+async function unlessCancelled<T>(result: Promise<T>): Promise<T | null> {
+  try {
+    return await result
+  } catch (error) {
+    if ((error as AppError).code === 'CANCELLED') return null
+    throw error
+  }
+}
+
 export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
   private watchReady?: Promise<WatchStatus>
   async openWorkspace(): Promise<WorkspaceDescriptor | null> {
-    const selected = await open({ directory: true, multiple: false, title: 'Open writing folder' })
-    if (!selected) return null
-    return command('register_workspace', { path: selected })
+    // Rust shows the folder picker, so the webview never names the folder to open.
+    return unlessCancelled(command<WorkspaceDescriptor>('choose_workspace'))
   }
 
   async reopenWorkspace(path: string): Promise<WorkspaceDescriptor> {
-    return command('register_workspace', { path })
+    return command('reopen_workspace', { path })
   }
 
   async scan(workspaceId: WorkspaceId): Promise<TreeSnapshot> {
@@ -95,18 +103,15 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
     bytes: Uint8Array,
     suggestedName: string,
   ): Promise<ExternalSaveResult | null> {
-    try {
-      // Rust shows the save dialog, so the destination never passes through the webview.
-      const result = await command<
+    // Rust shows the save dialog, so the destination never passes through the webview.
+    const result = await unlessCancelled(
+      command<
         { kind: 'workspace'; snapshot: WireSnapshot } | { kind: 'external'; displayPath: string }
-      >('save_copy', { workspaceId, suggestedName, bytes: Array.from(bytes) })
-      return result.kind === 'workspace'
-        ? { kind: 'workspace', snapshot: snapshot(result.snapshot) }
-        : result
-    } catch (error) {
-      if ((error as AppError).code === 'CANCELLED') return null
-      throw error
-    }
+      >('save_copy', { workspaceId, suggestedName, bytes: Array.from(bytes) }),
+    )
+    return result?.kind === 'workspace'
+      ? { kind: 'workspace', snapshot: snapshot(result.snapshot) }
+      : result
   }
 
   watch(
