@@ -634,51 +634,48 @@ fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentMetada
     })
 }
 
+/// SQL that is true when `path` is the entry bound to `parameter` or lies inside it.
+///
+/// `'0'` is the character after `'/'`, so the range covers exactly the paths that start with
+/// the entry and a slash. Unlike `LIKE`, which ignores ASCII case and has wildcards, it
+/// compares exactly, as a rename that only changes case needs, and it can use the index.
+fn within(parameter: &str) -> String {
+    format!("(path = {parameter} OR (path > {parameter} || '/' AND path < {parameter} || '0'))")
+}
+
+/// Re-keys the rows of the entry `from`, and of everything inside it, to `to`.
+///
+/// The entry was already moved on disk, where nothing may exist at the destination, so any
+/// rows there are left over from something removed outside Wordyful. They are cleared first.
 fn move_paths(
     transaction: &Transaction<'_>,
     table: &str,
     from: &str,
     to: &str,
 ) -> Result<(), AppError> {
-    let sql = format!("SELECT path FROM {table}");
-    let paths: Vec<String> = transaction
-        .prepare(&sql)
-        .and_then(|mut statement| {
-            statement
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<Vec<String>, _>>()
-        })
+    let (source, destination) = (within("?1"), within("?2"));
+    transaction
+        .execute(
+            &format!("DELETE FROM {table} WHERE {destination} AND NOT {source}"),
+            [from, to],
+        )
         .map_err(database_error)?;
-    let update = format!("UPDATE {table} SET path = ?1 WHERE path = ?2");
-    for path in paths {
-        if path == from || path.starts_with(&format!("{from}/")) {
-            let next = format!("{to}{}", &path[from.len()..]);
-            transaction
-                .execute(&update, params![next, path])
-                .map_err(database_error)?;
-        }
-    }
+    transaction
+        .execute(
+            &format!("UPDATE {table} SET path = ?2 || substr(path, length(?1) + 1) WHERE {source}"),
+            [from, to],
+        )
+        .map_err(database_error)?;
     Ok(())
 }
 
 fn delete_paths(transaction: &Transaction<'_>, table: &str, path: &str) -> Result<(), AppError> {
-    let sql = format!("SELECT path FROM {table}");
-    let paths: Vec<String> = transaction
-        .prepare(&sql)
-        .and_then(|mut statement| {
-            statement
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<Vec<String>, _>>()
-        })
+    transaction
+        .execute(
+            &format!("DELETE FROM {table} WHERE {}", within("?1")),
+            [path],
+        )
         .map_err(database_error)?;
-    let delete = format!("DELETE FROM {table} WHERE path = ?1");
-    for candidate in paths {
-        if candidate == path || candidate.starts_with(&format!("{path}/")) {
-            transaction
-                .execute(&delete, [candidate])
-                .map_err(database_error)?;
-        }
-    }
     Ok(())
 }
 
@@ -751,8 +748,10 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut connection = open_workspace(&root)?;
                     let transaction = immediate(&mut connection)?;
-                    upsert_document(&transaction, &document(&format!("Old/{index}.md")))?;
-                    move_paths(&transaction, "documents", "Old", "New")?;
+                    // Each moves a folder of its own: a move replaces what its destination held.
+                    let (from, to) = (format!("Old/{index}"), format!("New/{index}"));
+                    upsert_document(&transaction, &document(&format!("{from}/A.md")))?;
+                    move_paths(&transaction, "documents", &from, &to)?;
                     transaction.commit().map_err(database_error)
                 })
             })
@@ -1074,5 +1073,124 @@ mod tests {
             (document_path, draft_path),
             ("New/Draft.md".into(), "New/Draft.md".into())
         );
+    }
+
+    fn insert_draft(connection: &Connection, path: &str, markdown: &str) {
+        connection
+            .execute(
+                "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![path, "b".repeat(64), markdown.as_bytes(), now(), now()],
+            )
+            .unwrap();
+    }
+
+    fn insert_documents(connection: &Connection, paths: &[&str]) {
+        for path in paths {
+            upsert_document(connection, &document(path)).unwrap();
+        }
+    }
+
+    fn document_paths(connection: &Connection) -> Vec<String> {
+        connection
+            .prepare("SELECT path FROM documents ORDER BY path")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_move_replaces_stale_rows_at_the_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        insert_documents(
+            &connection,
+            &["New/Draft.md", "New/Gone.md", "Newer/Keep.md"],
+        );
+        let mut moved = document("Old/Draft.md");
+        moved.cursor_anchor = 99;
+        upsert_document(&connection, &moved).unwrap();
+        insert_draft(&connection, "New/Draft.md", "stale");
+        insert_draft(&connection, "New/Gone.md", "stale");
+        insert_draft(&connection, "Old/Draft.md", "current");
+
+        let transaction = immediate(&mut connection).unwrap();
+        move_paths(&transaction, "documents", "Old", "New").unwrap();
+        move_paths(&transaction, "recovery_drafts", "Old", "New").unwrap();
+        transaction.commit().unwrap();
+
+        assert_eq!(
+            document_paths(&connection),
+            ["New/Draft.md", "Newer/Keep.md"]
+        );
+        let cursor: i64 = connection
+            .query_row(
+                "SELECT cursor_anchor FROM documents WHERE path = 'New/Draft.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor, 99);
+        let drafts: Vec<(String, Vec<u8>)> = connection
+            .prepare("SELECT path, markdown_bytes FROM recovery_drafts")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(drafts, [("New/Draft.md".into(), b"current".to_vec())]);
+    }
+
+    #[test]
+    fn a_case_only_move_keeps_the_rows_it_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        insert_documents(&connection, &["notes/A.md", "notes/sub/B.md"]);
+        let transaction = immediate(&mut connection).unwrap();
+        move_paths(&transaction, "documents", "notes", "Notes").unwrap();
+        // Moving an entry onto itself changes nothing.
+        move_paths(&transaction, "documents", "Notes", "Notes").unwrap();
+        transaction.commit().unwrap();
+        assert_eq!(
+            document_paths(&connection),
+            ["Notes/A.md", "Notes/sub/B.md"]
+        );
+    }
+
+    #[test]
+    fn moves_and_deletes_match_paths_exactly() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        // Wildcards, letter case, and characters that sort on either side of `/`.
+        let others = [
+            "100x_é/A.md",
+            "100%_É/A.md",
+            "100%_é-old/A.md",
+            "100%_é.md",
+            "100%_é0/A.md",
+        ];
+        insert_documents(&connection, &others);
+        insert_documents(&connection, &["100%_é/A.md", "100%_é/sub/B.md"]);
+
+        let transaction = immediate(&mut connection).unwrap();
+        move_paths(&transaction, "documents", "100%_é", "Žurnal").unwrap();
+        transaction.commit().unwrap();
+        let paths = document_paths(&connection);
+        assert_eq!(paths.len(), others.len() + 2);
+        for path in others.into_iter().chain(["Žurnal/A.md", "Žurnal/sub/B.md"]) {
+            assert!(paths.iter().any(|kept| kept == path), "{path}: {paths:?}");
+        }
+
+        insert_documents(&connection, &["100%_é/A.md", "100%_é/sub/B.md"]);
+        let transaction = immediate(&mut connection).unwrap();
+        delete_paths(&transaction, "documents", "100%_é").unwrap();
+        delete_paths(&transaction, "documents", "Žurnal/A.md").unwrap();
+        transaction.commit().unwrap();
+        let paths = document_paths(&connection);
+        assert_eq!(paths.len(), others.len() + 1);
+        for path in others.into_iter().chain(["Žurnal/sub/B.md"]) {
+            assert!(paths.iter().any(|kept| kept == path), "{path}: {paths:?}");
+        }
     }
 }

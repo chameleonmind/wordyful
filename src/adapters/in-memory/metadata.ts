@@ -46,20 +46,28 @@ export class InMemoryMetadataRepository implements MetadataRepository {
     from: RelativePath,
     to: RelativePath,
   ): Promise<void> {
-    for (const [recordKey, state] of Array.from(this.documents)) {
+    this.moveRecords(this.documents, workspaceId, from, to)
+    this.moveRecords(this.drafts, workspaceId, from, to)
+  }
+
+  /** Records already at the destination are stale, and are replaced as the database does. */
+  private moveRecords<T extends { path: RelativePath }>(
+    records: Map<string, T>,
+    workspaceId: WorkspaceId,
+    from: RelativePath,
+    to: RelativePath,
+  ): void {
+    const within = (path: RelativePath, entry: RelativePath) =>
+      path === entry || path.startsWith(`${entry}/`)
+    const moved: T[] = []
+    for (const [recordKey, record] of Array.from(records)) {
       if (!recordKey.startsWith(`${workspaceId}\0`)) continue
-      if (state.path !== from && !state.path.startsWith(`${from}/`)) continue
-      this.documents.delete(recordKey)
-      const path = `${to}${state.path.slice(from.length)}`
-      this.documents.set(key(workspaceId, path), { ...state, path })
+      if (within(record.path, from))
+        moved.push({ ...record, path: `${to}${record.path.slice(from.length)}` })
+      else if (!within(record.path, to)) continue
+      records.delete(recordKey)
     }
-    for (const [recordKey, draft] of Array.from(this.drafts)) {
-      if (!recordKey.startsWith(`${workspaceId}\0`)) continue
-      if (draft.path !== from && !draft.path.startsWith(`${from}/`)) continue
-      this.drafts.delete(recordKey)
-      const path = `${to}${draft.path.slice(from.length)}`
-      this.drafts.set(key(workspaceId, path), { ...draft, path })
-    }
+    for (const record of moved) records.set(key(workspaceId, record.path), record)
   }
 
   async deleteEntryState(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
