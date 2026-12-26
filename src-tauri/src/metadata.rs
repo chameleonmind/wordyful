@@ -3,7 +3,7 @@ use crate::error::{AppError, ErrorCode};
 use crate::workspace::WorkspaceManager;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::HashMap,
     fs, io,
@@ -68,6 +68,25 @@ pub struct WorkspaceStateDto {
     pub typewriter_enabled: bool,
 }
 
+/// The fields of the workspace state to change. An absent field keeps its stored value, while a
+/// `lastDocumentPath` of `null` clears it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkspaceStatePatchDto {
+    #[serde(deserialize_with = "present")]
+    pub last_document_path: Option<Option<String>>,
+    pub typewriter_enabled: Option<bool>,
+}
+
+/// Wraps a field that is in the input, so that `null` is told apart from an absent field.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentMetadataDto {
@@ -118,20 +137,7 @@ pub async fn get_workspace_state(
     workspace_id: String,
 ) -> Result<WorkspaceStateDto, AppError> {
     with_workspace_db(&manager, &workspace_id, |connection| {
-        connection
-            .query_row(
-                "SELECT last_document_path, typewriter_enabled FROM workspace_state WHERE singleton = 1",
-                [],
-                |row| {
-                    Ok(WorkspaceStateDto {
-                        last_document_path: row.get(0)?,
-                        typewriter_enabled: row.get::<_, i64>(1)? != 0,
-                    })
-                },
-            )
-            .optional()
-            .map(|state| state.unwrap_or_default())
-            .map_err(database_error)
+        read_workspace_state(connection)
     })
     .await
 }
@@ -140,22 +146,10 @@ pub async fn get_workspace_state(
 pub async fn set_workspace_state(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
-    patch: WorkspaceStateDto,
+    patch: WorkspaceStatePatchDto,
 ) -> Result<(), AppError> {
     with_workspace_db(&manager, &workspace_id, move |connection| {
-        let now = now();
-        connection
-            .execute(
-                "INSERT INTO workspace_state(singleton, last_document_path, typewriter_enabled, created_at, updated_at)
-                 VALUES(1, ?1, ?2, ?3, ?3)
-                 ON CONFLICT(singleton) DO UPDATE SET
-                   last_document_path = excluded.last_document_path,
-                   typewriter_enabled = excluded.typewriter_enabled,
-                   updated_at = excluded.updated_at",
-                params![patch.last_document_path, i64::from(patch.typewriter_enabled), now],
-            )
-            .map(|_| ())
-            .map_err(database_error)
+        patch_workspace_state(connection, &patch)
     })
     .await
 }
@@ -581,6 +575,48 @@ fn configure(connection: &Connection) -> Result<(), AppError> {
         .map_err(database_error)
 }
 
+fn read_workspace_state(connection: &Connection) -> Result<WorkspaceStateDto, AppError> {
+    connection
+        .query_row(
+            "SELECT last_document_path, typewriter_enabled FROM workspace_state WHERE singleton = 1",
+            [],
+            |row| {
+                Ok(WorkspaceStateDto {
+                    last_document_path: row.get(0)?,
+                    typewriter_enabled: row.get::<_, i64>(1)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map(|state| state.unwrap_or_default())
+        .map_err(database_error)
+}
+
+/// Merges `patch` into the stored state in one statement, so that updates close together, from
+/// this window or another, cannot write back a stale copy of the fields they do not change.
+fn patch_workspace_state(
+    connection: &Connection,
+    patch: &WorkspaceStatePatchDto,
+) -> Result<(), AppError> {
+    connection
+        .execute(
+            "INSERT INTO workspace_state(singleton, last_document_path, typewriter_enabled, created_at, updated_at)
+             VALUES(1, ?2, COALESCE(?3, 0), ?4, ?4)
+             ON CONFLICT(singleton) DO UPDATE SET
+               last_document_path = CASE WHEN ?1 THEN ?2 ELSE last_document_path END,
+               typewriter_enabled = COALESCE(?3, typewriter_enabled),
+               updated_at = excluded.updated_at",
+            params![
+                patch.last_document_path.is_some(),
+                patch.last_document_path.as_ref().and_then(Option::as_ref),
+                patch.typewriter_enabled,
+                now(),
+            ],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
 fn upsert_document(connection: &Connection, state: &DocumentMetadataDto) -> Result<(), AppError> {
     connection
         .execute(
@@ -779,6 +815,59 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().contains(".invalid-")));
+    }
+
+    fn patch(json: serde_json::Value) -> WorkspaceStatePatchDto {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn workspace_state(connection: &Connection) -> (Option<String>, bool) {
+        let state = read_workspace_state(connection).unwrap();
+        (state.last_document_path, state.typewriter_enabled)
+    }
+
+    #[test]
+    fn a_workspace_state_patch_changes_only_the_fields_it_has() {
+        let root = tempfile::tempdir().unwrap();
+        let connection = open_workspace(root.path()).unwrap();
+        let apply = |json| patch_workspace_state(&connection, &patch(json)).unwrap();
+
+        // The first patch creates the row, with defaults for what it leaves out.
+        apply(serde_json::json!({ "lastDocumentPath": "A.md" }));
+        assert_eq!(workspace_state(&connection), (Some("A.md".into()), false));
+        apply(serde_json::json!({ "typewriterEnabled": true }));
+        assert_eq!(workspace_state(&connection), (Some("A.md".into()), true));
+        apply(serde_json::json!({ "lastDocumentPath": "B.md" }));
+        assert_eq!(workspace_state(&connection), (Some("B.md".into()), true));
+        apply(serde_json::json!({}));
+        assert_eq!(workspace_state(&connection), (Some("B.md".into()), true));
+        apply(serde_json::json!({ "lastDocumentPath": null }));
+        assert_eq!(workspace_state(&connection), (None, true));
+        apply(serde_json::json!({ "typewriterEnabled": false }));
+        assert_eq!(workspace_state(&connection), (None, false));
+    }
+
+    #[test]
+    fn concurrent_workspace_state_patches_keep_each_other() {
+        let root = tempfile::tempdir().unwrap();
+        open_workspace(root.path()).unwrap();
+        for round in 0..20 {
+            let path = format!("{round}.md");
+            let enabled = round % 2 == 0;
+            let workers = [
+                patch(serde_json::json!({ "lastDocumentPath": path })),
+                patch(serde_json::json!({ "typewriterEnabled": enabled })),
+            ]
+            .map(|patch| {
+                let root = root.path().to_path_buf();
+                std::thread::spawn(move || patch_workspace_state(&open_workspace(&root)?, &patch))
+            });
+            for worker in workers {
+                worker.join().unwrap().unwrap();
+            }
+            let connection = open_workspace(root.path()).unwrap();
+            assert_eq!(workspace_state(&connection), (Some(path), enabled));
+        }
     }
 
     #[test]

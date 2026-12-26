@@ -23,11 +23,15 @@ export class InMemoryMetadataRepository implements MetadataRepository {
   async migrate(): Promise<void> {}
 
   async getWorkspaceState(workspaceId: WorkspaceId): Promise<WorkspaceState> {
-    return this.workspace.get(workspaceId) ?? { lastDocumentPath: null, typewriterEnabled: true }
+    return this.workspaceState(workspaceId)
   }
 
   async setWorkspaceState(workspaceId: WorkspaceId, patch: Partial<WorkspaceState>): Promise<void> {
-    this.workspace.set(workspaceId, { ...(await this.getWorkspaceState(workspaceId)), ...patch })
+    this.workspace.set(workspaceId, { ...this.workspaceState(workspaceId), ...patch })
+  }
+
+  private workspaceState(workspaceId: WorkspaceId): WorkspaceState {
+    return this.workspace.get(workspaceId) ?? { lastDocumentPath: null, typewriterEnabled: true }
   }
 
   async getDocumentState(
