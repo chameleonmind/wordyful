@@ -187,7 +187,8 @@ impl PersistenceError {
             Self::InvalidMarkdownPath { .. } | Self::InvalidTarget { .. } => ErrorCode::InvalidPath,
             Self::NotFound { .. } => ErrorCode::NotFound,
             Self::PermissionDenied { .. } => ErrorCode::PermissionDenied,
-            Self::ReadFailed { .. } | Self::WriteFailed { .. } => ErrorCode::WriteFailed,
+            Self::ReadFailed { .. } => ErrorCode::ReadFailed,
+            Self::WriteFailed { .. } => ErrorCode::WriteFailed,
             Self::ExternalConflict { .. } => ErrorCode::ExternalConflict,
         }
     }

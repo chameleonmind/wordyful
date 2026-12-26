@@ -107,6 +107,23 @@ fn accepts_uppercase_markdown_extension_and_rejects_other_targets() {
     ));
 }
 
+#[test]
+fn read_and_write_failures_have_their_own_codes() {
+    let path = PathBuf::from("Draft.md");
+    let read = PersistenceError::ReadFailed {
+        path: path.clone(),
+        source: io::Error::other("device error"),
+    };
+    assert_eq!(read.code(), ErrorCode::ReadFailed);
+    let write = PersistenceError::WriteFailed {
+        path,
+        checkpoint: WriteCheckpoint::AfterBytesWritten,
+        replaced: false,
+        source: io::Error::other("device error"),
+    };
+    assert_eq!(write.code(), ErrorCode::WriteFailed);
+}
+
 #[cfg(unix)]
 #[test]
 fn rejects_symlinked_markdown_targets() {

@@ -16,13 +16,14 @@ pub enum ErrorCode {
     PermissionDenied,
     UnsupportedContent,
     ExternalConflict,
+    ReadFailed,
     WriteFailed,
     DatabaseFailed,
     PlatformUnavailable,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Cancelled,
         Self::InvalidPath,
         Self::NotFound,
@@ -30,6 +31,7 @@ impl ErrorCode {
         Self::PermissionDenied,
         Self::UnsupportedContent,
         Self::ExternalConflict,
+        Self::ReadFailed,
         Self::WriteFailed,
         Self::DatabaseFailed,
         Self::PlatformUnavailable,
@@ -44,6 +46,7 @@ impl ErrorCode {
             Self::AlreadyExists => "An item with this name already exists.",
             Self::PermissionDenied => "Wordyful no longer has permission to access this item.",
             Self::ExternalConflict => "The document changed outside Wordyful.",
+            Self::ReadFailed => "The file or folder could not be read.",
             Self::DatabaseFailed => "Document metadata is temporarily unavailable.",
             Self::PlatformUnavailable => "This operation is unavailable on this system.",
             Self::Cancelled | Self::UnsupportedContent | Self::WriteFailed => {

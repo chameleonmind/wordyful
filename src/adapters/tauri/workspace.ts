@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 
 import type {
+  AppErrorCode,
   AtomicWriteRequest,
   ExternalSaveResult,
   FileSnapshot,
@@ -25,11 +26,15 @@ const snapshot = (value: WireSnapshot): FileSnapshot => ({
   bytes: value.bytes instanceof Uint8Array ? value.bytes : new Uint8Array(value.bytes),
 })
 
-async function command<T>(name: string, args?: Record<string, unknown>): Promise<T> {
+async function command<T>(
+  name: string,
+  args?: Record<string, unknown>,
+  fallback?: AppErrorCode,
+): Promise<T> {
   try {
     return await invoke<T>(name, args)
   } catch (error) {
-    throw normalizeAppError(error)
+    throw normalizeAppError(error, fallback)
   }
 }
 
@@ -47,11 +52,13 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
 
   async scan(workspaceId: WorkspaceId): Promise<TreeSnapshot> {
     await this.watchReady
-    return command('scan_workspace', { workspaceId })
+    return command('scan_workspace', { workspaceId }, 'READ_FAILED')
   }
 
   async readDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
-    return snapshot(await command<WireSnapshot>('read_document', { workspaceId, path }))
+    return snapshot(
+      await command<WireSnapshot>('read_document', { workspaceId, path }, 'READ_FAILED'),
+    )
   }
 
   async createDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
