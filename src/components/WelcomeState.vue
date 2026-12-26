@@ -32,8 +32,7 @@ const emit = defineEmits<{
             :disabled="!recent.available"
             @click="emit('open-workspace', recent.canonicalPath)"
           >
-            <span>{{ recent.displayName }}</span
-            ><small>{{ recent.canonicalPath }}</small>
+            <span>{{ recent.displayName }}</span><small>{{ recent.canonicalPath }}</small>
           </button>
           <button
             type="button"
