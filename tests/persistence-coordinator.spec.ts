@@ -107,6 +107,8 @@ describe('PersistenceCoordinator', () => {
     target.setMarkdown('# Revision one\n')
     target.coordinator.documentChanged(1)
     await vi.advanceTimersByTimeAsync(750)
+    // Content hashing is real asynchronous work that fake timers do not wait for.
+    await vi.waitFor(() => expect(gate.writes).toHaveLength(1))
     target.setMarkdown('# Revision two\n')
     target.coordinator.documentChanged(2)
     await vi.advanceTimersByTimeAsync(750)
@@ -115,7 +117,7 @@ describe('PersistenceCoordinator', () => {
     gate.release()
     await vi.runAllTimersAsync()
     await vi.waitFor(() => expect(gate.writes).toHaveLength(2))
-    expect(target.coordinator.snapshot.saveState).toBe('clean')
+    await vi.waitFor(() => expect(target.coordinator.snapshot.saveState).toBe('clean'))
     vi.useRealTimers()
   })
 

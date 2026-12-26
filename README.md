@@ -180,6 +180,17 @@ The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries 
 
 The browser suites run against in-memory adapters, so they do not measure the Tauri IPC or disk path. Check those in `pnpm dev:app`.
 
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push. It never rewrites files: lint and formatting problems fail the run.
+
+| Job              | Runner | Checks                                                                                     |
+| ---------------- | ------ | ------------------------------------------------------------------------------------------ |
+| Frontend         | Ubuntu | Typecheck, production bundle, oxlint, ESLint, Prettier, Vitest                             |
+| Browser tests    | macOS  | Playwright; the benchmark logs its timings but does not enforce its budgets; traces of failed tests are attached to the run                                 |
+| Rust             | macOS  | `cargo fmt --check`, Clippy with warnings as errors, `cargo test`                          |
+| Dependency audit | Ubuntu | `pnpm audit --prod` and `cargo audit` fail the run; `pnpm audit` with dev tools only reports |
+
 ## Documentation
 
 - [`PRODUCT.md`](PRODUCT.md): who it is for, design principles, and accessibility baseline
