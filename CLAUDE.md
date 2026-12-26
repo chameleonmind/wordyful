@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Wordyful is a local-first desktop Markdown editor: Vue 3 + TypeScript frontend inside a Tauri 2 (Rust) shell. It presents Markdown as styled prose without visible syntax while keeping ordinary `.md` files as the canonical, portable document format. See `PRODUCT.md` for product intent and `docs/` for the full approved specification (architecture, workspaces, persistence, editor contract, etc. — `docs/README.md` is the index and states doc precedence order).
 
+`docs/` is gitignored on purpose. Keep it up to date when a change affects it, but expect those edits to be missing from `git status`, diffs and PRs; don't investigate why.
+
 ## Commands
 
 ```sh
