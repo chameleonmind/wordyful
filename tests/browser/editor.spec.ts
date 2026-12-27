@@ -321,9 +321,10 @@ test('Backspace removes an empty paragraph', async ({ page }) => {
   await page.keyboard.press('Enter')
   await page.keyboard.press('Enter')
   await page.keyboard.type('Second paragraph')
-  await page.keyboard.press('Home')
   await expect(paragraphs).toHaveCount(3)
 
+  // Not the Home key: on macOS it scrolls instead of moving the caret once the page has scrolled.
+  await placeCaretAtStartOf(page, 'Second paragraph')
   await page.keyboard.press('Backspace')
 
   await expect(paragraphs).toHaveCount(2)
