@@ -65,10 +65,11 @@ jobs:
           path: test-results/
           if-no-files-found: ignore
 
-  # macOS because the save path and its tests have macOS-only parts.
+  # macOS because the save path and its tests have macOS-only parts. Intel because GitHub often had
+  # no arm64 machine free, which macos-latest asks for, and then cancels the job after 15 minutes.
   rust:
     name: Rust
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 30
     defaults:
       run:
