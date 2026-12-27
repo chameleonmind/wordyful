@@ -5,6 +5,7 @@ use crate::filesystem_safety::{
     AtomicWriteRequest as SafeWriteRequest, ContentHash, NoFaults, PendingWrite, WatchDecision,
     WriteFaultInjector,
 };
+use crate::metadata::WorkspaceDatabase;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,6 +33,7 @@ struct WorkspaceSession {
     watcher: Option<RecommendedWatcher>,
     generation: Arc<AtomicU64>,
     self_writes: Arc<SelfWrites>,
+    database: Arc<WorkspaceDatabase>,
 }
 
 /// This window's last save to each document, kept until its watcher next looks at that file.
@@ -127,13 +129,14 @@ impl WorkspaceManager {
                 watcher: None,
                 generation: Arc::new(AtomicU64::new(1)),
                 self_writes: Arc::default(),
+                database: Arc::new(WorkspaceDatabase::new(root)),
             },
         );
         Ok(id)
     }
 
-    /// Ends the window's session and stops its watcher, because the window closed or the page
-    /// that knew the session's ID is gone.
+    /// Ends the window's session, stops its watcher and closes its metadata database, because
+    /// the window closed or the page that knew the session's ID is gone.
     pub(crate) fn release_window(&self, window_label: &str) {
         let Ok(mut sessions) = self.sessions() else {
             return;
@@ -143,7 +146,14 @@ impl WorkspaceManager {
             .collect();
         // Stopping a watcher can wait on its thread, so that happens without the lock.
         drop(sessions);
+        let databases: Vec<_> = released
+            .iter()
+            .map(|(_, session)| Arc::clone(&session.database))
+            .collect();
         drop(released);
+        // Closing a database copies its WAL into it, which must not hold up the main thread.
+        // If the app exits first, the WAL stays and is read when the folder is next opened.
+        tauri::async_runtime::spawn_blocking(move || drop(databases));
     }
 
     /// Looks up a session and copies what a command needs out of it.
@@ -164,6 +174,10 @@ impl WorkspaceManager {
 
     pub fn root(&self, workspace_id: &str) -> Result<PathBuf, AppError> {
         self.with_session(workspace_id, |session| session.root.clone())
+    }
+
+    pub(crate) fn database(&self, workspace_id: &str) -> Result<Arc<WorkspaceDatabase>, AppError> {
+        self.with_session(workspace_id, |session| Arc::clone(&session.database))
     }
 
     /// The session's root, and the record of its window's saves, which every command that
@@ -2000,6 +2014,27 @@ mod tests {
         // The window's next page starts over, and may open another folder.
         let reopened = manager.register("main", Path::new("/notes")).unwrap();
         assert_ne!(reopened, closed);
+    }
+
+    #[test]
+    fn releasing_a_window_closes_its_metadata_database() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::default();
+        let id = manager.register("main", root.path()).unwrap();
+        let database = manager.database(&id).unwrap();
+        database.with_connection(|_| Ok(())).unwrap();
+        drop(database);
+        // SQLite removes the WAL when the last connection to a database closes.
+        let wal = root.path().join(".wordyful/workspace.db-wal");
+        assert!(wal.exists(), "the session keeps its connection");
+
+        manager.release_window("main");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wal.exists() {
+            assert!(Instant::now() < deadline, "the database is still open");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn change(path: PathBuf) -> notify::Event {

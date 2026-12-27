@@ -3,6 +3,8 @@ use crate::error::{AppError, ErrorCode};
 use crate::workspace::WorkspaceManager;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+#[cfg(unix)]
+use rusqlite::{FileControl, DEFAULT_NAME};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::HashMap,
@@ -122,13 +124,14 @@ pub struct RecentWorkspaceDto {
     pub available: bool,
 }
 
+/// Opens the workspace's metadata database, so that a problem with it is reported when the
+/// folder opens. Commands open it themselves if this has not, or failed.
 #[tauri::command]
 pub async fn migrate_metadata(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
 ) -> Result<(), AppError> {
-    let root = manager.root(&workspace_id)?;
-    blocking(move || migrate_workspace(&root)).await
+    with_workspace_db(&manager, &workspace_id, |_| Ok(())).await
 }
 
 #[tauri::command]
@@ -413,12 +416,62 @@ where
     T: Send + 'static,
     F: FnOnce(&mut Connection) -> Result<T, AppError> + Send + 'static,
 {
-    let root = manager.root(workspace_id)?;
-    blocking(move || {
-        let mut connection = open_workspace(&root)?;
-        operation(&mut connection)
-    })
-    .await
+    let database = manager.database(workspace_id)?;
+    blocking(move || database.with_connection(operation)).await
+}
+
+/// A session's metadata database. It is opened, and migrated, when it is first needed, and
+/// its connection is then kept for the session's later commands, which take turns with it.
+pub(crate) struct WorkspaceDatabase {
+    root: PathBuf,
+    connection: Mutex<Option<Connection>>,
+}
+
+impl WorkspaceDatabase {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            connection: Mutex::new(None),
+        }
+    }
+
+    /// Runs `operation` on the kept connection, or on a new one if there is none to reuse.
+    ///
+    /// Only a connection that just worked is kept. After any failure the next command opens
+    /// the database again, which is what finds a corrupt one and sets it aside.
+    pub(crate) fn with_connection<T>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let mut kept = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let reusable = kept.take().filter(|connection| !has_moved(connection));
+        let mut connection = match reusable {
+            Some(connection) => connection,
+            None => open_workspace(&self.root)?,
+        };
+        let result = operation(&mut connection)?;
+        *kept = Some(connection);
+        Ok(result)
+    }
+}
+
+/// Whether the file `connection` has open is no longer the one at its path: `.wordyful` was
+/// deleted, or another window set the database aside. Writes would still succeed, but into a
+/// file nothing will read again, and a recovery draft among them would be lost.
+#[cfg(unix)]
+fn has_moved(connection: &Connection) -> bool {
+    let mut moved = 0;
+    let checked = connection.file_control(DEFAULT_NAME, FileControl::HasMoved(&mut moved));
+    checked.is_err() || moved != 0
+}
+
+/// Windows does not let a file be deleted or renamed while SQLite has it open.
+#[cfg(not(unix))]
+fn has_moved(_connection: &Connection) -> bool {
+    false
 }
 
 /// Begins a transaction that takes the write lock up front. A deferred transaction that
@@ -432,8 +485,8 @@ fn immediate(connection: &mut Connection) -> Result<Transaction<'_>, AppError> {
 
 type MigrationLocks = Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>;
 
-/// One lock per workspace root. Commands run concurrently, and two first-time migrations of
-/// one folder must not both decide that its database is corrupt and set it aside.
+/// One lock per workspace root. Windows of one folder each open its database, and two that do
+/// so at once must not both decide that it is corrupt and set it aside.
 fn migration_lock(root: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<MigrationLocks> = OnceLock::new();
     let mut locks = LOCKS
@@ -443,7 +496,8 @@ fn migration_lock(root: &Path) -> Arc<Mutex<()>> {
     Arc::clone(locks.entry(root.to_path_buf()).or_default())
 }
 
-fn migrate_workspace(root: &Path) -> Result<(), AppError> {
+/// Opens the metadata database of the workspace at `root`, creating or migrating it first.
+fn open_workspace(root: &Path) -> Result<Connection, AppError> {
     let lock = migration_lock(root);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let metadata_directory = root.join(".wordyful");
@@ -455,8 +509,8 @@ fn migrate_workspace(root: &Path) -> Result<(), AppError> {
         .detail(error.to_string())
     })?;
     let database = metadata_directory.join("workspace.db");
-    match migrate_database(&database, WORKSPACE_SCHEMA) {
-        Ok(()) => Ok(()),
+    match open_database(&database, WORKSPACE_SCHEMA) {
+        Ok(connection) => Ok(connection),
         // Only a database SQLite read and found corrupt is set aside and rebuilt. A newer
         // schema is kept as it is. Any other failure, such as a busy or locked database, a
         // full disk, or an I/O or permission error, says nothing about the file, which may
@@ -470,7 +524,7 @@ fn migrate_workspace(root: &Path) -> Result<(), AppError> {
                 AppError::new(ErrorCode::DatabaseFailed, "Metadata migration failed.")
                     .detail(format!("{first_error}; preserve failed: {rename_error}"))
             })?;
-            Ok(migrate_database(&database, WORKSPACE_SCHEMA)?)
+            Ok(open_database(&database, WORKSPACE_SCHEMA)?)
         }
         Err(error) => Err(error.into()),
     }
@@ -509,7 +563,7 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Why a metadata database could not be migrated.
+/// Why a metadata database could not be opened and migrated.
 #[derive(Debug)]
 enum MigrationError {
     /// A newer Wordyful created the database. It must be left intact.
@@ -544,9 +598,12 @@ impl From<MigrationError> for AppError {
     }
 }
 
-fn migrate_database(path: &Path, schema: &str) -> Result<(), MigrationError> {
+/// Opens the database at `path` and brings its schema up to date in one transaction.
+fn open_database(path: &Path, schema: &str) -> Result<Connection, MigrationError> {
     let mut connection = Connection::open(path)?;
-    connection.execute_batch(CONNECTION_PRAGMAS)?;
+    connection.execute_batch(
+        "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;",
+    )?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(schema)?;
     let version: Option<i64> =
@@ -563,14 +620,6 @@ fn migrate_database(path: &Path, schema: &str) -> Result<(), MigrationError> {
         )?;
     }
     transaction.commit()?;
-    Ok(())
-}
-
-fn open_workspace(root: &Path) -> Result<Connection, AppError> {
-    migrate_workspace(root)?;
-    let connection =
-        Connection::open(root.join(".wordyful/workspace.db")).map_err(database_error)?;
-    configure(&connection)?;
     Ok(connection)
 }
 
@@ -589,20 +638,7 @@ fn open_global(app: &AppHandle) -> Result<Connection, AppError> {
         )
         .detail(error.to_string())
     })?;
-    let path = directory.join("app.db");
-    migrate_database(&path, GLOBAL_SCHEMA)?;
-    let connection = Connection::open(path).map_err(database_error)?;
-    configure(&connection)?;
-    Ok(connection)
-}
-
-const CONNECTION_PRAGMAS: &str =
-    "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;";
-
-fn configure(connection: &Connection) -> Result<(), AppError> {
-    connection
-        .execute_batch(CONNECTION_PRAGMAS)
-        .map_err(database_error)
+    Ok(open_database(&directory.join("app.db"), GLOBAL_SCHEMA)?)
 }
 
 fn read_workspace_state(connection: &Connection) -> Result<WorkspaceStateDto, AppError> {
@@ -780,7 +816,6 @@ mod tests {
     #[test]
     fn migration_creates_the_approved_schema_and_pragmas() {
         let root = tempfile::tempdir().unwrap();
-        migrate_workspace(root.path()).unwrap();
         let connection = open_workspace(root.path()).unwrap();
         for table in [
             "schema_migrations",
@@ -845,6 +880,134 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().contains(".invalid-")));
+    }
+
+    /// Marks the connection itself: SQLite drops a temporary table when it closes.
+    fn mark(connection: &mut Connection) -> Result<(), AppError> {
+        connection
+            .execute_batch("CREATE TEMP TABLE mark(value)")
+            .map_err(database_error)
+    }
+
+    fn is_marked(connection: &mut Connection) -> Result<bool, AppError> {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = 'mark'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count == 1)
+            .map_err(database_error)
+    }
+
+    #[test]
+    fn a_session_migrates_once_and_keeps_its_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let database = WorkspaceDatabase::new(root.path());
+        assert!(
+            !root.path().join(".wordyful").exists(),
+            "nothing is created before metadata is needed"
+        );
+        database.with_connection(mark).unwrap();
+        database
+            .with_connection(|connection| {
+                connection
+                    .execute("DELETE FROM schema_migrations", [])
+                    .map_err(database_error)
+            })
+            .unwrap();
+
+        assert!(database.with_connection(is_marked).unwrap());
+        let migrations: i64 = database
+            .with_connection(|connection| {
+                connection
+                    .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(database_error)
+            })
+            .unwrap();
+        assert_eq!(migrations, 0, "a later command does not migrate again");
+    }
+
+    #[test]
+    fn a_failed_command_makes_the_next_one_open_the_database_again() {
+        let root = tempfile::tempdir().unwrap();
+        let database = WorkspaceDatabase::new(root.path());
+        database.with_connection(mark).unwrap();
+
+        let failed = database
+            .with_connection(|_| Err::<(), _>(AppError::from_code(ErrorCode::DatabaseFailed)));
+
+        assert_eq!(failed.unwrap_err().code, ErrorCode::DatabaseFailed);
+        assert!(!database.with_connection(is_marked).unwrap());
+    }
+
+    #[test]
+    fn a_database_that_could_not_be_opened_is_tried_again() {
+        let root = tempfile::tempdir().unwrap();
+        let database = WorkspaceDatabase::new(root.path());
+        let blocker = root.path().join(".wordyful");
+        fs::write(&blocker, "in the way").unwrap();
+        assert_eq!(
+            database.with_connection(mark).unwrap_err().code,
+            ErrorCode::DatabaseFailed
+        );
+
+        fs::remove_file(&blocker).unwrap();
+
+        database.with_connection(mark).unwrap();
+    }
+
+    // Windows does not let the files be deleted or renamed while they are open.
+    #[cfg(unix)]
+    #[test]
+    fn metadata_deleted_during_a_session_is_created_again() {
+        let root = tempfile::tempdir().unwrap();
+        let database = WorkspaceDatabase::new(root.path());
+        database
+            .with_connection(|connection| upsert_document(connection, &document("Old.md")))
+            .unwrap();
+
+        fs::remove_dir_all(root.path().join(".wordyful")).unwrap();
+        database
+            .with_connection(|connection| upsert_document(connection, &document("New.md")))
+            .unwrap();
+
+        // Read through another connection, as the next session will.
+        let connection = open_workspace(root.path()).unwrap();
+        assert_eq!(document_paths(&connection), ["New.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_follows_a_database_another_window_set_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".wordyful/workspace.db");
+        // An earlier session closed, so the header is read from the database file, not the WAL.
+        drop(open_workspace(root.path()).unwrap());
+        let windows = [(); 2].map(|()| WorkspaceDatabase::new(root.path()));
+        windows[0]
+            .with_connection(|connection| upsert_document(connection, &document("Old.md")))
+            .unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[..16].copy_from_slice(b"not a database!!");
+        fs::write(&path, &bytes).unwrap();
+
+        // The second window opens the database, finds it corrupt and starts a new one.
+        windows[1]
+            .with_connection(|connection| upsert_document(connection, &document("Second.md")))
+            .unwrap();
+        windows[0]
+            .with_connection(|connection| upsert_document(connection, &document("First.md")))
+            .unwrap();
+
+        for window in &windows {
+            let paths = window.with_connection(|connection| Ok(document_paths(connection)));
+            assert_eq!(paths.unwrap(), ["First.md", "Second.md"]);
+        }
+        let connection = open_workspace(root.path()).unwrap();
+        assert_eq!(document_paths(&connection), ["First.md", "Second.md"]);
     }
 
     fn patch(json: serde_json::Value) -> WorkspaceStatePatchDto {
@@ -934,8 +1097,7 @@ mod tests {
     fn only_a_folder_in_the_recent_list_can_be_reopened() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("app.db");
-        migrate_database(&database, GLOBAL_SCHEMA).unwrap();
-        let mut connection = Connection::open(database).unwrap();
+        let mut connection = open_database(&database, GLOBAL_SCHEMA).unwrap();
         let refused = |connection: &Connection, path: &str| {
             find_recent(connection, path).unwrap_err().code == ErrorCode::InvalidPath
         };
@@ -971,7 +1133,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join(".wordyful")).unwrap();
         fs::write(root.path().join(".wordyful/workspace.db"), b"not sqlite").unwrap();
-        migrate_workspace(root.path()).unwrap();
+        open_workspace(root.path()).unwrap();
         let preserved = fs::read_dir(root.path().join(".wordyful"))
             .unwrap()
             .filter_map(Result::ok)
@@ -990,6 +1152,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let metadata_directory = root.path().join(".wordyful");
         let database = metadata_directory.join("workspace.db");
+        // An earlier session closed, which put the schema in the database file. Until then the
+        // WAL has a good copy of the header, and SQLite never reads the damaged one.
+        drop(open_workspace(root.path()).unwrap());
         // A connection that stays open keeps its draft in the WAL, as a crash or another
         // command would, and stops SQLite folding the WAL back into the database file.
         let holder = open_workspace(root.path()).unwrap();
@@ -1007,7 +1172,7 @@ mod tests {
         bytes[..16].copy_from_slice(b"not a database!!");
         fs::write(&database, &bytes).unwrap();
 
-        migrate_workspace(root.path()).unwrap();
+        open_workspace(root.path()).unwrap();
 
         let mut set_aside: Vec<String> = fs::read_dir(&metadata_directory)
             .unwrap()
@@ -1123,7 +1288,7 @@ mod tests {
             return; // File permissions do not bind this user, as for root.
         }
 
-        let error = migrate_workspace(root.path()).unwrap_err();
+        let error = open_workspace(root.path()).unwrap_err();
 
         assert_eq!(error.code, ErrorCode::DatabaseFailed);
         assert!(!fs::read_dir(root.path().join(".wordyful"))
@@ -1152,7 +1317,7 @@ mod tests {
         // Holds the write lock past the busy timeout, as a slow write on a slow disk would.
         let transaction = immediate(&mut holder).unwrap();
 
-        let error = migrate_workspace(root.path()).unwrap_err();
+        let error = open_workspace(root.path()).unwrap_err();
         transaction.commit().unwrap();
 
         assert_eq!(error.code, ErrorCode::DatabaseFailed);
@@ -1184,7 +1349,7 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        let error = migrate_workspace(root.path()).unwrap_err();
+        let error = open_workspace(root.path()).unwrap_err();
         assert_eq!(error.code, ErrorCode::DatabaseFailed);
         assert!(error.message.contains("newer Wordyful version"));
         assert!(!fs::read_dir(&metadata_directory)
