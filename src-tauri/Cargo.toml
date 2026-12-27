@@ -31,3 +31,6 @@ trash = "5"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+# Mock app that tests send IPC requests to.
+tauri = { version = "2", features = ["test"] }

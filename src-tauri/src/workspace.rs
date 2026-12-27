@@ -5,6 +5,7 @@ use crate::filesystem_safety::{
     AtomicWriteRequest as SafeWriteRequest, ContentHash, NoFaults, PendingWrite, WatchDecision,
     WriteFaultInjector,
 };
+use crate::frame;
 use crate::metadata::WorkspaceDatabase;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,10 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter, Manager, State, Window};
+use tauri::{
+    ipc::{Request, Response},
+    AppHandle, Emitter, Manager, State, Window,
+};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -106,7 +110,7 @@ impl WorkspaceManager {
     ///
     /// Registering the same folder again keeps the session, so commands already running under
     /// its ID stay valid and its watcher keeps reporting.
-    fn register(&self, window_label: &str, root: &Path) -> Result<String, AppError> {
+    pub(crate) fn register(&self, window_label: &str, root: &Path) -> Result<String, AppError> {
         let mut sessions = self.sessions()?;
         if let Some((id, existing)) = sessions
             .iter()
@@ -232,20 +236,30 @@ pub struct TreeSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct FileSnapshot {
     pub path: String,
+    /// Follows the JSON in the command's `frame`.
+    #[serde(skip)]
     pub bytes: Vec<u8>,
     pub modified_ns: String,
     pub size_bytes: u64,
     pub content_hash: String,
 }
 
+/// Describes a save. The bytes to write follow it in the command's `frame`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AtomicWriteDto {
     pub workspace_id: String,
     pub path: String,
-    pub bytes: Vec<u8>,
     pub expected_hash: String,
     pub revision: u64,
+}
+
+/// Describes a copy to save. The bytes to write follow it in the command's `frame`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveCopyDto {
+    pub workspace_id: String,
+    pub suggested_name: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -394,11 +408,12 @@ pub async fn read_document(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
-) -> Result<FileSnapshot, AppError> {
+) -> Result<Response, AppError> {
     let (root, self_writes) = manager.root_and_self_writes(&workspace_id)?;
     blocking(move || {
         let absolute = resolve_existing(&root, &path, true)?;
-        snapshot(&path, &absolute, &self_writes)
+        let snapshot = snapshot(&path, &absolute, &self_writes)?;
+        frame::encode(&snapshot, &snapshot.bytes)
     })
     .await
 }
@@ -408,7 +423,7 @@ pub async fn create_document(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
-) -> Result<FileSnapshot, AppError> {
+) -> Result<Response, AppError> {
     if !is_markdown(Path::new(&path)) {
         return Err(AppError::new(
             ErrorCode::InvalidPath,
@@ -430,7 +445,8 @@ pub async fn create_document(
         };
         file.sync_all()
             .map_err(|error| io_error(error, &path, ErrorCode::WriteFailed))?;
-        snapshot(&path, &absolute, &self_writes)
+        let snapshot = snapshot(&path, &absolute, &self_writes)?;
+        frame::encode(&snapshot, &snapshot.bytes)
     })
     .await
 }
@@ -513,10 +529,15 @@ pub async fn open_in_default_editor(
 #[tauri::command]
 pub async fn atomic_write(
     manager: State<'_, WorkspaceManager>,
-    request: AtomicWriteDto,
-) -> Result<FileSnapshot, AppError> {
+    request: Request<'_>,
+) -> Result<Response, AppError> {
+    let (request, bytes) = frame::decode::<AtomicWriteDto>(&request)?;
     let (root, self_writes) = manager.root_and_self_writes(&request.workspace_id)?;
-    blocking(move || replace_document(&root, &request, &self_writes, &mut NoFaults)).await
+    blocking(move || {
+        let snapshot = replace_document(&root, &request, &bytes, &self_writes, &mut NoFaults)?;
+        frame::encode(&snapshot, &snapshot.bytes)
+    })
+    .await
 }
 
 /// Asks the user where to save a copy and writes it there. Fails with `CANCELLED` if they
@@ -528,10 +549,13 @@ pub async fn atomic_write(
 pub async fn save_copy(
     window: Window,
     manager: State<'_, WorkspaceManager>,
-    workspace_id: String,
-    suggested_name: String,
-    bytes: Vec<u8>,
-) -> Result<ExternalSaveResult, AppError> {
+    request: Request<'_>,
+) -> Result<Response, AppError> {
+    let (request, bytes) = frame::decode::<SaveCopyDto>(&request)?;
+    let SaveCopyDto {
+        workspace_id,
+        suggested_name,
+    } = request;
     let (root, self_writes) = manager.root_and_self_writes(&workspace_id)?;
     validate_suggested_name(&suggested_name)?;
     let dialog = window
@@ -543,7 +567,9 @@ pub async fn save_copy(
         .add_filter("Markdown", &["md"]);
     blocking(move || {
         let destination = chosen_path(dialog.blocking_save_file())?;
-        write_copy(&root, &self_writes, &destination, &bytes, || {})
+        let saved = write_copy(&root, &self_writes, &destination, &bytes, || {})?;
+        let written = saved.snapshot.as_ref();
+        frame::encode(&saved, written.map_or(&[], |snapshot| &snapshot.bytes))
     })
     .await
 }
@@ -600,10 +626,11 @@ fn own_namespace() -> RwLockWriteGuard<'static, ()> {
     NAMESPACE.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Replaces a document's bytes if they still hash to `request.expected_hash`.
+/// Replaces a document's content with `bytes` if it still hashes to `request.expected_hash`.
 fn replace_document(
     root: &Path,
     request: &AtomicWriteDto,
+    bytes: &[u8],
     self_writes: &SelfWrites,
     injector: &mut impl WriteFaultInjector,
 ) -> Result<FileSnapshot, AppError> {
@@ -620,7 +647,7 @@ fn replace_document(
         SafeWriteRequest {
             path: &absolute,
             expected_hash: current.hash,
-            bytes: &request.bytes,
+            bytes,
             revision: request.revision,
         },
         injector,
@@ -1686,7 +1713,6 @@ mod tests {
         let request = AtomicWriteDto {
             workspace_id: "workspace".into(),
             path: "A.md".into(),
-            bytes: b"saved A".to_vec(),
             expected_hash: crate::filesystem_safety::sha256(b"old A").to_string(),
             revision: 1,
         };
@@ -1705,7 +1731,14 @@ mod tests {
             Ok(())
         };
 
-        replace_document(&root, &request, &SelfWrites::default(), &mut injector).unwrap();
+        replace_document(
+            &root,
+            &request,
+            b"saved A",
+            &SelfWrites::default(),
+            &mut injector,
+        )
+        .unwrap();
         mover.unwrap().join().unwrap().unwrap();
 
         assert_eq!(fs::read(root.join("B.md")).unwrap(), b"saved A");
@@ -1720,7 +1753,6 @@ mod tests {
         let request = AtomicWriteDto {
             workspace_id: "workspace".into(),
             path: "A.md".into(),
-            bytes: b"this window".to_vec(),
             expected_hash: crate::filesystem_safety::sha256(b"base").to_string(),
             revision: 1,
         };
@@ -1733,8 +1765,14 @@ mod tests {
             Ok(())
         };
 
-        let saved =
-            replace_document(&root, &request, &SelfWrites::default(), &mut injector).unwrap();
+        let saved = replace_document(
+            &root,
+            &request,
+            b"this window",
+            &SelfWrites::default(),
+            &mut injector,
+        )
+        .unwrap();
 
         assert_eq!(saved.bytes, b"this window");
         assert_eq!(
@@ -1758,11 +1796,16 @@ mod tests {
                 let request = AtomicWriteDto {
                     workspace_id: "workspace".into(),
                     path: "Copy.md".into(),
-                    bytes: b"other window".to_vec(),
                     expected_hash: sha256(b"").to_string(),
                     revision: 1,
                 };
-                replace_document(&root, &request, &SelfWrites::default(), &mut NoFaults)
+                replace_document(
+                    &root,
+                    &request,
+                    b"other window",
+                    &SelfWrites::default(),
+                    &mut NoFaults,
+                )
             }));
             thread::sleep(Duration::from_millis(200));
         };
@@ -1800,11 +1843,16 @@ mod tests {
                 let request = AtomicWriteDto {
                     workspace_id: "workspace".into(),
                     path: "Moved.md".into(),
-                    bytes: b"other window".to_vec(),
                     expected_hash: sha256(b"").to_string(),
                     revision: 1,
                 };
-                replace_document(&root, &request, &SelfWrites::default(), &mut NoFaults)
+                replace_document(
+                    &root,
+                    &request,
+                    b"other window",
+                    &SelfWrites::default(),
+                    &mut NoFaults,
+                )
             }));
             thread::sleep(Duration::from_millis(200));
         };
@@ -2088,11 +2136,10 @@ mod tests {
         let request = AtomicWriteDto {
             workspace_id: "workspace".into(),
             path: path.into(),
-            bytes: bytes.to_vec(),
             expected_hash: sha256(base).to_string(),
             revision: 1,
         };
-        replace_document(root, &request, self_writes, &mut NoFaults)
+        replace_document(root, &request, bytes, self_writes, &mut NoFaults)
     }
 
     /// The paths of the content events in `emitted`.

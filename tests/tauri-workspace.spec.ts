@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { decodeFrame, encodeFrame } from '../src/adapters/tauri/frame'
 import { TauriWorkspaceFilesystem } from '../src/adapters/tauri/workspace'
 
 import type { TreeSnapshot, WatchStatus } from '../src/domain/contracts'
@@ -31,6 +32,14 @@ function recorder({ watchFails = false } = {}) {
     throw new Error(`Unexpected command ${name}`)
   })
   return { order, onStatus }
+}
+
+const noBytes = new Uint8Array()
+
+/** What the only call to `invoke`, which must be for `command`, sent as its raw body. */
+function sentFrame(command: string) {
+  expect(invoke).toHaveBeenCalledExactlyOnceWith(command, expect.any(Uint8Array))
+  return decodeFrame((invoke.mock.calls[0]![1] as Uint8Array<ArrayBuffer>).buffer)
 }
 
 beforeEach(() => {
@@ -132,18 +141,51 @@ describe('TauriWorkspaceFilesystem watch', () => {
   })
 })
 
+describe('TauriWorkspaceFilesystem documents', () => {
+  const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x00, 0xff])
+  const described = { path: 'Növel.md', modifiedNs: '1', sizeBytes: 5, contentHash: 'hash' }
+
+  it('reads and creates documents from raw bytes', async () => {
+    invoke.mockResolvedValueOnce(encodeFrame(described, bytes).buffer)
+    invoke.mockResolvedValueOnce(encodeFrame({ ...described, sizeBytes: 0 }, noBytes).buffer)
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.readDocument('workspace', 'Növel.md')).resolves.toEqual({
+      ...described,
+      bytes,
+    })
+    await expect(filesystem.createDocument('workspace', 'Növel.md')).resolves.toEqual({
+      ...described,
+      sizeBytes: 0,
+      bytes: noBytes,
+    })
+  })
+
+  it('saves raw bytes, with everything else in the metadata', async () => {
+    invoke.mockResolvedValue(encodeFrame(described, bytes).buffer)
+    const filesystem = new TauriWorkspaceFilesystem()
+    const target = { workspaceId: 'workspace', path: 'Növel.md', expectedHash: 'base', revision: 3 }
+
+    await expect(filesystem.atomicWrite({ ...target, bytes })).resolves.toEqual({
+      ...described,
+      bytes,
+    })
+
+    expect(sentFrame('atomic_write')).toEqual({ metadata: target, bytes })
+  })
+})
+
 describe('TauriWorkspaceFilesystem saveCopy', () => {
   const bytes = new Uint8Array([104, 105])
 
   it('sends Rust a suggested name, never a path, and returns the copy it wrote', async () => {
     const saved = {
       path: 'Draft copy.md',
-      bytes: [104, 105],
       modifiedNs: '1',
       sizeBytes: 2,
       contentHash: 'hash',
     }
-    invoke.mockResolvedValue({ kind: 'workspace', snapshot: saved })
+    invoke.mockResolvedValue(encodeFrame({ kind: 'workspace', snapshot: saved }, bytes).buffer)
     const filesystem = new TauriWorkspaceFilesystem()
 
     await expect(filesystem.saveCopy('workspace', bytes, 'Draft copy.md')).resolves.toEqual({
@@ -151,11 +193,18 @@ describe('TauriWorkspaceFilesystem saveCopy', () => {
       snapshot: { ...saved, bytes },
     })
 
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('save_copy', {
-      workspaceId: 'workspace',
-      suggestedName: 'Draft copy.md',
-      bytes: [104, 105],
+    expect(sentFrame('save_copy')).toEqual({
+      metadata: { workspaceId: 'workspace', suggestedName: 'Draft copy.md' },
+      bytes,
     })
+  })
+
+  it('returns only where a copy outside the workspace went', async () => {
+    const saved = { kind: 'external', displayPath: '/elsewhere/Draft copy.md' }
+    invoke.mockResolvedValue(encodeFrame(saved, noBytes).buffer)
+    const filesystem = new TauriWorkspaceFilesystem()
+
+    await expect(filesystem.saveCopy('workspace', bytes, 'Draft copy.md')).resolves.toEqual(saved)
   })
 
   it('returns null when the save dialog is dismissed', async () => {
