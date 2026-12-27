@@ -1,0 +1,9 @@
+# Read by `cargo audit` when it runs in src-tauri, as CI does.
+
+[advisories]
+ignore = [
+  # zbus: a message with an unknown header field cuts a program off from D-Bus. Only Linux builds
+  # contain zbus, through tauri-plugin-opener, which does not accept the fixed 6.9 yet (2.7.3).
+  # Remove this once it does, and before shipping a Linux build.
+  "RUSTSEC-2026-0724",
+]
