@@ -423,7 +423,7 @@ fn find_recent(connection: &Connection, path: &str) -> Result<(), AppError> {
         .ok_or_else(|| {
             AppError::new(
                 ErrorCode::InvalidPath,
-                "This folder is no longer in the recent list. Open a new window to choose it again.",
+                "This workspace is no longer in the recent list. Open a new window to choose it again.",
             )
             .path(path)
         })

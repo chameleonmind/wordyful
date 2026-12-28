@@ -15,13 +15,14 @@ const emit = defineEmits<{
       <span class="welcome-mark" aria-hidden="true">S</span>
       <h1 id="welcome-title">Your words, in your folder.</h1>
       <p>
-        Open a writing folder to edit its Markdown documents without giving up ownership of them.
+        A workspace is a folder on your computer. Open one to edit its Markdown documents without
+        giving up ownership of them.
       </p>
       <button class="welcome-action" type="button" @click="emit('open-workspace')">
-        Open Folder
+        Open Workspace
       </button>
       <div v-if="recentWorkspaces.length" class="recent-workspaces">
-        <h2>Recent folders</h2>
+        <h2>Recent workspaces</h2>
         <div
           v-for="recent in recentWorkspaces"
           :key="recent.canonicalPath"

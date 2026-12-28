@@ -25,7 +25,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 
 ## What it does today
 
-- **Folder workspaces.** Open a folder (or a recent one) and browse its `.md` files in an overlay navigator. You can create, rename, move, and trash documents and folders. One workspace per window.
+- **Workspaces.** Open any folder as a workspace (or pick a recent one) and browse its `.md` files in an overlay navigator. You can create, rename, move, and trash documents and folders. One workspace per window.
 - **Prose-first editing.** A custom Milkdown/ProseMirror editor with no block handles, slash menus, or visible Markdown punctuation.
 - **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why and offers to open the file in your default editor, so Wordyful never rewrites syntax it does not understand.
 - **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, or the window closes. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten. On macOS, a file keeps its Finder tags, other extended attributes, access control list, creation date and hidden flag.
@@ -174,7 +174,7 @@ Key invariants (full list with requirement IDs in [`docs/04-system-architecture.
 
 | Data                       | Location                                                                                          |
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
-| Your documents             | The `.md` files in the folder you opened                                                          |
+| Your documents             | The `.md` files in the workspace you opened                                                       |
 | Per-workspace metadata     | `<workspace>/.wordyful/workspace.db`: workspace settings, cursor, scroll, word counts, recovery drafts. Safe to delete. |
 | Recent workspaces          | `app.db` in the app data directory (macOS: `~/Library/Application Support/com.protolith-labs.wordyful/`) |
 
@@ -194,7 +194,7 @@ The browser suites run against in-memory adapters, so they do not measure the Ta
 `pnpm bench:desktop` builds the app in release mode, opens it on a temporary folder, and opens, edits and autosaves the 100,000-word document 21 times. It prints the median and p95 of each step and fails if one is over its budget. The run takes about a minute, and the first one also compiles every Rust dependency in release mode.
 
 - Leave its window visible and focused until it closes. macOS stops drawing a covered window, and losing focus makes the app save early. The benchmark stops with an error if either one affects a measurement.
-- It does not touch your own workspaces or the list of recent folders.
+- It does not touch your own workspaces or the list of recent ones.
 - Neither CI nor the pre-push hook runs it. Run it after changing the save path, the IPC or the editor's serialization.
 - `src-tauri/benches/save_path.rs` starts the app, and `save_path.js` next to it clicks and types in it. WebDriver, the usual tool for that, does not work with Tauri apps on macOS.
 

@@ -154,13 +154,13 @@ test('the settings are there in an empty workspace, but not on the welcome scree
   page,
 }) => {
   await startWithoutDocuments(page)
-  const openFolder = page.getByRole('button', { name: 'Open Folder' })
-  await expect(openFolder).toBeVisible()
+  const openWorkspace = page.getByRole('button', { name: 'Open Workspace', exact: true })
+  await expect(openWorkspace).toBeVisible()
   await expect(settingsButton(page)).toHaveCount(0)
   await page.keyboard.press('Meta+,')
 
-  await openFolder.click()
-  await expect(page.getByRole('heading', { name: 'This folder is ready.' })).toBeVisible()
+  await openWorkspace.click()
+  await expect(page.getByRole('heading', { name: 'This workspace is ready.' })).toBeVisible()
   await expect(drawer(page)).toHaveCount(0)
   await page.keyboard.press('Meta+,')
   await expect(typewriterSwitch(page)).toBeChecked()
@@ -191,7 +191,7 @@ test('after the open document was moved to Trash, closing the drawer does not fo
   await page.getByRole('button', { name: 'File management options' }).click()
   await page.getByRole('menuitem', { name: 'Move to Trash' }).click()
   await page.getByRole('button', { name: 'Move to Trash' }).click()
-  await expect(page.getByRole('heading', { name: 'This folder is ready.' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'This workspace is ready.' })).toBeVisible()
 
   await page.keyboard.press('Meta+,')
   await page.keyboard.press('Escape')
