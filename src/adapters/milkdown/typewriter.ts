@@ -5,6 +5,11 @@ import type { EditorView } from '@milkdown/kit/prose/view'
 
 export const TYPEWRITER_TARGET_RATIO = 0.42
 export const TYPEWRITER_TOLERANCE_PX = 2
+/**
+ * With the mode off, how many lines of body text have to fit below the caret: three free ones, and
+ * the space between the letters and the end of their own line, which the caret does not reach.
+ */
+const LINES_BELOW_CARET = 3.25
 
 export function calculateTypewriterTarget(viewportTop: number, viewportHeight: number): number {
   return viewportTop + viewportHeight * TYPEWRITER_TARGET_RATIO
@@ -100,18 +105,38 @@ export class TypewriterController {
   }
   private readonly onFontLayout = () => this.invalidateLayout()
 
+  /**
+   * Turning the mode on moves the caret line to the target, if there is a caret. Otherwise, and
+   * when the mode is turned off, the visible text stays where it is as far as the scroll range
+   * allows.
+   */
   setEnabled(enabled: boolean): void {
     if (this.enabled === enabled) return
     this.enabled = enabled
     this.suspended = false
-    this.paddingDirty = true
-    if (!enabled) {
-      this.cancelFrames()
+    this.cancelFrames()
+    const viewport = this.viewport
+    if (!viewport) return
+
+    const scrollTopWithoutPadding = viewport.scrollTop - this.topPadding
+    if (enabled) {
+      this.applyActivePresentation()
+      this.recalculatePadding()
+    } else {
       this.clearPresentation()
-      return
     }
-    this.applyActivePresentation()
-    this.schedule(false)
+    this.programmaticScrollUntil = performance.now() + 200
+    viewport.scrollTop = scrollTopWithoutPadding + this.topPadding
+    // The control that turned the mode on has the focus, not the editor.
+    if (enabled) this.positionCaret(false)
+  }
+
+  /**
+   * The padding above the text that is missing because the mode is off. Added to the scroll
+   * position it gives the one that shows the same text with the mode on, and is never negative.
+   */
+  missingTopPadding(): number {
+    return this.enabled ? 0 : (this.measurePadding()?.top ?? 0)
   }
 
   setRestoring(restoring: boolean): void {
@@ -174,8 +199,6 @@ export class TypewriterController {
     this.clearPresentation()
     this.view = undefined
     this.viewport = undefined
-    this.topPadding = 0
-    this.bottomPadding = 0
     this.suspended = false
     this.composing = false
     this.pendingTextInsertion = false
@@ -201,7 +224,9 @@ export class TypewriterController {
     this.suspendForManualScroll()
   }
 
+  /** Runs before ProseMirror scrolls a selection into view. It still does so afterwards. */
   handleScrollToSelection(): boolean {
+    if (!this.enabled && this.pendingTextInsertion) this.makeRoomBelowCaret()
     return false
   }
 
@@ -283,11 +308,11 @@ export class TypewriterController {
     })
   }
 
-  private recalculatePadding(): void {
-    this.paddingDirty = false
+  /** The padding the first and last lines need to reach the target, whether the mode is on or not. */
+  private measurePadding(): { top: number; bottom: number } | undefined {
     const view = this.view
     const viewport = this.viewport
-    if (!view || !viewport || !viewport.isConnected || viewport.clientHeight <= 0) return
+    if (!view || !viewport || !viewport.isConnected || viewport.clientHeight <= 0) return undefined
 
     try {
       const box = viewportBox(viewport)
@@ -301,32 +326,38 @@ export class TypewriterController {
       const naturalScrollHeight = viewport.scrollHeight - this.topPadding - this.bottomPadding
       const lastNaturalTop = lastContentTop - this.topPadding
       const trailingAfterLast = naturalScrollHeight - lastNaturalTop
-      const padding = calculateBoundaryPadding({
+      return calculateBoundaryPadding({
         viewportHeight: box.height / box.scale,
         firstNaturalTop,
         trailingAfterLast,
       })
-
-      if (
-        Math.abs(padding.top - this.topPadding) <= 0.5 &&
-        Math.abs(padding.bottom - this.bottomPadding) <= 0.5
-      )
-        return
-
-      this.topPadding = padding.top
-      this.bottomPadding = padding.bottom
-      this.programmaticScrollUntil = performance.now() + 200
-      view.dom.style.setProperty('--typewriter-padding-top', `${padding.top}px`)
-      view.dom.style.setProperty('--typewriter-padding-bottom', `${padding.bottom}px`)
-      viewport.dataset.typewriterTopPadding = padding.top.toFixed(2)
-      viewport.dataset.typewriterBottomPadding = padding.bottom.toFixed(2)
     } catch {
       // Layout can be temporarily unavailable while Milkdown updates its DOM.
+      return undefined
     }
   }
 
-  private positionCaret(): void {
-    if (!this.isEligible()) return
+  private recalculatePadding(): void {
+    this.paddingDirty = false
+    const padding = this.measurePadding()
+    if (!padding || !this.view || !this.viewport) return
+    if (
+      Math.abs(padding.top - this.topPadding) <= 0.5 &&
+      Math.abs(padding.bottom - this.bottomPadding) <= 0.5
+    )
+      return
+
+    this.topPadding = padding.top
+    this.bottomPadding = padding.bottom
+    this.programmaticScrollUntil = performance.now() + 200
+    this.view.dom.style.setProperty('--typewriter-padding-top', `${padding.top}px`)
+    this.view.dom.style.setProperty('--typewriter-padding-bottom', `${padding.bottom}px`)
+    this.viewport.dataset.typewriterTopPadding = padding.top.toFixed(2)
+    this.viewport.dataset.typewriterBottomPadding = padding.bottom.toFixed(2)
+  }
+
+  private positionCaret(focusRequired = true): void {
+    if (!this.isEligible(focusRequired)) return
     const measurement = this.measureCaret()
     if (!measurement) return
     const delta = measurement.caretTop - measurement.targetY
@@ -336,12 +367,12 @@ export class TypewriterController {
     this.applyScrollDelta(delta)
     this.verificationFrame = requestAnimationFrame(() => {
       this.verificationFrame = undefined
-      this.verifyPosition()
+      this.verifyPosition(focusRequired)
     })
   }
 
-  private verifyPosition(): void {
-    if (!this.isEligible()) return
+  private verifyPosition(focusRequired: boolean): void {
+    if (!this.isEligible(focusRequired)) return
     let measurement = this.measureCaret()
     if (!measurement) return
     let delta = measurement.caretTop - measurement.targetY
@@ -356,7 +387,7 @@ export class TypewriterController {
     this.recordMeasurement(measurement.caretTop, measurement.targetY, delta)
   }
 
-  private isEligible(): boolean {
+  private isEligible(focusRequired: boolean): boolean {
     const view = this.view
     const viewport = this.viewport
     return Boolean(
@@ -368,10 +399,26 @@ export class TypewriterController {
       viewport &&
       viewport.isConnected &&
       view.editable &&
-      view.hasFocus() &&
+      (!focusRequired || view.hasFocus()) &&
       view.state.selection.empty &&
       !view.composing,
     )
+  }
+
+  /** Scrolls only as far as needed, so the text stays still while the line has enough room. */
+  private makeRoomBelowCaret(): void {
+    const view = this.view
+    const viewport = this.viewport
+    if (!view || !viewport) return
+    try {
+      const caret = view.coordsAtPos(view.state.selection.head, 1)
+      const box = viewportBox(viewport)
+      const line = parseFloat(getComputedStyle(view.dom).lineHeight) * box.scale
+      const missing = caret.bottom + LINES_BELOW_CARET * line - (box.top + box.height)
+      if (measurable(missing) && missing > 0) viewport.scrollTop += missing / box.scale
+    } catch {
+      // Without a layout there is nothing to scroll.
+    }
   }
 
   private measureCaret(): { caretTop: number; targetY: number } | undefined {
@@ -454,5 +501,7 @@ export class TypewriterController {
     }
     view?.dom.style.removeProperty('--typewriter-padding-top')
     view?.dom.style.removeProperty('--typewriter-padding-bottom')
+    this.topPadding = 0
+    this.bottomPadding = 0
   }
 }

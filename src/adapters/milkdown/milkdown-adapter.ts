@@ -226,12 +226,13 @@ export class MilkdownEditorAdapter implements EditorPort {
   }
 
   getScrollTop(): number {
-    return this.root?.closest<HTMLElement>('[data-typewriter-scroll-viewport]')?.scrollTop ?? 0
+    const viewport = this.root?.closest<HTMLElement>('[data-typewriter-scroll-viewport]')
+    return viewport ? viewport.scrollTop + this.typewriter.missingTopPadding() : 0
   }
 
   restoreScrollTop(value: number): void {
     const viewport = this.root?.closest<HTMLElement>('[data-typewriter-scroll-viewport]')
-    if (viewport) viewport.scrollTop = Math.max(0, value)
+    if (viewport) viewport.scrollTop = Math.max(0, value - this.typewriter.missingTopPadding())
   }
 
   setTypewriterMode(enabled: boolean): void {

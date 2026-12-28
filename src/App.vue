@@ -21,6 +21,7 @@ import ReloadConfirmDialog from './components/ReloadConfirmDialog.vue'
 import SaveErrorPanel from './components/SaveErrorPanel.vue'
 import WelcomeState from './components/WelcomeState.vue'
 import WorkspaceNavigator from './components/WorkspaceNavigator.vue'
+import WorkspaceSettings from './components/WorkspaceSettings.vue'
 
 import type { ApplicationState } from './application/workspace-controller'
 import type { LinkRequest } from './domain/contracts'
@@ -33,6 +34,7 @@ const emptyState: ApplicationState = {
   diagnostics: [],
   saveState: 'clean',
   metadataDegraded: false,
+  typewriterEnabled: true,
   liveUpdatesUnavailable: false,
   closeBlocked: false,
   conflictDialogOpen: false,
@@ -41,9 +43,11 @@ const emptyState: ApplicationState = {
 
 const editorRoot = ref<HTMLElement>()
 const navigatorButton = ref<HTMLButtonElement>()
+const settingsButton = ref<HTMLButtonElement>()
 const workspaceNavigator = ref<InstanceType<typeof WorkspaceNavigator>>()
 const state = ref<ApplicationState>(emptyState)
 const navigatorOpen = ref(false)
+const settingsOpen = ref(false)
 const reloadConfirmation = ref(false)
 const defaultEditorError = ref('')
 const linkRequest = shallowRef<LinkRequest | null>(null)
@@ -80,12 +84,12 @@ const modalOpen = computed(
 )
 
 // The editor cannot take focus while a modal is open, so it does once the last one is gone.
-// With the navigator open, focus stays on the item that led to the dialog.
+// With a drawer open, focus goes back to the control in it that had it.
 watch(
   modalOpen,
   (open) => {
     if (open) port.cancelLinkRequest()
-    else if (!navigatorOpen.value) port.focus()
+    else if (!navigatorOpen.value && !settingsOpen.value) port.focus()
   },
   { flush: 'post' },
 )
@@ -122,6 +126,29 @@ function restoreNavigatorFocus() {
   void nextTick(() => navigatorButton.value?.focus())
 }
 
+// Only one drawer is open at a time.
+watch(navigatorOpen, (open) => {
+  if (open) settingsOpen.value = false
+})
+
+function openSettings() {
+  workspaceNavigator.value?.close(false)
+  settingsOpen.value = true
+}
+
+async function closeSettings() {
+  settingsOpen.value = false
+  await nextTick()
+  port.focus()
+  // An empty workspace or a read-only document has no text that could take focus.
+  if (!editorRoot.value?.contains(document.activeElement)) settingsButton.value?.focus()
+}
+
+function toggleSettings() {
+  if (settingsOpen.value) void closeSettings()
+  else if (state.value.workspace) openSettings()
+}
+
 // Window shortcuts still arrive while a modal is open. They do nothing then, but are still
 // consumed so that the webview does not act on them.
 function onWindowKeydown(event: KeyboardEvent) {
@@ -133,6 +160,11 @@ function onWindowKeydown(event: KeyboardEvent) {
   if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'o') {
     event.preventDefault()
     if (!modalOpen.value) workspaceNavigator.value?.toggle()
+    return
+  }
+  if ((event.metaKey || event.ctrlKey) && event.key === ',') {
+    event.preventDefault()
+    if (!modalOpen.value) toggleSettings()
   }
 }
 
@@ -143,7 +175,6 @@ async function confirmReload() {
 
 onMounted(async () => {
   await port.mount(editorRoot.value!)
-  port.setTypewriterMode(true)
   unsubscribeState = controller.subscribe((next) => {
     state.value = next
   })
@@ -175,21 +206,40 @@ onBeforeUnmount(async () => {
     />
 
     <div v-show="state.screen !== 'welcome'" class="workspace-surface">
-      <button
-        ref="navigatorButton"
-        class="navigator-trigger"
-        type="button"
-        aria-label="Browse files"
-        :aria-expanded="navigatorOpen"
-        aria-controls="workspace-navigator"
-        @click="workspaceNavigator?.show()"
-      >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M3.75 6.75h5l1.5 1.5h10v9a1.5 1.5 0 0 1-1.5 1.5h-15v-12Z" />
-          <path d="M3.75 8.25v-3h5l1.5 1.5" />
-        </svg>
-        <span>{{ activeDocument?.name ?? 'Choose a document' }}</span>
-      </button>
+      <div class="corner-controls">
+        <button
+          ref="navigatorButton"
+          class="navigator-trigger"
+          type="button"
+          aria-label="Browse files"
+          :aria-expanded="navigatorOpen"
+          aria-controls="workspace-navigator"
+          @click="workspaceNavigator?.show()"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3.75 6.75h5l1.5 1.5h10v9a1.5 1.5 0 0 1-1.5 1.5h-15v-12Z" />
+            <path d="M3.75 8.25v-3h5l1.5 1.5" />
+          </svg>
+          <span>{{ activeDocument?.name ?? 'Choose a document' }}</span>
+        </button>
+
+        <button
+          v-if="state.workspace"
+          ref="settingsButton"
+          class="settings-trigger"
+          type="button"
+          aria-label="Workspace settings"
+          :aria-expanded="settingsOpen"
+          aria-controls="workspace-settings"
+          @click="openSettings"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4.5 7.5h7.25m5 0h2.75M4.5 16.5h2.75m5 0h7.25" />
+            <circle cx="14.25" cy="7.5" r="2.5" />
+            <circle cx="9.75" cy="16.5" r="2.5" />
+          </svg>
+        </button>
+      </div>
 
       <DocumentStatus
         :screen="state.screen"
@@ -261,6 +311,13 @@ onBeforeUnmount(async () => {
         :modal-open="modalOpen"
         @document-opened="port.focus()"
         @restore-focus="restoreNavigatorFocus"
+      />
+      <WorkspaceSettings
+        v-if="settingsOpen"
+        :typewriter-enabled="state.typewriterEnabled"
+        :modal-open="modalOpen"
+        @set-typewriter-mode="(enabled) => void controller.setTypewriterMode(enabled)"
+        @close="closeSettings"
       />
     </div>
 

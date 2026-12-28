@@ -156,6 +156,151 @@ describe('WorkspaceController restoring the scroll position', () => {
   })
 })
 
+describe('WorkspaceController typewriter mode', () => {
+  /** An editor that lists the typewriter settings and document loads it was given, in order. */
+  function recordingEditor() {
+    const calls: string[] = []
+    const editor: EditorPort = {
+      ...stubEditor(),
+      load: async () => void calls.push('load'),
+      setTypewriterMode: (enabled) => void calls.push(enabled ? 'on' : 'off'),
+    }
+    return { calls, editor }
+  }
+
+  it('is on by default', async () => {
+    const { calls, editor } = recordingEditor()
+    const { controller } = await openWorkspace({ editor })
+    expect(calls).toEqual(['on', 'load'])
+    expect(controller.current.typewriterEnabled).toBe(true)
+    controller.dispose()
+  })
+
+  it('applies the stored setting before the first document loads', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    await metadata.setWorkspaceState('memory-workspace', { typewriterEnabled: false })
+    const { calls, editor } = recordingEditor()
+    const { controller } = await openWorkspace({ editor, metadata })
+    expect(calls).toEqual(['off', 'load'])
+    expect(controller.current.typewriterEnabled).toBe(false)
+    controller.dispose()
+  })
+
+  it('uses the default when the setting cannot be read', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    metadata.getWorkspaceState = () => Promise.reject(new Error('database is locked'))
+    const { calls, editor } = recordingEditor()
+    const { controller } = await openWorkspace({ editor, metadata })
+    expect(calls).toEqual(['on', 'load'])
+    expect(controller.current.typewriterEnabled).toBe(true)
+    controller.dispose()
+  })
+
+  it('applies a change at once and keeps it for the next time the workspace opens', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    const { calls, editor } = recordingEditor()
+    const { controller } = await openWorkspace({ editor, metadata })
+
+    const stored = controller.setTypewriterMode(false)
+    expect(calls).toEqual(['on', 'load', 'off'])
+    expect(controller.current.typewriterEnabled).toBe(false)
+    await stored
+    controller.dispose()
+
+    const { controller: reopened } = await openWorkspace({ metadata })
+    expect(reopened.current.typewriterEnabled).toBe(false)
+    reopened.dispose()
+  })
+
+  it('keeps a change that cannot be stored, and says so until one is stored', async () => {
+    const { controller, metadata, input } = await openWithInput()
+    const store = metadata.setWorkspaceState.bind(metadata)
+    metadata.setWorkspaceState = () => Promise.reject(new Error('disk is full'))
+
+    await controller.setTypewriterMode(false)
+    expect(controller.current).toMatchObject({ typewriterEnabled: false, metadataDegraded: true })
+
+    // Typing and saving go on, but the setting is still not stored.
+    input.edit()
+    await controller.manualSave()
+    expect(controller.current).toMatchObject({ typewriterEnabled: false, metadataDegraded: true })
+
+    metadata.setWorkspaceState = store
+    await controller.setTypewriterMode(true)
+    expect(controller.current).toMatchObject({ typewriterEnabled: true, metadataDegraded: false })
+    controller.dispose()
+  })
+
+  it('stores changes in the order they were made', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    const { controller } = await openWorkspace({ metadata })
+    const store = metadata.setWorkspaceState.bind(metadata)
+    // The first write takes longer than the second.
+    let delay = 20
+    metadata.setWorkspaceState = async (...change) => {
+      const wait = delay
+      delay = 0
+      await new Promise((resolve) => setTimeout(resolve, wait))
+      await store(...change)
+    }
+
+    await Promise.all([controller.setTypewriterMode(false), controller.setTypewriterMode(true)])
+
+    const stored = await metadata.getWorkspaceState('memory-workspace')
+    expect(stored.typewriterEnabled).toBe(true)
+    controller.dispose()
+  })
+
+  it.each(['migrate', 'getWorkspaceState'] as const)(
+    'keeps a change made during %s',
+    async (step) => {
+      const metadata = new InMemoryMetadataRepository()
+      metadata.getWorkspaceState = async () => ({ lastDocumentPath: null, typewriterEnabled: true })
+      const run = metadata[step].bind(metadata) as () => Promise<never>
+      let finish = () => {}
+      metadata[step] = async () => {
+        await new Promise<void>((resolve) => (finish = resolve))
+        return run()
+      }
+      const controller = new WorkspaceController({
+        filesystem: new InMemoryWorkspaceFilesystem({ documents: {} }),
+        metadata,
+        window: stubWindow(),
+        scheduler: new InMemoryScheduler(),
+        editor: stubEditor(),
+        getScrollTop: () => 0,
+        setScrollTop: () => {},
+      })
+      const opened = controller.openWorkspace()
+      await settle()
+
+      await controller.setTypewriterMode(false)
+      finish()
+      await opened
+
+      expect(controller.current.typewriterEnabled).toBe(false)
+      controller.dispose()
+    },
+  )
+
+  it('does nothing without a workspace', async () => {
+    const { calls, editor } = recordingEditor()
+    const controller = new WorkspaceController({
+      filesystem: new InMemoryWorkspaceFilesystem({ documents: {} }),
+      metadata: new InMemoryMetadataRepository(),
+      window: stubWindow(),
+      scheduler: new InMemoryScheduler(),
+      editor,
+      getScrollTop: () => 0,
+      setScrollTop: () => {},
+    })
+    await controller.setTypewriterMode(false)
+    expect(calls).toEqual([])
+    expect(controller.current.typewriterEnabled).toBe(true)
+    controller.dispose()
+  })
+})
+
 describe('WorkspaceController watcher events', () => {
   it('does not rescan the tree when only file content changed', async () => {
     const { controller, filesystem, scan } = await openWorkspace()

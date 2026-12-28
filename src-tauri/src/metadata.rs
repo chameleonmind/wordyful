@@ -18,9 +18,36 @@ use tauri::{
     AppHandle, Manager, State,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+/// What a database holds, and how one from an older version catches up.
+struct Schema {
+    /// Creates the tables of the current version that do not exist yet.
+    tables: &'static str,
+    /// Changes existing data for each version after the first, in order.
+    upgrades: &'static [&'static str],
+}
 
-const WORKSPACE_SCHEMA: &str = r#"
+impl Schema {
+    /// Each database has its own version. Older builds refuse a database with a newer one, so
+    /// upgrading one kind must not make them lose the other.
+    fn version(&self) -> i64 {
+        1 + self.upgrades.len() as i64
+    }
+}
+
+const WORKSPACE_SCHEMA: Schema = Schema {
+    tables: WORKSPACE_TABLES,
+    upgrades: &[
+        // Version 1 stored typewriter mode as off before there was a way to choose it.
+        "UPDATE workspace_state SET typewriter_enabled = 1",
+    ],
+};
+
+const GLOBAL_SCHEMA: Schema = Schema {
+    tables: GLOBAL_TABLES,
+    upgrades: &[],
+};
+
+const WORKSPACE_TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version       INTEGER PRIMARY KEY,
   applied_at    TEXT NOT NULL
@@ -28,7 +55,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS workspace_state (
   singleton             INTEGER PRIMARY KEY CHECK (singleton = 1),
   last_document_path    TEXT,
-  typewriter_enabled    INTEGER NOT NULL DEFAULT 0 CHECK (typewriter_enabled IN (0, 1)),
+  typewriter_enabled    INTEGER NOT NULL DEFAULT 1 CHECK (typewriter_enabled IN (0, 1)),
   created_at             TEXT NOT NULL,
   updated_at             TEXT NOT NULL
 );
@@ -54,7 +81,7 @@ CREATE TABLE IF NOT EXISTS recovery_drafts (
 );
 "#;
 
-const GLOBAL_SCHEMA: &str = r#"
+const GLOBAL_TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version       INTEGER PRIMARY KEY,
   applied_at    TEXT NOT NULL
@@ -67,11 +94,20 @@ CREATE TABLE IF NOT EXISTS recent_workspaces (
 );
 "#;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceStateDto {
     pub last_document_path: Option<String>,
     pub typewriter_enabled: bool,
+}
+
+impl Default for WorkspaceStateDto {
+    fn default() -> Self {
+        Self {
+            last_document_path: None,
+            typewriter_enabled: true,
+        }
+    }
 }
 
 /// The fields of the workspace state to change. An absent field keeps its stored value, while a
@@ -527,7 +563,7 @@ fn open_workspace(root: &Path) -> Result<Connection, AppError> {
         .detail(error.to_string())
     })?;
     let database = metadata_directory.join("workspace.db");
-    match open_database(&database, WORKSPACE_SCHEMA) {
+    match open_database(&database, &WORKSPACE_SCHEMA) {
         Ok(connection) => Ok(connection),
         // Only a database SQLite read and found corrupt is set aside and rebuilt. A newer
         // schema is kept as it is. Any other failure, such as a busy or locked database, a
@@ -542,7 +578,7 @@ fn open_workspace(root: &Path) -> Result<Connection, AppError> {
                 AppError::new(ErrorCode::DatabaseFailed, "Metadata migration failed.")
                     .detail(format!("{first_error}; preserve failed: {rename_error}"))
             })?;
-            Ok(open_database(&database, WORKSPACE_SCHEMA)?)
+            Ok(open_database(&database, &WORKSPACE_SCHEMA)?)
         }
         Err(error) => Err(error.into()),
     }
@@ -617,24 +653,30 @@ impl From<MigrationError> for AppError {
 }
 
 /// Opens the database at `path` and brings its schema up to date in one transaction.
-fn open_database(path: &Path, schema: &str) -> Result<Connection, MigrationError> {
+fn open_database(path: &Path, schema: &Schema) -> Result<Connection, MigrationError> {
     let mut connection = Connection::open(path)?;
     connection.execute_batch(
         "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;",
     )?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute_batch(schema)?;
+    transaction.execute_batch(schema.tables)?;
     let version: Option<i64> =
         transaction.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
             row.get(0)
         })?;
-    if version.unwrap_or(0) > SCHEMA_VERSION {
+    let version = version.unwrap_or(0);
+    if version > schema.version() {
         return Err(MigrationError::NewerSchema);
     }
-    if version.unwrap_or(0) < SCHEMA_VERSION {
+    if version < schema.version() {
+        for (upgrade, to) in schema.upgrades.iter().zip(2..) {
+            if version < to {
+                transaction.execute_batch(upgrade)?;
+            }
+        }
         transaction.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, ?2)",
-            params![SCHEMA_VERSION, now()],
+            params![schema.version(), now()],
         )?;
     }
     transaction.commit()?;
@@ -656,7 +698,7 @@ fn open_global(app: &AppHandle) -> Result<Connection, AppError> {
         )
         .detail(error.to_string())
     })?;
-    Ok(open_database(&directory.join("app.db"), GLOBAL_SCHEMA)?)
+    Ok(open_database(&directory.join("app.db"), &GLOBAL_SCHEMA)?)
 }
 
 fn read_workspace_state(connection: &Connection) -> Result<WorkspaceStateDto, AppError> {
@@ -678,6 +720,8 @@ fn read_workspace_state(connection: &Connection) -> Result<WorkspaceStateDto, Ap
 
 /// Merges `patch` into the stored state in one statement, so that updates close together, from
 /// this window or another, cannot write back a stale copy of the fields they do not change.
+///
+/// A new row always gets a typewriter value here: a table made by version 1 defaults to off.
 fn patch_workspace_state(
     connection: &Connection,
     patch: &WorkspaceStatePatchDto,
@@ -685,7 +729,7 @@ fn patch_workspace_state(
     connection
         .execute(
             "INSERT INTO workspace_state(singleton, last_document_path, typewriter_enabled, created_at, updated_at)
-             VALUES(1, ?2, COALESCE(?3, 0), ?4, ?4)
+             VALUES(1, ?2, COALESCE(?3, 1), ?4, ?4)
              ON CONFLICT(singleton) DO UPDATE SET
                last_document_path = CASE WHEN ?1 THEN ?2 ELSE last_document_path END,
                typewriter_enabled = COALESCE(?3, typewriter_enabled),
@@ -1043,19 +1087,93 @@ mod tests {
         let connection = open_workspace(root.path()).unwrap();
         let apply = |json| patch_workspace_state(&connection, &patch(json)).unwrap();
 
+        // Without a row, the defaults apply.
+        assert_eq!(workspace_state(&connection), (None, true));
         // The first patch creates the row, with defaults for what it leaves out.
         apply(serde_json::json!({ "lastDocumentPath": "A.md" }));
-        assert_eq!(workspace_state(&connection), (Some("A.md".into()), false));
-        apply(serde_json::json!({ "typewriterEnabled": true }));
         assert_eq!(workspace_state(&connection), (Some("A.md".into()), true));
-        apply(serde_json::json!({ "lastDocumentPath": "B.md" }));
-        assert_eq!(workspace_state(&connection), (Some("B.md".into()), true));
-        apply(serde_json::json!({}));
-        assert_eq!(workspace_state(&connection), (Some("B.md".into()), true));
-        apply(serde_json::json!({ "lastDocumentPath": null }));
-        assert_eq!(workspace_state(&connection), (None, true));
         apply(serde_json::json!({ "typewriterEnabled": false }));
+        assert_eq!(workspace_state(&connection), (Some("A.md".into()), false));
+        apply(serde_json::json!({ "lastDocumentPath": "B.md" }));
+        assert_eq!(workspace_state(&connection), (Some("B.md".into()), false));
+        apply(serde_json::json!({}));
+        assert_eq!(workspace_state(&connection), (Some("B.md".into()), false));
+        apply(serde_json::json!({ "lastDocumentPath": null }));
         assert_eq!(workspace_state(&connection), (None, false));
+        apply(serde_json::json!({ "typewriterEnabled": true }));
+        assert_eq!(workspace_state(&connection), (None, true));
+    }
+
+    /// Creates the workspace database as version 1 did, and runs `rows` in it.
+    fn create_version_1(root: &Path, rows: &str) {
+        let metadata_directory = root.join(".wordyful");
+        fs::create_dir(&metadata_directory).unwrap();
+        Connection::open(metadata_directory.join("workspace.db"))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations(version, applied_at) VALUES(1, 'then');
+                 CREATE TABLE workspace_state(
+                   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                   last_document_path TEXT,
+                   typewriter_enabled INTEGER NOT NULL DEFAULT 0 CHECK (typewriter_enabled IN (0, 1)),
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL
+                 );
+                 {rows}"
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn version_1_typewriter_values_are_reset_once() {
+        let root = tempfile::tempdir().unwrap();
+        create_version_1(
+            root.path(),
+            "INSERT INTO workspace_state VALUES(1, 'Draft.md', 0, 'then', 'then');",
+        );
+
+        let connection = open_workspace(root.path()).unwrap();
+        assert_eq!(
+            workspace_state(&connection),
+            (Some("Draft.md".into()), true)
+        );
+
+        // From here on the value is the user's choice.
+        let off = patch(serde_json::json!({ "typewriterEnabled": false }));
+        patch_workspace_state(&connection, &off).unwrap();
+        drop(connection);
+        let connection = open_workspace(root.path()).unwrap();
+        assert_eq!(
+            workspace_state(&connection),
+            (Some("Draft.md".into()), false)
+        );
+    }
+
+    #[test]
+    fn a_version_1_database_without_state_gets_typewriter_mode_on() {
+        let root = tempfile::tempdir().unwrap();
+        create_version_1(root.path(), "");
+        let connection = open_workspace(root.path()).unwrap();
+        // The table keeps the column default of version 1, which is off.
+        let opened = patch(serde_json::json!({ "lastDocumentPath": "Draft.md" }));
+        patch_workspace_state(&connection, &opened).unwrap();
+        assert_eq!(
+            workspace_state(&connection),
+            (Some("Draft.md".into()), true)
+        );
+    }
+
+    #[test]
+    fn the_global_database_stays_readable_for_version_1_builds() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection = open_database(&directory.path().join("app.db"), &GLOBAL_SCHEMA).unwrap();
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 1);
     }
 
     #[test]
@@ -1114,7 +1232,7 @@ mod tests {
     fn only_a_folder_in_the_recent_list_can_be_reopened() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("app.db");
-        let mut connection = open_database(&database, GLOBAL_SCHEMA).unwrap();
+        let mut connection = open_database(&database, &GLOBAL_SCHEMA).unwrap();
         let refused = |connection: &Connection, path: &str| {
             find_recent(connection, path).unwrap_err().code == ErrorCode::InvalidPath
         };

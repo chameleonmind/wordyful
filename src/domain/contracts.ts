@@ -273,8 +273,17 @@ export interface EditorPort {
   /** Never throws: a failure to serialize is returned. */
   serialize(): SerializeResult
   focus(): void
+  /**
+   * The scroll position to store. It is the one that shows the same text with typewriter mode on,
+   * whether or not the mode is on now, so that it can be restored after the mode has changed.
+   */
   getScrollTop(): number
+  /** Takes a position from `getScrollTop`. */
   restoreScrollTop(value: number): void
+  /**
+   * Turning the mode on moves the line with the caret into place at once. Turning it off leaves
+   * the visible text where it is, as far as the ends of the document allow.
+   */
   setTypewriterMode(enabled: boolean): void
   getSelection(): SelectionSnapshot
   execute(command: EditorCommand): { applied: boolean; reason?: string }
