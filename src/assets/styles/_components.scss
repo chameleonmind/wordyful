@@ -667,7 +667,7 @@
 }
 
 .setting p {
-  grid-column: 1;
+  grid-column: 1 / -1;
   margin-top: 0.15rem;
   color: var(--muted);
   font-size: 0.73rem;

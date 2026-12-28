@@ -1,8 +1,8 @@
 .writing-stage {
   --editor-font-size: 1.16rem;
   --editor-line-height: 1.72;
-  // With typewriter mode off, the last line has only the bottom padding below it (WRITE-012).
-  // The extra pixel makes up for rounding.
+  // With typewriter mode off, the last line has only the bottom padding below it (WRITE-012, and
+  // `LINES_BELOW_CARET` in `typewriter.ts`). The extra pixel makes up for rounding.
   --three-lines: calc(3 * var(--editor-line-height) * var(--editor-font-size) + 1px);
 
   height: 100%;

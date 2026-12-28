@@ -62,15 +62,22 @@ function expectSamePlaces(actual: number[], expected: number[]) {
     expect(Math.abs(top - expected[index]!), `block ${index}`).toBeLessThanOrEqual(2)
 }
 
-/** How far the top of the text before the caret is from 42% of the window height. */
-const distanceFromTarget = (page: Page) =>
+/** Where the character before the caret is in the window. */
+const typedCharacter = (page: Page) =>
   page.evaluate(() => {
     const { focusNode, focusOffset } = getSelection()!
     const range = document.createRange()
     range.setStart(focusNode!, focusOffset - 1)
     range.setEnd(focusNode!, focusOffset)
-    return Math.abs(range.getBoundingClientRect().top - window.innerHeight * 0.42)
+    const { top, bottom } = range.getBoundingClientRect()
+    return { top, bottom, windowHeight: window.innerHeight }
   })
+
+/** How far the top of the line being typed is from 42% of the window height. */
+async function distanceFromTarget(page: Page) {
+  const { top, windowHeight } = await typedCharacter(page)
+  return Math.abs(top - windowHeight * 0.42)
+}
 
 const padding = (page: Page) =>
   page.locator('.ProseMirror').evaluate((element) => {
@@ -178,6 +185,29 @@ for (const { name, scrollTop } of [
     expectSamePlaces(await blockTops(page), before)
   })
 
+for (const mode of ['on', 'off'])
+  test(`with the mode ${mode}, a document reopens in the same place in a shorter window`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1200, height: 1000 })
+    await openLongDocument(page)
+    if (mode === 'off') {
+      await toggle(page)
+      await closeDrawer(page)
+    }
+    for (const scrollTop of [0, 1500]) {
+      await stageOf(page).evaluate((element, value) => (element.scrollTop = value), scrollTop)
+      await settle(page)
+      const before = await blockTops(page)
+      await openDocument(page, 'A portable chapter.md', 6)
+      await page.setViewportSize({ width: 1200, height: 600 })
+      await openDocument(page, 'Long-form notes.md', 38)
+      if (scrollTop) expectSamePlaces(await blockTops(page), before)
+      else expect(await stageOf(page).evaluate((element) => element.scrollTop)).toBe(0)
+      await page.setViewportSize({ width: 1200, height: 1000 })
+    }
+  })
+
 /** The free space below the block with the caret, in lines of body text. */
 const linesBelowCaret = (page: Page) =>
   page.evaluate(() => {
@@ -234,13 +264,13 @@ test('with the mode off, typing scrolls only when the line gets close to the bot
   expect(await scrollTop()).toBe(before)
 
   // Close to the bottom, it is typing that makes the room, and nothing else.
-  await stageOf(page).evaluate((element) => {
-    const { focusNode, focusOffset } = getSelection()!
-    const range = document.createRange()
-    range.setStart(focusNode!, focusOffset - 1)
-    range.setEnd(focusNode!, focusOffset)
-    element.scrollTop -= window.innerHeight - 20 - range.getBoundingClientRect().bottom
-  })
+  const { bottom, windowHeight } = await typedCharacter(page)
+  await stageOf(page).evaluate(
+    (element, distance) => {
+      element.scrollTop -= distance
+    },
+    windowHeight - 20 - bottom,
+  )
   const nearBottom = await scrollTop()
   await page.keyboard.press('Backspace')
   await page.keyboard.press('ArrowLeft')
@@ -250,3 +280,34 @@ test('with the mode off, typing scrolls only when the line gets close to the bot
   await settle(page)
   expect(await scrollTop()).toBeGreaterThan(nearBottom)
 })
+
+for (const mode of ['on', 'off'])
+  test(`with the mode ${mode}, typing over several selected paragraphs counts as typing`, async ({
+    page,
+  }) => {
+    await openLongDocument(page)
+    if (mode === 'off') {
+      await toggle(page)
+      await closeDrawer(page)
+    }
+    await click(page, paragraphsOf(page).nth(19))
+    await paragraphsOf(page)
+      .nth(20)
+      .click({ modifiers: ['Shift'] })
+    await settle(page)
+    // Puts the start of the selection, where the text goes, just above the bottom edge.
+    await stageOf(page).evaluate((element) => {
+      const { top } = getSelection()!.getRangeAt(0).getClientRects()[0]!
+      element.scrollTop -= window.innerHeight - 40 - top
+    })
+    await settle(page)
+
+    await page.keyboard.type('x')
+    await settle(page)
+    await expect(paragraphsOf(page)).toHaveCount(37)
+    if (mode === 'on') expect(await distanceFromTarget(page)).toBeLessThanOrEqual(2)
+    else {
+      const { bottom, windowHeight } = await typedCharacter(page)
+      expect(windowHeight - bottom).toBeGreaterThanOrEqual(3 * 32)
+    }
+  })

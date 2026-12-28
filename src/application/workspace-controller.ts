@@ -102,9 +102,9 @@ export class WorkspaceController {
   private scansRequested = 0
   private scanApplied = 0
   private mutationInProgress = false
-  /** Settles once the latest change to a workspace setting was stored, or could not be. */
-  private settingChange: Promise<void> = Promise.resolve()
-  private settingUnstored = false
+  /** Settles once the latest change to typewriter mode was stored, or could not be. */
+  private typewriterChange: Promise<void> = Promise.resolve()
+  private typewriterUnstored = false
 
   constructor(options: ControllerOptions) {
     this.filesystem = options.filesystem
@@ -123,7 +123,7 @@ export class WorkspaceController {
       onStateChange: (persistence) => {
         this.patch({
           saveState: persistence.saveState,
-          metadataDegraded: persistence.metadataDegraded || this.settingUnstored,
+          metadataDegraded: persistence.metadataDegraded || this.typewriterUnstored,
           error: persistence.error,
           screen:
             persistence.saveState === 'conflicted'
@@ -184,7 +184,7 @@ export class WorkspaceController {
         : await this.filesystem.openWorkspace()
       if (!workspace) return
       this.patch({ workspace, screen: 'workspace-empty', error: undefined })
-      const lastChange = this.settingChange
+      const lastChange = this.typewriterChange
       try {
         await this.metadata.migrate(workspace.id)
       } catch (error) {
@@ -197,7 +197,7 @@ export class WorkspaceController {
         this.patch({ metadataDegraded: true })
       }
       // A change made in the meantime is newer than what was read.
-      if (this.settingChange === lastChange) this.applyTypewriterMode(stored.typewriterEnabled)
+      if (this.typewriterChange === lastChange) this.applyTypewriterMode(stored.typewriterEnabled)
       this.watchWorkspace(workspace)
       await this.refreshTree()
       const document =
@@ -223,18 +223,18 @@ export class WorkspaceController {
     if (!workspace) return
     this.applyTypewriterMode(enabled)
     // Changes are stored one after another, so that the last one made is the one that stays.
-    this.settingChange = this.settingChange.then(async () => {
+    this.typewriterChange = this.typewriterChange.then(async () => {
       try {
         await this.metadata.setWorkspaceState(workspace.id, { typewriterEnabled: enabled })
-        if (!this.settingUnstored) return
-        this.settingUnstored = false
+        if (!this.typewriterUnstored) return
+        this.typewriterUnstored = false
         this.patch({ metadataDegraded: this.coordinator.snapshot.metadataDegraded })
       } catch {
-        this.settingUnstored = true
+        this.typewriterUnstored = true
         this.patch({ metadataDegraded: true })
       }
     })
-    await this.settingChange
+    await this.typewriterChange
   }
 
   /**

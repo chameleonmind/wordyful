@@ -274,8 +274,9 @@ export interface EditorPort {
   serialize(): SerializeResult
   focus(): void
   /**
-   * The scroll position to store. It is the one that shows the same text with typewriter mode on,
-   * whether or not the mode is on now, so that it can be restored after the mode has changed.
+   * The scroll position to store, or 0 without an editable document. It is never negative, and
+   * only `restoreScrollTop` can read it: it does not depend on typewriter mode or on the height of
+   * the window, so that it brings back the same text after either has changed.
    */
   getScrollTop(): number
   /** Takes a position from `getScrollTop`. */

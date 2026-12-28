@@ -122,6 +122,11 @@ function applyLink(href: string) {
   linkError.value = port.execute({ type: 'set-link', href }).reason ?? ''
 }
 
+/** The settings may have been opened while the document was loading. They keep focus then. */
+function focusOpenedDocument() {
+  if (!settingsOpen.value) port.focus()
+}
+
 function restoreNavigatorFocus() {
   void nextTick(() => navigatorButton.value?.focus())
 }
@@ -139,7 +144,8 @@ function openSettings() {
 async function closeSettings() {
   settingsOpen.value = false
   await nextTick()
-  port.focus()
+  // The previous text is still there while a document loads, or once the open one was trashed.
+  if (state.value.activePath && state.value.screen !== 'document-loading') port.focus()
   // An empty workspace or a read-only document has no text that could take focus.
   if (!editorRoot.value?.contains(document.activeElement)) settingsButton.value?.focus()
 }
@@ -309,7 +315,7 @@ onBeforeUnmount(async () => {
         :state="state"
         :controller="controller"
         :modal-open="modalOpen"
-        @document-opened="port.focus()"
+        @document-opened="focusOpenedDocument"
         @restore-focus="restoreNavigatorFocus"
       />
       <WorkspaceSettings

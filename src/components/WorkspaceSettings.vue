@@ -65,9 +65,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown))
           :checked="typewriterEnabled"
           @change="emit('set-typewriter-mode', ($event.target as HTMLInputElement).checked)"
         />
-        <p id="typewriter-mode-description">
-          Keeps the line you are typing at a fixed height in the window.
-        </p>
+        <p id="typewriter-mode-description">Keeps the line you are typing at a fixed height.</p>
       </div>
     </div>
 

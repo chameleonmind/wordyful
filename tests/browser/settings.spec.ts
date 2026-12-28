@@ -182,3 +182,46 @@ test('a change that cannot be stored still works, and the status says so', async
   await expect(typewriterSwitch(page)).not.toBeChecked()
   await expect(stageOf(page)).not.toHaveAttribute('data-typewriter-active')
 })
+
+test('after the open document was moved to Trash, closing the drawer does not focus its text', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await browseButton(page).click()
+  await page.getByRole('button', { name: 'File management options' }).click()
+  await page.getByRole('menuitem', { name: 'Move to Trash' }).click()
+  await page.getByRole('button', { name: 'Move to Trash' }).click()
+  await expect(page.getByRole('heading', { name: 'This folder is ready.' })).toBeVisible()
+
+  await page.keyboard.press('Meta+,')
+  await page.keyboard.press('Escape')
+  await expect(settingsButton(page)).toBeFocused()
+})
+
+test('a document that finishes loading leaves focus in the drawer', async ({ page }) => {
+  await page.goto('/')
+  await expect(page).toHaveTitle('Manuscript — Wordyful')
+  await page.evaluate(async (module) => {
+    const { InMemoryWorkspaceFilesystem } = await import(module)
+    const { prototype } = InMemoryWorkspaceFilesystem
+    const { readDocument } = prototype
+    prototype.readDocument = async function (...args: unknown[]) {
+      await new Promise((resolve) => Object.assign(window, { finishReading: resolve }))
+      return readDocument.apply(this, args)
+    }
+  }, '/src/adapters/in-memory/workspace.ts')
+  await browseButton(page).click()
+  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
+  await expect(page.getByText('Opening…')).toBeVisible()
+  await page.keyboard.press('Meta+,')
+  await expect(typewriterSwitch(page)).toBeFocused()
+
+  await page.evaluate(() => (window as Window & { finishReading?: () => void }).finishReading!())
+  await expect(editorOf(page).locator('h1')).toHaveText('Typewriter positioning')
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await page.keyboard.press('Space')
+  await expect(typewriterSwitch(page)).not.toBeChecked()
+
+  await page.keyboard.press('Escape')
+  await expect(editorOf(page)).toBeFocused()
+})

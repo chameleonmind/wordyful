@@ -8,6 +8,7 @@ export const TYPEWRITER_TOLERANCE_PX = 2
 /**
  * With the mode off, how many lines of body text have to fit below the caret: three free ones, and
  * the space between the letters and the end of their own line, which the caret does not reach.
+ * `--three-lines` in `_editor.scss` makes the room for them at the end of a document.
  */
 const LINES_BELOW_CARET = 3.25
 
@@ -47,6 +48,33 @@ export function calculateBoundaryPadding(input: {
     top: Math.max(0, targetOffset - input.firstNaturalTop),
     bottom: Math.max(0, input.viewportHeight - targetOffset - input.trailingAfterLast),
   }
+}
+
+/**
+ * The stored position of a document scrolled to where its text starts without the padding. It is
+ * about the padding in a window of the default size, so positions from before the mode could be
+ * turned off, which are plain scroll positions, still fit.
+ */
+const STORED_TEXT_START = 154
+
+/**
+ * Turns a scroll position into one to store, which does not depend on the padding above the text
+ * and so neither on the mode nor on the window height. It must not be negative, so positions
+ * within the padding are stored as a share of it.
+ */
+export function storedScrollTop(scrollTop: number, topPadding: number): number {
+  // WebKit reports a negative position while it bounces at the top.
+  const position = Math.max(0, scrollTop)
+  return position >= topPadding
+    ? position - topPadding + STORED_TEXT_START
+    : (position / topPadding) * STORED_TEXT_START
+}
+
+/** The reverse of `storedScrollTop`, for the padding there is now. */
+export function restoredScrollTop(stored: number, topPadding: number): number {
+  return stored >= STORED_TEXT_START
+    ? stored - STORED_TEXT_START + topPadding
+    : (stored / STORED_TEXT_START) * topPadding
 }
 
 type ViewportBox = { top: number; height: number; scale: number }
@@ -131,12 +159,14 @@ export class TypewriterController {
     if (enabled) this.positionCaret(false)
   }
 
-  /**
-   * The padding above the text that is missing because the mode is off. Added to the scroll
-   * position it gives the one that shows the same text with the mode on, and is never negative.
-   */
-  missingTopPadding(): number {
-    return this.enabled ? 0 : (this.measurePadding()?.top ?? 0)
+  /** The scroll position to store, or 0 without an editor. */
+  getScrollTop(): number {
+    return this.viewport ? storedScrollTop(this.viewport.scrollTop, this.topPadding) : 0
+  }
+
+  /** Takes a position from `getScrollTop`. */
+  restoreScrollTop(stored: number): void {
+    if (this.viewport) this.viewport.scrollTop = restoredScrollTop(stored, this.topPadding)
   }
 
   setRestoring(restoring: boolean): void {
@@ -236,6 +266,16 @@ export class TypewriterController {
     this.clearPendingInsertionAfterEvent()
   }
 
+  /**
+   * ProseMirror itself replaces a selection that spans blocks with the typed character, so the
+   * browser then sends no `beforeinput`.
+   */
+  onKeyPress(event: KeyboardEvent): void {
+    if (!event.charCode || event.metaKey || (event.ctrlKey && !event.altKey)) return
+    this.pendingTextInsertion = true
+    this.clearPendingInsertionAfterEvent()
+  }
+
   onCompositionStart(): void {
     this.composing = true
     this.cancelPositionFrames()
@@ -308,11 +348,11 @@ export class TypewriterController {
     })
   }
 
-  /** The padding the first and last lines need to reach the target, whether the mode is on or not. */
-  private measurePadding(): { top: number; bottom: number } | undefined {
+  private recalculatePadding(): void {
+    this.paddingDirty = false
     const view = this.view
     const viewport = this.viewport
-    if (!view || !viewport || !viewport.isConnected || viewport.clientHeight <= 0) return undefined
+    if (!view || !viewport || !viewport.isConnected || viewport.clientHeight <= 0) return
 
     try {
       const box = viewportBox(viewport)
@@ -326,34 +366,28 @@ export class TypewriterController {
       const naturalScrollHeight = viewport.scrollHeight - this.topPadding - this.bottomPadding
       const lastNaturalTop = lastContentTop - this.topPadding
       const trailingAfterLast = naturalScrollHeight - lastNaturalTop
-      return calculateBoundaryPadding({
+      const padding = calculateBoundaryPadding({
         viewportHeight: box.height / box.scale,
         firstNaturalTop,
         trailingAfterLast,
       })
+
+      if (
+        Math.abs(padding.top - this.topPadding) <= 0.5 &&
+        Math.abs(padding.bottom - this.bottomPadding) <= 0.5
+      )
+        return
+
+      this.topPadding = padding.top
+      this.bottomPadding = padding.bottom
+      this.programmaticScrollUntil = performance.now() + 200
+      view.dom.style.setProperty('--typewriter-padding-top', `${padding.top}px`)
+      view.dom.style.setProperty('--typewriter-padding-bottom', `${padding.bottom}px`)
+      viewport.dataset.typewriterTopPadding = padding.top.toFixed(2)
+      viewport.dataset.typewriterBottomPadding = padding.bottom.toFixed(2)
     } catch {
       // Layout can be temporarily unavailable while Milkdown updates its DOM.
-      return undefined
     }
-  }
-
-  private recalculatePadding(): void {
-    this.paddingDirty = false
-    const padding = this.measurePadding()
-    if (!padding || !this.view || !this.viewport) return
-    if (
-      Math.abs(padding.top - this.topPadding) <= 0.5 &&
-      Math.abs(padding.bottom - this.bottomPadding) <= 0.5
-    )
-      return
-
-    this.topPadding = padding.top
-    this.bottomPadding = padding.bottom
-    this.programmaticScrollUntil = performance.now() + 200
-    this.view.dom.style.setProperty('--typewriter-padding-top', `${padding.top}px`)
-    this.view.dom.style.setProperty('--typewriter-padding-bottom', `${padding.bottom}px`)
-    this.viewport.dataset.typewriterTopPadding = padding.top.toFixed(2)
-    this.viewport.dataset.typewriterBottomPadding = padding.bottom.toFixed(2)
   }
 
   private positionCaret(focusRequired = true): void {

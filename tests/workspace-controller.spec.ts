@@ -235,16 +235,18 @@ describe('WorkspaceController typewriter mode', () => {
     const metadata = new InMemoryMetadataRepository()
     const { controller } = await openWorkspace({ metadata })
     const store = metadata.setWorkspaceState.bind(metadata)
-    // The first write takes longer than the second.
-    let delay = 20
+    // The first write is still under way when the second change is made.
+    let finishFirst = () => {}
     metadata.setWorkspaceState = async (...change) => {
-      const wait = delay
-      delay = 0
-      await new Promise((resolve) => setTimeout(resolve, wait))
+      metadata.setWorkspaceState = store
+      await new Promise<void>((resolve) => (finishFirst = resolve))
       await store(...change)
     }
 
-    await Promise.all([controller.setTypewriterMode(false), controller.setTypewriterMode(true)])
+    const changes = [controller.setTypewriterMode(false), controller.setTypewriterMode(true)]
+    await settle()
+    finishFirst()
+    await Promise.all(changes)
 
     const stored = await metadata.getWorkspaceState('memory-workspace')
     expect(stored.typewriterEnabled).toBe(true)
