@@ -295,7 +295,7 @@ export class PersistenceCoordinator {
     }
 
     session.baseSnapshot = snapshot
-    const metadata = this.buildMetadata(snapshot, session.envelope)
+    const metadata = this.buildMetadata(session)
     try {
       await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
       this.uncommittedSave = undefined
@@ -372,17 +372,16 @@ export class PersistenceCoordinator {
   }
 
   // Words are counted in the bytes on disk: the editor may already hold newer text, and
-  // serializing it again is slow for a long document.
-  private buildMetadata(
-    snapshot: FileSnapshot,
-    envelope: EditableDocumentSession['envelope'],
-  ): DocumentMetadata {
+  // serializing it again is slow for a long document. The path is the session's: the snapshot
+  // keeps the one it was read or written under, which a rename or move leaves outdated.
+  private buildMetadata(session: EditableDocumentSession): DocumentMetadata {
+    const snapshot = session.baseSnapshot
     const selection = this.editor.getSelection()
-    const body = decodeBody(snapshot.bytes, envelope)
+    const body = decodeBody(snapshot.bytes, session.envelope)
     const wordCount = [...body.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)].length
     const now = new Date().toISOString()
     return {
-      path: snapshot.path,
+      path: session.path,
       cursorAnchor: Math.max(0, selection.anchor),
       cursorHead: Math.max(0, selection.head),
       scrollTop: Math.max(0, this.getScrollTop()),
@@ -402,7 +401,7 @@ export class PersistenceCoordinator {
     const session = this.session
     if (!session) return
     try {
-      const metadata = this.buildMetadata(session.baseSnapshot, session.envelope)
+      const metadata = this.buildMetadata(session)
       if (this.uncommittedSave === session) {
         await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
         this.uncommittedSave = undefined

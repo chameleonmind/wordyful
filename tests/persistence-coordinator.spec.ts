@@ -331,4 +331,24 @@ describe('PersistenceCoordinator', () => {
     const saved = await target.metadata.getDocumentState('memory-workspace', 'Draft.md')
     expect(saved?.wordCount).toBe(2)
   })
+
+  it('stores metadata under the new path when a saved document is renamed', async () => {
+    const target = await harness()
+    target.setMarkdown('# Saved\n')
+    target.coordinator.documentChanged(1)
+    await target.coordinator.flush('rename')
+    await target.filesystem.renameEntry('memory-workspace', 'Draft.md', 'Renamed.md')
+    await target.metadata.moveDocumentState('memory-workspace', 'Draft.md', 'Renamed.md')
+    target.coordinator.updatePath('Renamed.md')
+    vi.spyOn(target.editor, 'getSelection').mockReturnValue({ ...selection, anchor: 5, head: 5 })
+
+    await target.coordinator.flush('blur')
+
+    expect(await target.metadata.getDocumentState('memory-workspace', 'Draft.md')).toBeNull()
+    expect(await target.metadata.getDocumentState('memory-workspace', 'Renamed.md')).toMatchObject({
+      path: 'Renamed.md',
+      cursorAnchor: 5,
+      cursorHead: 5,
+    })
+  })
 })
