@@ -106,3 +106,11 @@ test('a long folder name and path stay inside the navigator', async ({ page }) =
   await expect(labels[0]!).toHaveAttribute('title', name)
   await expect(labels[1]!).toHaveAttribute('title', path)
 })
+
+test('the navigator is visible with reduced motion', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Browse files' }).click()
+  // Playwright counts a fully transparent element as visible.
+  await expect(page.locator('#workspace-navigator')).toHaveCSS('opacity', '1')
+})

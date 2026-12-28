@@ -1,11 +1,21 @@
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  computed,
+  markRaw,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 
 import { MilkdownEditorAdapter } from './adapters/milkdown/milkdown-adapter'
 import { createApplicationRuntime } from './application/runtime'
 import { WorkspaceController } from './application/workspace-controller'
 import ConflictDialog from './components/ConflictDialog.vue'
 import DocumentStatus from './components/DocumentStatus.vue'
+import LinkPopover from './components/LinkPopover.vue'
 import RecoveryDialog from './components/RecoveryDialog.vue'
 import ReloadConfirmDialog from './components/ReloadConfirmDialog.vue'
 import SaveErrorPanel from './components/SaveErrorPanel.vue'
@@ -13,6 +23,7 @@ import WelcomeState from './components/WelcomeState.vue'
 import WorkspaceNavigator from './components/WorkspaceNavigator.vue'
 
 import type { ApplicationState } from './application/workspace-controller'
+import type { LinkRequest } from './domain/contracts'
 
 const emptyState: ApplicationState = {
   screen: 'welcome',
@@ -35,6 +46,8 @@ const state = ref<ApplicationState>(emptyState)
 const navigatorOpen = ref(false)
 const reloadConfirmation = ref(false)
 const defaultEditorError = ref('')
+const linkRequest = shallowRef<LinkRequest | null>(null)
+const linkError = ref('')
 
 const port = new MilkdownEditorAdapter()
 const runtime = createApplicationRuntime()
@@ -49,6 +62,7 @@ const controller = markRaw(
   }),
 )
 let unsubscribeState = () => {}
+let unsubscribeLinkRequest = () => {}
 
 const activeDocument = computed(() =>
   state.value.entries.find(({ path }) => path === state.value.activePath),
@@ -70,7 +84,17 @@ const modalOpen = computed(
 watch(
   modalOpen,
   (open) => {
-    if (!open && !navigatorOpen.value) port.focus()
+    if (open) port.cancelLinkRequest()
+    else if (!navigatorOpen.value) port.focus()
+  },
+  { flush: 'post' },
+)
+
+// The link popover took focus from the editor. It goes back unless something else has it by now.
+watch(
+  linkRequest,
+  (request) => {
+    if (!request && document.activeElement === document.body) port.focus()
   },
   { flush: 'post' },
 )
@@ -88,6 +112,10 @@ async function openInDefaultEditor() {
   const error = await controller.openInDefaultEditor()
   // Another document may have been opened meanwhile, and must not get this message.
   if (state.value.activePath === path) defaultEditorError.value = error?.message ?? ''
+}
+
+function applyLink(href: string) {
+  linkError.value = port.execute({ type: 'set-link', href }).reason ?? ''
 }
 
 function restoreNavigatorFocus() {
@@ -119,6 +147,10 @@ onMounted(async () => {
   unsubscribeState = controller.subscribe((next) => {
     state.value = next
   })
+  unsubscribeLinkRequest = port.onLinkRequest((request) => {
+    linkRequest.value = request
+    linkError.value = ''
+  })
   window.addEventListener('keydown', onWindowKeydown)
   await controller.start()
   workspaceNavigator.value?.expandFirstFolders()
@@ -126,6 +158,7 @@ onMounted(async () => {
 
 onBeforeUnmount(async () => {
   unsubscribeState()
+  unsubscribeLinkRequest()
   controller.dispose()
   window.removeEventListener('keydown', onWindowKeydown)
   await port.destroy()
@@ -232,6 +265,14 @@ onBeforeUnmount(async () => {
     </div>
 
     <Teleport to="body">
+      <LinkPopover
+        v-if="linkRequest"
+        :request="linkRequest"
+        :error="linkError"
+        :get-coordinates="() => port.getLinkCoordinates()"
+        @apply="applyLink"
+        @cancel="port.cancelLinkRequest()"
+      />
       <ConflictDialog
         v-if="conflictOpen"
         @keep-editing="controller.keepEditing()"

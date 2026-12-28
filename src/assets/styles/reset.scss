@@ -119,7 +119,6 @@ th {
 
 @media (prefers-reduced-motion: reduce) {
   * {
-    animation-play-state: paused !important;
     transition: none !important;
     scroll-behavior: auto !important;
   }

@@ -59,7 +59,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 | ⌘⇧O       | Open or close the file navigator (Esc closes)  |
 | ⌘B / ⌘I   | Bold / italic                                  |
 | ⌘\`       | Inline code                                    |
-| ⌘K        | Link the selected text                         |
+| ⌘K        | Link the selected text, or edit the link there |
 | ⌘⇧7 / ⌘⇧8 | Ordered list / bullet list                     |
 | ⌘⌥0       | Paragraph                                      |
 | ⌘⌥1–3     | Heading 1–3                                    |

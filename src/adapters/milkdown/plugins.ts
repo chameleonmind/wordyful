@@ -58,7 +58,6 @@ import {
   textSchema,
   toggleEmphasisCommand,
   toggleInlineCodeCommand,
-  toggleLinkCommand,
   toggleStrongCommand,
   turnIntoTextCommand,
   wrapInBlockquoteCommand,
@@ -247,7 +246,6 @@ export const supportedCommandPlugins: MilkdownPlugin[] = [
   toggleEmphasisCommand,
   toggleStrongCommand,
   toggleInlineCodeCommand,
-  toggleLinkCommand,
 ].flat()
 
 export const supportedInputRulePlugins: MilkdownPlugin[] = [
@@ -514,16 +512,6 @@ export const formattingKeymap = $useKeymap('wordyfulFormatting', {
   InlineCode: {
     shortcuts: 'Mod-`',
     command: (ctx) => callCommand(ctx, toggleInlineCodeCommand),
-  },
-  Link: {
-    shortcuts: 'Mod-k',
-    command: (ctx) => () => {
-      const view = ctx.get(editorViewCtx)
-      if (view.composing || view.state.selection.empty) return false
-      const href = window.prompt('Link destination')?.trim() ?? ''
-      if (!href || !isSafeLinkDestination(href)) return false
-      return ctx.get(commandsCtx).call(toggleLinkCommand.key, { href })
-    },
   },
   OrderedList: {
     shortcuts: 'Mod-Shift-7',

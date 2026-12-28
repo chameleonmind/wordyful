@@ -125,6 +125,11 @@
   text-underline-offset: 0.16em;
 }
 
+.editor-root .ProseMirror .link-target {
+  border-radius: 3px;
+  background: var(--primary-soft);
+}
+
 .editor-root .ProseMirror hr {
   width: 4rem;
   margin-block: 2.5rem;
