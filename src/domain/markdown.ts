@@ -150,13 +150,9 @@ function positionOf(node: MarkdownNode): SourcePosition | undefined {
   return node.position?.start
 }
 
-function lineAt(source: string, line: number): string {
-  return source.split(/\r?\n/)[line - 1] ?? ''
-}
-
-function isFencedCode(node: MarkdownNode, source: string): boolean {
+function isFencedCode(node: MarkdownNode, lines: string[]): boolean {
   if (!node.position) return false
-  return /^[ ]{0,3}(?:`{3,}|~{3,})/.test(lineAt(source, node.position.start.line))
+  return /^[ ]{0,3}(?:`{3,}|~{3,})/.test(lines[node.position.start.line - 1] ?? '')
 }
 
 function addUnique(
@@ -173,6 +169,8 @@ function detectUnsupported(
   extendedAst: MarkdownNode,
 ): MarkdownDiagnostic[] {
   const found = new Map<UnsupportedCategory, MarkdownDiagnostic>()
+  // Split once: splitting for each code block made validation quadratic.
+  const lines = body.split('\n')
 
   walk(strictAst, (node) => {
     if (!allowedStrictNodes.has(node.type)) {
@@ -190,7 +188,7 @@ function detectUnsupported(
     if (node.type === 'heading' && (node.depth ?? 0) > 3)
       addUnique(found, 'heading-level', positionOf(node))
 
-    if (node.type === 'code' && !isFencedCode(node, body))
+    if (node.type === 'code' && !isFencedCode(node, lines))
       addUnique(found, 'indented-code', positionOf(node))
   })
 

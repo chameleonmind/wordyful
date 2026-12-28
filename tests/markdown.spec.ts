@@ -120,6 +120,20 @@ describe('unsupported syntax protection', () => {
       expect(prepared.diagnostics.map((item) => item.category)).toContain(category)
   })
 
+  it('finds the indented code block among fenced ones', async () => {
+    const fenced = '```ts\ncode\n```\n\n~~~\ncode\n~~~\n\n'
+    const source = `${fenced.repeat(3)}Text\n\n    indented\n\n${fenced}`
+    const line = source.split('\n').indexOf('    indented') + 1
+
+    for (const text of [source, source.replace(/\n/g, '\r\n')]) {
+      const prepared = await prepareDocument(encode(text))
+      expect(prepared.mode).toBe('read-only-unsupported')
+      if (prepared.mode !== 'read-only-unsupported') return
+      expect(prepared.diagnostics.map(({ category }) => category)).toEqual(['indented-code'])
+      expect(prepared.diagnostics[0]?.position?.line).toBe(line)
+    }
+  })
+
   it('does not mistake definition-like text inside code for a definition list', async () => {
     const prepared = await prepareDocument(encode('```text\nTerm\n: Definition\n```\n'))
     expect(prepared.mode).toBe('editable')
