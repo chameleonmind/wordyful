@@ -70,7 +70,8 @@ Markdown input rules also work as you type: `# `–`### `, `> `, `- `, `1. `, ` 
 
 ### Prerequisites
 
-- Node.js 22.22.2 or newer in the 22.x line, 24.15 or newer in 24.x, or 26 and later, and [pnpm](https://pnpm.io) 9 or newer
+- Node.js 22.22.2 or newer in the 22.x line, 24.15 or newer in 24.x, or 26 and later. pnpm warns about any other version. `.nvmrc` holds the version CI uses, so `nvm use` picks it.
+- [pnpm](https://pnpm.io) 10 or newer. It downloads and runs the exact version set as `packageManager` in `package.json`, whichever one you have installed.
 - For the desktop app: a stable Rust toolchain, 1.91 or newer (via [rustup](https://rustup.rs)) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform (on macOS, the Xcode Command Line Tools)
 - For browser tests, which run before each push: a Playwright Chromium build (`pnpm exec playwright install chromium`)
 
@@ -82,7 +83,9 @@ pnpm install
 
 pnpm 10 and later block dependency build scripts by default. The one this project needs, `@parcel/watcher`, is approved in `pnpm-workspace.yaml`.
 
-Installing also turns on the Git hook in `.githooks`, which runs the [browser tests before each push](#before-each-push). If you installed the dependencies before the hook was added, run `pnpm run prepare` once to turn it on.
+Installing also turns on the Git hook in `.githooks`, which runs the [browser tests and Rust checks before each push](#before-each-push). If you installed the dependencies before the hook was added, run `pnpm run prepare` once to turn it on.
+
+To move the project to another pnpm version, change `packageManager` and run `pnpm install`, which also records the version in `pnpm-lock.yaml`. CI uses the same version.
 
 ### Run
 
