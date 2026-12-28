@@ -576,13 +576,17 @@ fn open_workspace(root: &Path) -> Result<Connection, AppError> {
     let lock = migration_lock(root);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let metadata_directory = root.join(".wordyful");
-    fs::create_dir_all(&metadata_directory).map_err(|error| {
-        AppError::new(
-            ErrorCode::DatabaseFailed,
-            "Document metadata is unavailable.",
-        )
-        .detail(error.to_string())
-    })?;
+    // Not `create_dir_all`: it would bring back a workspace that was moved or deleted, as an
+    // empty folder.
+    if let Err(error) = fs::create_dir(&metadata_directory) {
+        if !metadata_directory.is_dir() {
+            return Err(AppError::new(
+                ErrorCode::DatabaseFailed,
+                "Document metadata is unavailable.",
+            )
+            .detail(error.to_string()));
+        }
+    }
     let database = metadata_directory.join("workspace.db");
     match open_database(&database, &WORKSPACE_SCHEMA) {
         Ok(connection) => Ok(connection),
@@ -1084,6 +1088,30 @@ mod tests {
         // Read through another connection, as the next session will.
         let connection = open_workspace(root.path()).unwrap();
         assert_eq!(document_paths(&connection), ["New.md"]);
+    }
+
+    /// An empty folder in its place would pass for the workspace the next time it is opened.
+    #[cfg(unix)]
+    #[test]
+    fn metadata_never_brings_back_a_workspace_that_was_moved() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("Novel");
+        fs::create_dir(&root).unwrap();
+        let database = WorkspaceDatabase::new(&root);
+        let store = |path: &'static str| {
+            database.with_connection(|connection| upsert_document(connection, &document(path)))
+        };
+        store("Old.md").unwrap();
+
+        fs::rename(&root, parent.path().join("Moved")).unwrap();
+        let error = store("Lost.md").unwrap_err();
+        assert_eq!(error.code, ErrorCode::DatabaseFailed);
+        assert!(!root.exists());
+
+        fs::rename(parent.path().join("Moved"), &root).unwrap();
+        store("New.md").unwrap();
+        let connection = open_workspace(&root).unwrap();
+        assert_eq!(document_paths(&connection), ["New.md", "Old.md"]);
     }
 
     #[cfg(unix)]

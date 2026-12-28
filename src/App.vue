@@ -124,13 +124,27 @@ async function retryWorkspace() {
   if (state.value.screen !== 'fatal-workspace-error') focusOpenedDocument()
 }
 
+/** The button in the empty workspace that opened the navigator, if one did. */
+let navigatorInvoker: HTMLElement | undefined
+
+function openNavigatorFrom(event: MouseEvent, open: () => void) {
+  navigatorInvoker = event.currentTarget as HTMLElement
+  open()
+}
+
 function restoreNavigatorFocus() {
-  void nextTick(() => navigatorButton.value?.focus())
+  const invoker = navigatorInvoker
+  void nextTick(() => {
+    // It is gone once a document was opened.
+    if (invoker?.isConnected) invoker.focus()
+    else navigatorButton.value?.focus()
+  })
 }
 
 // Only one drawer is open at a time.
 watch(navigatorOpen, (open) => {
   if (open) settingsOpen.value = false
+  else navigatorInvoker = undefined
 })
 
 function openSettings() {
@@ -268,14 +282,17 @@ onBeforeUnmount(async () => {
           <p v-if="hasDocuments">Open a document, or create one to begin writing.</p>
           <p v-else>Create a Markdown document to begin writing.</p>
           <div class="empty-workspace-actions">
-            <button type="button" @click="workspaceNavigator?.startCreateDocument()">
+            <button
+              type="button"
+              @click="openNavigatorFrom($event, () => workspaceNavigator?.startCreateDocument())"
+            >
               New Document
             </button>
             <button
               v-if="hasDocuments"
               class="browse-documents"
               type="button"
-              @click="workspaceNavigator?.show()"
+              @click="openNavigatorFrom($event, () => workspaceNavigator?.show())"
             >
               Browse Documents
             </button>

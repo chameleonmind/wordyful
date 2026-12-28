@@ -67,6 +67,22 @@ test('without its last used document, the workspace offers the others', async ({
   await expect(editorOf(page)).toBeFocused()
 })
 
+// Escape first cancels the new document, then closes the navigator.
+for (const [name, escapes] of [
+  ['New Document', 2],
+  ['Browse Documents', 1],
+] as const)
+  test(`closing the navigator returns focus to ${name}`, async ({ page }) => {
+    await lastUsedDocument(page, 'Drafts/Gone.md')
+    await page.goto('/')
+    const button = page.locator('.empty-workspace').getByRole('button', { name })
+    await button.click()
+    await expect(page.locator('#workspace-navigator :focus')).toHaveCount(1)
+    for (let press = 0; press < escapes; press++) await page.keyboard.press('Escape')
+    await expect(page.locator('#workspace-navigator')).toHaveCount(0)
+    await expect(button).toBeFocused()
+  })
+
 test('a last used document that cannot be read is named', async ({ page }) => {
   await filesystemMethod(
     page,

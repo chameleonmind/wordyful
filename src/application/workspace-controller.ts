@@ -118,15 +118,13 @@ export class WorkspaceController {
   /** Whether the window has a workspace, or is opening one. It never gets another. */
   private assigned = false
   /**
-   * Set until the workspace is open. If its contents could not be read, neither could its
+   * How far opening the workspace got. If its contents could not be read, neither could its
    * metadata, so the next refresh starts over instead of only reading the tree.
    */
-  private opening?: 'running' | 'failed'
+  private workspaceLoad: 'pending' | 'failed' | 'done' = 'pending'
   private scanQueued = false
   private scansRequested = 0
   private scanApplied = 0
-  /** Whether the last scan applied could read the workspace. */
-  private treeReadable = false
   private mutationInProgress = false
   /** Settles once the latest change to typewriter mode was stored, or could not be. */
   private typewriterChange: Promise<void> = Promise.resolve()
@@ -497,7 +495,7 @@ export class WorkspaceController {
   async refreshTree(): Promise<void> {
     const workspace = this.state.workspace
     if (!workspace) return
-    if (this.opening === 'failed') await this.loadWorkspace(workspace)
+    if (this.workspaceLoad === 'failed') await this.loadWorkspace(workspace)
     else await this.scanTree(workspace)
   }
 
@@ -512,7 +510,7 @@ export class WorkspaceController {
     await this.refreshTree()
     // After the scan, which would otherwise replace a conflict screen this reports, and not
     // once the scan has found the folder unavailable.
-    if (this.state.screen === 'fatal-workspace-error' || this.mutationInProgress) return
+    if (this.workspaceUnavailable || this.mutationInProgress) return
     await this.reconcileActiveDocument()
   }
 
@@ -525,48 +523,59 @@ export class WorkspaceController {
   }
 
   private async loadWorkspace(workspace: WorkspaceDescriptor): Promise<void> {
-    this.opening = 'running'
+    this.workspaceLoad = 'pending'
     try {
       await this.window.setTitle(`${workspace.displayName} — Wordyful`)
-      const lastChange = this.typewriterChange
-      this.patch({ metadataDegraded: this.typewriterUnstored })
-      try {
-        await this.metadata.migrate(workspace.id)
-      } catch (error) {
-        this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
-      }
-      let stored: WorkspaceState = { lastDocumentPath: null, typewriterEnabled: true }
-      try {
-        stored = await this.metadata.getWorkspaceState(workspace.id)
-      } catch {
-        this.patch({ metadataDegraded: true })
-      }
-      // A change made in the meantime, or never stored, is newer than what was read.
-      if (this.typewriterChange === lastChange && !this.typewriterUnstored)
-        this.applyTypewriterMode(stored.typewriterEnabled)
       this.watchWorkspace(workspace)
-      if (await this.scanTree(workspace))
-        await this.openLastUsedDocument(workspace, stored.lastDocumentPath)
-      else this.opening = 'failed'
+      // Before the metadata, which is in the workspace too: if that failed first and the scan
+      // then worked, the last used document would be taken for one that never existed.
+      await this.scanTree(workspace)
+      if (!this.workspaceUnavailable)
+        await this.openLastUsedDocument(workspace, await this.restoreWorkspaceState(workspace))
     } catch (error) {
-      if (this.opening) this.opening = 'failed'
       this.patch({
         screen: 'fatal-workspace-error',
         error: normalizeAppError(error, 'INVALID_PATH'),
       })
     }
+    if (this.workspaceLoad === 'pending') this.workspaceLoad = 'failed'
   }
 
-  /** Reads the tree. Returns whether the workspace could be read. */
-  private async scanTree(workspace: WorkspaceDescriptor): Promise<boolean> {
+  private get workspaceUnavailable(): boolean {
+    return this.state.screen === 'fatal-workspace-error'
+  }
+
+  /** Applies the stored settings. Returns the path of the last used document. */
+  private async restoreWorkspaceState(
+    workspace: WorkspaceDescriptor,
+  ): Promise<RelativePath | null> {
+    const lastChange = this.typewriterChange
+    this.patch({ metadataDegraded: this.typewriterUnstored })
+    try {
+      await this.metadata.migrate(workspace.id)
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
+    let stored: WorkspaceState = { lastDocumentPath: null, typewriterEnabled: true }
+    try {
+      stored = await this.metadata.getWorkspaceState(workspace.id)
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
+    // A change made in the meantime, or never stored, is newer than what was read.
+    if (this.typewriterChange === lastChange && !this.typewriterUnstored)
+      this.applyTypewriterMode(stored.typewriterEnabled)
+    return stored.lastDocumentPath
+  }
+
+  private async scanTree(workspace: WorkspaceDescriptor): Promise<void> {
     // Scans run concurrently and can finish out of order. A scan's result is dropped once a
     // later-requested scan has been applied, because it may predate a change the later one saw.
     const request = ++this.scansRequested
     try {
       const snapshot = await this.filesystem.scan(workspace.id)
-      if (request < this.scanApplied) return this.treeReadable
+      if (request < this.scanApplied) return
       this.scanApplied = request
-      this.treeReadable = true
       this.patch({
         entries: snapshot.entries,
         skippedPaths: snapshot.skipped,
@@ -574,18 +583,16 @@ export class WorkspaceController {
           ? this.prepared?.mode === 'read-only-unsupported'
             ? 'document-read-only'
             : 'document-editable'
-          : this.opening
-            ? this.state.screen
-            : 'workspace-empty',
+          : this.workspaceLoad === 'done'
+            ? 'workspace-empty'
+            : 'workspace-opening',
         error: undefined,
       })
     } catch (error) {
-      if (request < this.scanApplied) return this.treeReadable
+      if (request < this.scanApplied) return
       this.scanApplied = request
-      this.treeReadable = false
       this.patch({ screen: 'fatal-workspace-error', error: normalizeAppError(error) })
     }
-    return this.treeReadable
   }
 
   /** Opens the workspace without a document if the last used one is gone or cannot be read. */
@@ -604,7 +611,9 @@ export class WorkspaceController {
         if (error.code !== 'NOT_FOUND') openFailure = couldNotOpen(`“${path}”`, error)
       }
     }
-    this.opening = undefined
+    // It may have become unavailable meanwhile, and the screen says so.
+    if (this.workspaceUnavailable) return
+    this.workspaceLoad = 'done'
     // One that can be read without being listed is not a document of the workspace any more. Its
     // name may only differ in letter case now, which many volumes ignore.
     if (snapshot && this.state.entries.some((entry) => entry.path === path)) {

@@ -163,10 +163,17 @@ function launch({
     state: { lastDocumentPath, typewriterEnabled: true },
     recent,
   })
+  return { ...launchOn({ filesystem, metadata }, autoOpen), filesystem, metadata }
+}
+
+/** Starting the app again with the same disk and metadata is a second call. */
+function launchOn(
+  disk: { filesystem: InMemoryWorkspaceFilesystem; metadata: InMemoryMetadataRepository },
+  autoOpen = true,
+) {
   const window = stubWindow()
   const controller = new WorkspaceController({
-    filesystem,
-    metadata,
+    ...disk,
     window,
     scheduler: new InMemoryScheduler(),
     editor: stubEditor(),
@@ -174,7 +181,7 @@ function launch({
     setScrollTop: () => {},
     autoOpen,
   })
-  return { controller, filesystem, metadata, window }
+  return { controller, window }
 }
 
 /** Every screen the window shows, in order. */
@@ -271,7 +278,7 @@ describe('WorkspaceController when the workspace cannot be opened', () => {
       '“Essays” could not be opened. The workspace was moved.',
     ],
     [gone, 'The workspace could not be opened. The workspace was moved.'],
-  ])('names a chosen folder if it can', async (failure, message) => {
+  ])('names a chosen workspace if it can', async (failure, message) => {
     const { controller, filesystem } = launch({ autoOpen: false })
     await controller.start()
     vi.spyOn(filesystem, 'openWorkspace').mockRejectedValueOnce(failure)
@@ -370,9 +377,52 @@ describe('WorkspaceController when the contents of the workspace cannot be read'
     })
     controller.dispose()
   })
+
+  it('opens the last used document of one that becomes readable while it opens', async () => {
+    const { controller, filesystem, metadata } = launch()
+    let readable = false
+    const scan = filesystem.scan.bind(filesystem)
+    vi.spyOn(filesystem, 'scan').mockImplementation((id) => {
+      readable = true
+      return scan(id)
+    })
+    const getWorkspaceState = metadata.getWorkspaceState.bind(metadata)
+    vi.spyOn(metadata, 'getWorkspaceState').mockImplementation(async (id) => {
+      if (!readable) throw { code: 'DATABASE_FAILED', message: 'Metadata is unavailable.' }
+      return getWorkspaceState(id)
+    })
+    await controller.start()
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Part/Draft.md',
+      metadataDegraded: false,
+    })
+    controller.dispose()
+  })
 })
 
 describe('WorkspaceController when an open workspace becomes unavailable', () => {
+  it('does not call it ready when it disappears while its document opens', async () => {
+    const { controller, filesystem } = launch()
+    const watch = vi.spyOn(filesystem, 'watch')
+    vi.spyOn(filesystem, 'readDocument').mockImplementationOnce(async () => {
+      watch.mock.calls[0]![1]({ type: 'root-unavailable', reason: 'missing' })
+      throw { code: 'NOT_FOUND', message: 'The file or folder no longer exists.' }
+    })
+    await controller.start()
+    expect(controller.current).toMatchObject({
+      screen: 'fatal-workspace-error',
+      error: { message: expect.stringContaining('The workspace was moved') },
+    })
+
+    await controller.refreshTree()
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Part/Draft.md',
+    })
+    controller.dispose()
+  })
+
   it.each([
     [
       'missing',
@@ -395,18 +445,8 @@ describe('WorkspaceController when an open workspace becomes unavailable', () =>
 })
 
 describe('WorkspaceController with a last used document', () => {
-  /** Starts the app again on the same disk and metadata. */
   async function relaunch({ filesystem, metadata }: ReturnType<typeof launch>) {
-    const controller = new WorkspaceController({
-      filesystem,
-      metadata,
-      window: stubWindow(),
-      scheduler: new InMemoryScheduler(),
-      editor: stubEditor(),
-      getScrollTop: () => 0,
-      setScrollTop: () => {},
-      autoOpen: true,
-    })
+    const { controller } = launchOn({ filesystem, metadata })
     await controller.start()
     return controller
   }
