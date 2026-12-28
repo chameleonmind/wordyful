@@ -111,4 +111,19 @@ describe('MilkdownEditorAdapter.serialize', () => {
     expect(saved.ok).toBe(true)
     if (saved.ok) expect(parseNormalizedAst(saved.markdown)).toEqual(parseNormalizedAst(markdown))
   })
+
+  it.each([
+    ['code', '- ```\n  code\n  ```\n\n  after\n'],
+    ['a heading', '1. # Title\n\n   after\n'],
+    ['a quote', '- > quote\n\n  after\n'],
+    ['a list', '- - nested\n\n  after\n'],
+    ['a thematic break', '- ***\n\n  after\n'],
+  ])('keeps the content of a list item that starts with %s', async (_, markdown) => {
+    await adapter.mount(document.createElement('div'))
+    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown })
+
+    const saved = adapter.serialize()
+    expect(saved.ok).toBe(true)
+    if (saved.ok) expect(parseNormalizedAst(saved.markdown)).toEqual(parseNormalizedAst(markdown))
+  })
 })
