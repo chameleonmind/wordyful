@@ -180,6 +180,16 @@ export interface WindowAdapter {
   requestClose(handler: () => Promise<CloseDecision>): Unsubscribe
 }
 
+export interface Scheduler {
+  /** Milliseconds on the clock that `setTimer` delays are measured against. */
+  now(): number
+  /** Runs `callback` once after `delay` milliseconds. The result is only for `clearTimer`. */
+  setTimer(callback: () => void, delay: number): unknown
+  clearTimer(handle: unknown): void
+  /** Runs `callback` once, just before the next paint. */
+  nextFrame(callback: () => void): void
+}
+
 // Editor port: implemented by the Milkdown adapter; nothing past it sees ProseMirror objects.
 
 export interface TextSelection {
