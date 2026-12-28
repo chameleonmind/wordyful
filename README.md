@@ -186,11 +186,12 @@ The browser suites run against in-memory adapters, so they do not measure the Ta
 
 ### Before each push
 
-The browser tests run on your machine, not in CI, because GitHub often had no Mac free for them. `.githooks/pre-push` runs them on every `git push`, which takes about 15 seconds, and a failure stops the push.
+The browser tests and the Rust checks run on your machine, not in CI, because the GitHub Macs they need were often not free or got stuck. `.githooks/pre-push` runs them on every `git push`, and a failure stops the push. Both run at once and take about 15 seconds, or longer when Rust dependencies have to be compiled first.
 
+- The Rust checks are `cargo fmt --check`, Clippy with warnings as errors, and `cargo test`. Every push needs the Rust toolchain, even if it changes no Rust code.
 - They test the files in your folder, including uncommitted changes, not the commits being pushed.
-- If something already serves port 1420, such as `pnpm dev:app`, they test that instead of starting a server.
-- They run only on macOS, because they press ⌘ shortcuts, which the editor maps to Ctrl elsewhere. On other platforms the hook says so and lets the push through.
+- If something already serves port 1420, such as `pnpm dev:app`, the browser tests use that instead of starting a server.
+- They run only on macOS. The browser tests press ⌘ shortcuts, which the editor maps to Ctrl elsewhere, and the save path has macOS-only parts. On other platforms the hook says so and lets the push through.
 - `git push --no-verify` skips them. Nothing else will run them for you then.
 
 ### Continuous integration
@@ -200,7 +201,6 @@ The browser tests run on your machine, not in CI, because GitHub often had no Ma
 | Job              | Runner | Checks                                                                                     |
 | ---------------- | ------ | ------------------------------------------------------------------------------------------ |
 | Frontend         | Ubuntu | Typecheck, production bundle, oxlint, ESLint, Prettier, Vitest                             |
-| Rust             | macOS (Intel) | `cargo fmt --check`, Clippy with warnings as errors, `cargo test`                          |
 | Dependency audit | Ubuntu | `pnpm audit --prod` and `cargo audit` fail the run; `pnpm audit` with dev tools only reports |
 
 ## Documentation
