@@ -34,7 +34,7 @@ async function openConflict(page: Page) {
 async function openRecovery(page: Page) {
   await page.goto('/')
   // The last step of startup. Any sooner and the first document could pick up the draft.
-  await expect(page).toHaveTitle('Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
   await page.evaluate(async (module) => {
     const { InMemoryMetadataRepository } = await import(module)
     const { prototype } = InMemoryMetadataRepository

@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 
 test('the navigator says when a new window cannot be opened', async ({ page }) => {
   await page.goto('/')
-  await expect(page).toHaveTitle('Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
   await page.evaluate(async (module) => {
     const { BrowserWindowAdapter } = await import(module)
     const { prototype } = BrowserWindowAdapter
@@ -48,7 +48,7 @@ test('choosing the open document keeps its undo history and cursor', async ({ pa
 
 test('the navigator names a folder that could not be read', async ({ page }) => {
   await page.goto('/')
-  await expect(page).toHaveTitle('Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
   await page.evaluate(async (module) => {
     const { InMemoryWorkspaceFilesystem } = await import(module)
     const { prototype } = InMemoryWorkspaceFilesystem

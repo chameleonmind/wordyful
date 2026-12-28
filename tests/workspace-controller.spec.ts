@@ -9,6 +9,7 @@ import { WorkspaceController } from '../src/application/workspace-controller'
 import type {
   CloseDecision,
   EditorPort,
+  RecentWorkspace,
   SelectionSnapshot,
   WindowAdapter,
   WorkspaceFilesystem,
@@ -78,6 +79,7 @@ async function openWorkspace({
     setScrollTop,
   })
   await controller.openWorkspace()
+  await controller.openDocument('Draft.md', false)
   expect(controller.current.activePath).toBe('Draft.md')
   const scan = vi.spyOn(filesystem, 'scan')
   return { controller, filesystem, scan }
@@ -127,6 +129,379 @@ async function openWithInput() {
 
 const paths = (controller: WorkspaceController) =>
   controller.current.entries.map(({ path }) => path)
+
+const novel: RecentWorkspace = {
+  canonicalPath: '/writing/Novel',
+  displayName: 'Novel',
+  lastOpenedAt: '2026-12-02T10:00:00.000Z',
+  available: true,
+}
+const notes: RecentWorkspace = {
+  canonicalPath: '/writing/Notes',
+  displayName: 'Notes',
+  lastOpenedAt: '2026-12-01T10:00:00.000Z',
+  available: true,
+}
+
+/** An app that was used before, as it is when a window opens. */
+function launch({
+  autoOpen = true,
+  recent = [novel, notes],
+  lastDocumentPath = 'Part/Draft.md' as string | null,
+  documents = { 'Another.md': '# Another\n', 'Part/Draft.md': '# Draft\n' } as Record<
+    string,
+    string
+  >,
+} = {}) {
+  const filesystem = new InMemoryWorkspaceFilesystem({
+    documents: Object.fromEntries(
+      Object.entries(documents).map(([path, markdown]) => [path, encoder.encode(markdown)]),
+    ),
+  })
+  const metadata = new InMemoryMetadataRepository({
+    workspaceId: filesystem.descriptor.id,
+    state: { lastDocumentPath, typewriterEnabled: true },
+    recent,
+  })
+  const window = stubWindow()
+  const controller = new WorkspaceController({
+    filesystem,
+    metadata,
+    window,
+    scheduler: new InMemoryScheduler(),
+    editor: stubEditor(),
+    getScrollTop: () => 0,
+    setScrollTop: () => {},
+    autoOpen,
+  })
+  return { controller, filesystem, metadata, window }
+}
+
+/** Every screen the window shows, in order. */
+function screensOf(controller: WorkspaceController) {
+  const screens: string[] = []
+  controller.subscribe(({ screen }) => {
+    if (screens.at(-1) !== screen) screens.push(screen)
+  })
+  return screens
+}
+
+describe('WorkspaceController starting the app', () => {
+  it('opens the last used workspace with its last used document, and nothing before it', async () => {
+    const { controller, filesystem } = launch()
+    const reopen = vi.spyOn(filesystem, 'reopenWorkspace')
+    const screens = screensOf(controller)
+
+    await controller.start()
+
+    expect(reopen.mock.calls).toEqual([['/writing/Novel']])
+    expect(controller.current.activePath).toBe('Part/Draft.md')
+    expect(screens).toEqual(['workspace-opening', 'document-loading', 'document-editable'])
+    controller.dispose()
+  })
+
+  it('shows the welcome screen when no workspace was used yet', async () => {
+    const { controller } = launch({ recent: [] })
+    const screens = screensOf(controller)
+    await controller.start()
+    expect(screens).toEqual(['workspace-opening', 'welcome'])
+    controller.dispose()
+  })
+
+  it('shows the welcome screen when the recent workspaces cannot be read', async () => {
+    const { controller, metadata } = launch()
+    metadata.listRecentWorkspaces = () => Promise.reject(new Error('database is locked'))
+    await controller.start()
+    expect(controller.current).toMatchObject({ screen: 'welcome', metadataDegraded: true })
+    controller.dispose()
+  })
+
+  it('shows the welcome screen in a window opened for another workspace', async () => {
+    const { controller, filesystem } = launch({ autoOpen: false })
+    const reopen = vi.spyOn(filesystem, 'reopenWorkspace')
+    const screens = screensOf(controller)
+
+    await controller.start()
+
+    expect(screens).toEqual(['welcome'])
+    expect(controller.current.recentWorkspaces).toEqual([novel, notes])
+    expect(reopen).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController when the workspace cannot be opened', () => {
+  const gone = { code: 'NOT_FOUND', message: 'The workspace was moved.' }
+
+  it('starts on the welcome screen, names the workspace, and opens no other', async () => {
+    const { controller, filesystem } = launch()
+    const reopen = vi.spyOn(filesystem, 'reopenWorkspace').mockRejectedValue(gone)
+
+    await controller.start()
+
+    expect(reopen).toHaveBeenCalledTimes(1)
+    expect(controller.current).toMatchObject({
+      screen: 'welcome',
+      openFailure: '“Novel” could not be opened. The workspace was moved.',
+      recentWorkspaces: [novel, notes],
+    })
+    controller.dispose()
+  })
+
+  it('stays on the welcome screen, where another attempt can succeed', async () => {
+    const { controller, filesystem } = launch({ autoOpen: false })
+    await controller.start()
+    vi.spyOn(filesystem, 'reopenWorkspace').mockRejectedValueOnce(gone)
+
+    await controller.openWorkspace(notes.canonicalPath)
+    expect(controller.current).toMatchObject({
+      screen: 'welcome',
+      openFailure: '“Notes” could not be opened. The workspace was moved.',
+    })
+
+    await controller.openWorkspace(notes.canonicalPath)
+    expect(controller.current.screen).toBe('document-editable')
+    expect(controller.current.openFailure).toBeUndefined()
+    controller.dispose()
+  })
+
+  it.each([
+    [
+      { ...gone, path: '/writing/Essays' },
+      '“Essays” could not be opened. The workspace was moved.',
+    ],
+    [gone, 'The workspace could not be opened. The workspace was moved.'],
+  ])('names a chosen folder if it can', async (failure, message) => {
+    const { controller, filesystem } = launch({ autoOpen: false })
+    await controller.start()
+    vi.spyOn(filesystem, 'openWorkspace').mockRejectedValueOnce(failure)
+    await controller.openWorkspace()
+    expect(controller.current).toMatchObject({ screen: 'welcome', openFailure: message })
+    controller.dispose()
+  })
+
+  it('drops the message once a workspace is removed from the list', async () => {
+    const { controller, filesystem } = launch()
+    vi.spyOn(filesystem, 'reopenWorkspace').mockRejectedValue(gone)
+    await controller.start()
+    await controller.forgetRecentWorkspace(novel.canonicalPath)
+    expect(controller.current.recentWorkspaces).toEqual([notes])
+    expect(controller.current.openFailure).toBeUndefined()
+    controller.dispose()
+  })
+
+  it('opens one workspace when two are chosen at once', async () => {
+    const { controller, filesystem } = launch({ autoOpen: false })
+    await controller.start()
+    const reopen = vi.spyOn(filesystem, 'reopenWorkspace')
+    await Promise.all([
+      controller.openWorkspace(novel.canonicalPath),
+      controller.openWorkspace(notes.canonicalPath),
+    ])
+    expect(reopen.mock.calls).toEqual([[novel.canonicalPath]])
+    expect(controller.current.screen).toBe('document-editable')
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController when the contents of the workspace cannot be read', () => {
+  const unreadable = { code: 'PERMISSION_DENIED', message: 'Wordyful may not read it.' }
+
+  /** Neither the tree nor the metadata inside the workspace can be read. */
+  async function launchUnreadable() {
+    const app = launch()
+    const scan = vi.spyOn(app.filesystem, 'scan').mockRejectedValue(unreadable)
+    const migrate = vi.spyOn(app.metadata, 'migrate').mockRejectedValue(new Error('no access'))
+    const read = vi.spyOn(app.metadata, 'getWorkspaceState').mockRejectedValue(new Error('no'))
+    await app.controller.start()
+    return {
+      ...app,
+      makeReadable: () => [scan, migrate, read].forEach((spy) => spy.mockRestore()),
+    }
+  }
+
+  it('says that the workspace is unavailable', async () => {
+    const { controller } = await launchUnreadable()
+    expect(controller.current).toMatchObject({
+      screen: 'fatal-workspace-error',
+      error: unreadable,
+    })
+    controller.dispose()
+  })
+
+  it.each(['refreshTree', 'refreshWorkspace'] as const)(
+    'opens the last used document once %s can read them',
+    async (retry) => {
+      const { controller, makeReadable } = await launchUnreadable()
+      await controller[retry]()
+      expect(controller.current.screen).toBe('fatal-workspace-error')
+
+      makeReadable()
+      await controller[retry]()
+
+      expect(controller.current).toMatchObject({
+        screen: 'document-editable',
+        activePath: 'Part/Draft.md',
+        metadataDegraded: false,
+      })
+      controller.dispose()
+    },
+  )
+
+  it('opens the workspace when a change outside makes them readable', async () => {
+    const { controller, filesystem, makeReadable } = await launchUnreadable()
+    makeReadable()
+    await filesystem.createDocument(filesystem.descriptor.id, 'New.md')
+    await vi.waitFor(() => expect(controller.current.activePath).toBe('Part/Draft.md'))
+    expect(paths(controller)).toContain('New.md')
+    controller.dispose()
+  })
+
+  it('keeps typewriter mode as it was set while they could not be read', async () => {
+    const { controller, metadata, makeReadable } = await launchUnreadable()
+    const store = vi.spyOn(metadata, 'setWorkspaceState').mockRejectedValue(new Error('no'))
+    await controller.setTypewriterMode(false)
+    store.mockRestore()
+    makeReadable()
+    await controller.refreshTree()
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      typewriterEnabled: false,
+    })
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController when an open workspace becomes unavailable', () => {
+  it.each([
+    [
+      'missing',
+      'NOT_FOUND',
+      'The workspace was moved, renamed or deleted, or its drive is not connected.',
+    ],
+    ['permission', 'PERMISSION_DENIED', 'Wordyful does not have permission to read the workspace.'],
+    ['watcher-error', 'NOT_FOUND', 'Wordyful can no longer see changes in the workspace.'],
+  ] as const)('gives only the reason (%s)', async (reason, code, message) => {
+    const { controller, filesystem } = launch()
+    const watch = vi.spyOn(filesystem, 'watch')
+    await controller.start()
+    watch.mock.calls[0]![1]({ type: 'root-unavailable', reason })
+    expect(controller.current).toMatchObject({
+      screen: 'fatal-workspace-error',
+      error: { code, message },
+    })
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController with a last used document', () => {
+  /** Starts the app again on the same disk and metadata. */
+  async function relaunch({ filesystem, metadata }: ReturnType<typeof launch>) {
+    const controller = new WorkspaceController({
+      filesystem,
+      metadata,
+      window: stubWindow(),
+      scheduler: new InMemoryScheduler(),
+      editor: stubEditor(),
+      getScrollTop: () => 0,
+      setScrollTop: () => {},
+      autoOpen: true,
+    })
+    await controller.start()
+    return controller
+  }
+
+  it.each([
+    ['it is gone', 'Gone.md'],
+    ['there never was one', null],
+  ])('opens no document when %s', async (_, lastDocumentPath) => {
+    const { controller } = launch({ lastDocumentPath })
+    const screens = screensOf(controller)
+    await controller.start()
+    expect(screens).toEqual(['workspace-opening', 'workspace-empty'])
+    expect(controller.current.activePath).toBeUndefined()
+    expect(controller.current.openFailure).toBeUndefined()
+    controller.dispose()
+  })
+
+  it('names the document when it cannot be read, until another one opens', async () => {
+    const { controller, filesystem } = launch()
+    vi.spyOn(filesystem, 'readDocument').mockRejectedValueOnce({
+      code: 'PERMISSION_DENIED',
+      message: 'Wordyful no longer has permission to access this item.',
+    })
+    await controller.start()
+    expect(controller.current).toMatchObject({
+      screen: 'workspace-empty',
+      openFailure:
+        '“Part/Draft.md” could not be opened. Wordyful no longer has permission to access this item.',
+    })
+
+    expect(controller.current.activePath).toBeUndefined()
+
+    await controller.createDocument('New.md')
+    expect(controller.current.openFailure).toBeUndefined()
+    controller.dispose()
+  })
+
+  it('names the document when its folder cannot be read', async () => {
+    const { controller, filesystem } = launch()
+    filesystem.unreadableDirectories.add('Part')
+    vi.spyOn(filesystem, 'readDocument').mockRejectedValueOnce({
+      code: 'PERMISSION_DENIED',
+      message: 'Wordyful no longer has permission to access this item.',
+    })
+    await controller.start()
+    expect(controller.current.screen).toBe('workspace-empty')
+    expect(controller.current.openFailure).toMatch('“Part/Draft.md” could not be opened.')
+    controller.dispose()
+  })
+
+  it('opens no document when only another spelling of its name is left', async () => {
+    const { controller, filesystem } = launch()
+    const read = filesystem.readDocument.bind(filesystem)
+    // Like a volume that ignores letter case.
+    vi.spyOn(filesystem, 'readDocument').mockImplementation(async (id, path) => ({
+      ...(await read(id, path === 'Part/Draft.md' ? 'Part/draft.md' : path)),
+      path,
+    }))
+    await filesystem.renameEntry(filesystem.descriptor.id, 'Part/Draft.md', 'Part/draft.md')
+    await controller.start()
+    expect(controller.current.screen).toBe('workspace-empty')
+    expect(controller.current.openFailure).toBeUndefined()
+    controller.dispose()
+  })
+
+  it('counts a read-only document', async () => {
+    const app = launch({ documents: { 'Draft.md': '# Draft\n', 'Cover.md': '![](cover.png)\n' } })
+    await app.controller.start()
+    await app.controller.openDocument('Draft.md')
+    await app.controller.openDocument('Cover.md')
+    app.controller.dispose()
+
+    const controller = await relaunch(app)
+    expect(controller.current).toMatchObject({
+      screen: 'document-read-only',
+      activePath: 'Cover.md',
+    })
+    controller.dispose()
+  })
+
+  it.each([
+    ['renamed', 'renameEntry', 'Part/Draft.md', 'Part/Final.md', 'Part/Final.md'],
+    ['moved', 'moveEntry', 'Part/Draft.md', 'Draft.md', 'Draft.md'],
+    ['in a renamed folder', 'renameEntry', 'Part', 'Book', 'Book/Draft.md'],
+  ] as const)('keeps one that was %s', async (_, relocate, from, to, path) => {
+    const app = launch()
+    await app.controller.start()
+    expect(await app.controller[relocate](from, to)).toBe(true)
+    app.controller.dispose()
+
+    const controller = await relaunch(app)
+    expect(controller.current.activePath).toBe(path)
+    controller.dispose()
+  })
+})
 
 describe('WorkspaceController restoring the scroll position', () => {
   it('scrolls on the frame after the document loads', async () => {

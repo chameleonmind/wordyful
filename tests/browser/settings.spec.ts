@@ -75,7 +75,7 @@ test('the settings button shows only in the corner, on focus, or while the drawe
   page,
 }) => {
   await page.goto('/')
-  await expect(page).toHaveTitle('Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
   const button = settingsButton(page)
   await page.mouse.move(600, 400)
   await expect(button).toHaveCSS('opacity', '0')
@@ -170,7 +170,7 @@ test('the settings are there in an empty workspace, but not on the welcome scree
 
 test('a change that cannot be stored still works, and the status says so', async ({ page }) => {
   await page.goto('/')
-  await expect(page).toHaveTitle('Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
   await page.evaluate(async (module) => {
     const { InMemoryMetadataRepository } = await import(module)
     InMemoryMetadataRepository.prototype.setWorkspaceState = () =>
@@ -200,7 +200,7 @@ test('after the open document was moved to Trash, closing the drawer does not fo
 
 test('a document that finishes loading leaves focus in the drawer', async ({ page }) => {
   await page.goto('/')
-  await expect(page).toHaveTitle('Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
   await page.evaluate(async (module) => {
     const { InMemoryWorkspaceFilesystem } = await import(module)
     const { prototype } = InMemoryWorkspaceFilesystem

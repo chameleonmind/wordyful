@@ -8,16 +8,25 @@ import type {
   WorkspaceState,
 } from '../../domain/contracts'
 
+const within = (path: RelativePath, entry: RelativePath) =>
+  path === entry || path.startsWith(`${entry}/`)
+
 const key = (workspaceId: WorkspaceId, path: RelativePath) => `${workspaceId}\0${path}`
 
 export class InMemoryMetadataRepository implements MetadataRepository {
   private readonly workspace = new Map<WorkspaceId, WorkspaceState>()
   private readonly documents = new Map<string, DocumentMetadata>()
   private readonly drafts = new Map<string, RecoveryDraft>()
-  private readonly recent: RecentWorkspace[] = []
+  private readonly recent: RecentWorkspace[]
 
-  constructor(initial?: { workspaceId: WorkspaceId; state: WorkspaceState }) {
+  constructor(initial?: {
+    workspaceId: WorkspaceId
+    state: WorkspaceState
+    /** The last used workspace first. */
+    recent?: RecentWorkspace[]
+  }) {
     if (initial) this.workspace.set(initial.workspaceId, structuredClone(initial.state))
+    this.recent = structuredClone(initial?.recent ?? [])
   }
 
   async migrate(): Promise<void> {}
@@ -52,6 +61,13 @@ export class InMemoryMetadataRepository implements MetadataRepository {
   ): Promise<void> {
     this.moveRecords(this.documents, workspaceId, from, to)
     this.moveRecords(this.drafts, workspaceId, from, to)
+    const { lastDocumentPath: last } = this.workspaceState(workspaceId)
+    if (last && within(last, from))
+      await this.setWorkspaceState(workspaceId, {
+        lastDocumentPath: `${to}${last.slice(from.length)}`,
+      })
+    else if (last && within(last, to))
+      await this.setWorkspaceState(workspaceId, { lastDocumentPath: null })
   }
 
   /** Records already at the destination are stale, and are replaced as the database does. */
@@ -61,8 +77,6 @@ export class InMemoryMetadataRepository implements MetadataRepository {
     from: RelativePath,
     to: RelativePath,
   ): void {
-    const within = (path: RelativePath, entry: RelativePath) =>
-      path === entry || path.startsWith(`${entry}/`)
     const moved: T[] = []
     for (const [recordKey, record] of Array.from(records)) {
       if (!recordKey.startsWith(`${workspaceId}\0`)) continue

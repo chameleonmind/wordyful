@@ -138,6 +138,26 @@
   background: oklch(0.25 0.085 140);
 }
 
+.empty-workspace .browse-documents {
+  color: var(--ink);
+  background: var(--surface);
+}
+
+.empty-workspace .browse-documents:hover {
+  background: var(--surface-hover);
+}
+
+// Names what did not open.
+.open-failure {
+  margin: 1.2rem 0;
+  border-radius: 8px;
+  padding: 0.7rem 0.8rem;
+  color: oklch(0.31 0.055 38);
+  background: var(--warning-soft);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
 .workspace-error button,
 .unsupported-diagnostics button,
 .new-workspace-window {

@@ -172,7 +172,7 @@ fn measure_app() -> Result<Vec<Round>, Box<dyn Error>> {
 
     let app_data = app.path().app_data_dir()?;
     remove_folder(&app_data)?;
-    // The app opens a folder without asking only if it is in the recent list.
+    // The app starts with the last used workspace, the first in the recent list.
     metadata::record_recent(app.handle(), &root, "Benchmark").map_err(|error| error.message)?;
 
     let report = Arc::new(Mutex::new(None));

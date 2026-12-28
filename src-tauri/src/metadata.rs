@@ -342,10 +342,7 @@ pub async fn move_document_state(
     to: String,
 ) -> Result<(), AppError> {
     with_workspace_db(&manager, &workspace_id, move |connection| {
-        let transaction = immediate(connection)?;
-        move_paths(&transaction, "documents", &from, &to)?;
-        move_paths(&transaction, "recovery_drafts", &from, &to)?;
-        transaction.commit().map_err(database_error)
+        move_entry_state(connection, &from, &to)
     })
     .await
 }
@@ -367,28 +364,30 @@ pub async fn delete_entry_state(
 
 #[tauri::command]
 pub async fn list_recent_workspaces(app: AppHandle) -> Result<Vec<RecentWorkspaceDto>, AppError> {
-    blocking(move || {
-        let connection = open_global(&app)?;
-        let mut statement = connection
-            .prepare(
-                "SELECT canonical_path, display_name, last_opened_at
-                 FROM recent_workspaces ORDER BY last_opened_at DESC LIMIT 10",
-            )
-            .map_err(database_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                let canonical_path: String = row.get(0)?;
-                Ok(RecentWorkspaceDto {
-                    available: Path::new(&canonical_path).is_dir(),
-                    canonical_path,
-                    display_name: row.get(1)?,
-                    last_opened_at: row.get(2)?,
-                })
+    blocking(move || read_recent(&open_global(&app)?)).await
+}
+
+/// The recent workspaces, the last used one first. Their `last_opened_at` is when they were last
+/// used: when they were opened, or when a window that shows them last got focus.
+fn read_recent(connection: &Connection) -> Result<Vec<RecentWorkspaceDto>, AppError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT canonical_path, display_name, last_opened_at
+             FROM recent_workspaces ORDER BY last_opened_at DESC LIMIT 10",
+        )
+        .map_err(database_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            let canonical_path: String = row.get(0)?;
+            Ok(RecentWorkspaceDto {
+                available: Path::new(&canonical_path).is_dir(),
+                canonical_path,
+                display_name: row.get(1)?,
+                last_opened_at: row.get(2)?,
             })
-            .map_err(database_error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
-    })
-    .await
+        })
+        .map_err(database_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
 }
 
 #[tauri::command]
@@ -423,7 +422,7 @@ fn find_recent(connection: &Connection, path: &str) -> Result<(), AppError> {
         .ok_or_else(|| {
             AppError::new(
                 ErrorCode::InvalidPath,
-                "This workspace is no longer in the recent list. Open a new window to choose it again.",
+                "It is no longer in the recent list. Choose it again with Open Workspace.",
             )
             .path(path)
         })
@@ -458,6 +457,28 @@ fn insert_recent(
         )
         .map_err(database_error)?;
     transaction.commit().map_err(database_error)
+}
+
+/// Records, in the background, that a window with the workspace at `root` has focus now.
+pub(crate) fn record_use(app: AppHandle, root: PathBuf) {
+    let used_at = now();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Best effort: without it, another workspace may open the next time the app starts.
+        let _ =
+            open_global(&app).and_then(|connection| update_last_use(&connection, &root, &used_at));
+    });
+}
+
+/// Never adds a workspace: the user may have removed it from the list while it is open.
+fn update_last_use(connection: &Connection, root: &Path, used_at: &str) -> Result<(), AppError> {
+    connection
+        .execute(
+            "UPDATE recent_workspaces SET last_opened_at = ?2
+             WHERE canonical_path = ?1 AND last_opened_at < ?2",
+            params![root.to_string_lossy(), used_at],
+        )
+        .map(|_| ())
+        .map_err(database_error)
 }
 
 /// Runs `operation` on a blocking thread against the workspace's metadata database.
@@ -798,13 +819,37 @@ fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentMetada
     })
 }
 
-/// SQL that is true when `path` is the entry bound to `parameter` or lies inside it.
+/// SQL that is true when the path in `column` is the entry bound to `parameter` or lies inside it.
 ///
 /// `'0'` is the character after `'/'`, so the range covers exactly the paths that start with
 /// the entry and a slash. Unlike `LIKE`, which ignores ASCII case and has wildcards, it
 /// compares exactly, as a rename that only changes case needs, and it can use the index.
-fn within(parameter: &str) -> String {
-    format!("(path = {parameter} OR (path > {parameter} || '/' AND path < {parameter} || '0'))")
+fn within(column: &str, parameter: &str) -> String {
+    format!(
+        "({column} = {parameter}
+          OR ({column} > {parameter} || '/' AND {column} < {parameter} || '0'))"
+    )
+}
+
+/// Follows the entry `from`, and everything inside it, to `to` in all metadata.
+fn move_entry_state(connection: &mut Connection, from: &str, to: &str) -> Result<(), AppError> {
+    let transaction = immediate(connection)?;
+    move_paths(&transaction, "documents", from, to)?;
+    move_paths(&transaction, "recovery_drafts", from, to)?;
+    // As in `move_paths`, a last used document at the destination was something else.
+    let last = "last_document_path";
+    let (source, destination) = (within(last, "?1"), within(last, "?2"));
+    transaction
+        .execute(
+            &format!(
+                "UPDATE workspace_state SET {last} =
+                   CASE WHEN {source} THEN ?2 || substr({last}, length(?1) + 1) END
+                 WHERE {source} OR {destination}"
+            ),
+            [from, to],
+        )
+        .map_err(database_error)?;
+    transaction.commit().map_err(database_error)
 }
 
 /// Re-keys the rows of the entry `from`, and of everything inside it, to `to`.
@@ -817,7 +862,7 @@ fn move_paths(
     from: &str,
     to: &str,
 ) -> Result<(), AppError> {
-    let (source, destination) = (within("?1"), within("?2"));
+    let (source, destination) = (within("path", "?1"), within("path", "?2"));
     transaction
         .execute(
             &format!("DELETE FROM {table} WHERE {destination} AND NOT {source}"),
@@ -836,7 +881,7 @@ fn move_paths(
 fn delete_paths(transaction: &Transaction<'_>, table: &str, path: &str) -> Result<(), AppError> {
     transaction
         .execute(
-            &format!("DELETE FROM {table} WHERE {}", within("?1")),
+            &format!("DELETE FROM {table} WHERE {}", within("path", "?1")),
             [path],
         )
         .map_err(database_error)?;
@@ -1261,6 +1306,61 @@ mod tests {
         }
         assert!(refused(&connection, "/writing/novel"));
         assert!(find_recent(&connection, "/writing/0").is_ok());
+    }
+
+    #[test]
+    fn using_a_workspace_puts_it_first_but_never_back_in_the_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut connection =
+            open_database(&directory.path().join("app.db"), &GLOBAL_SCHEMA).unwrap();
+        let [novel, notes] = ["/writing/novel", "/writing/notes"].map(Path::new);
+        let recent = |connection: &Connection| -> Vec<String> {
+            let listed = read_recent(connection).unwrap();
+            listed.into_iter().map(|item| item.canonical_path).collect()
+        };
+        insert_recent(&mut connection, novel, "novel").unwrap();
+        insert_recent(&mut connection, notes, "notes").unwrap();
+        assert_eq!(recent(&connection), ["/writing/notes", "/writing/novel"]);
+
+        let earlier = now();
+        update_last_use(&connection, novel, &now()).unwrap();
+        assert_eq!(recent(&connection), ["/writing/novel", "/writing/notes"]);
+
+        // Windows report their focus concurrently, so an older one can arrive last.
+        update_last_use(&connection, notes, &earlier).unwrap();
+        assert_eq!(recent(&connection), ["/writing/novel", "/writing/notes"]);
+
+        connection
+            .execute(
+                "DELETE FROM recent_workspaces WHERE canonical_path = '/writing/novel'",
+                [],
+            )
+            .unwrap();
+        update_last_use(&connection, novel, &now()).unwrap();
+        assert_eq!(recent(&connection), ["/writing/notes"]);
+    }
+
+    #[test]
+    fn the_last_used_document_moves_with_its_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        let mut moved = |last: &str, from: &str, to: &str| {
+            let stored = patch(serde_json::json!({ "lastDocumentPath": last }));
+            patch_workspace_state(&connection, &stored).unwrap();
+            move_entry_state(&mut connection, from, to).unwrap();
+            workspace_state(&connection).0
+        };
+        let some = |path: &str| Some(path.to_owned());
+
+        assert_eq!(moved("Draft.md", "Draft.md", "Final.md"), some("Final.md"));
+        assert_eq!(
+            moved("Part/Draft.md", "Part", "Book"),
+            some("Book/Draft.md")
+        );
+        assert_eq!(moved("notes/A.md", "notes", "Notes"), some("Notes/A.md"));
+        assert_eq!(moved("Party/A.md", "Part", "Book"), some("Party/A.md"));
+        // It was removed outside Wordyful, and another document takes its place.
+        assert_eq!(moved("Gone.md", "Draft.md", "Gone.md"), None);
     }
 
     #[test]

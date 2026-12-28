@@ -19,6 +19,7 @@ export interface ApplicationRuntime {
   metadata: MetadataRepository
   window: WindowAdapter
   scheduler: Scheduler
+  /** Whether this window starts with the last used workspace. */
   autoOpen: boolean
 }
 
@@ -29,12 +30,13 @@ function fixtureBytes(id: string): Uint8Array {
 export function createApplicationRuntime(): ApplicationRuntime {
   const tauriInternals = (window as Window & { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__
   if (tauriInternals && Object.keys(tauriInternals).length > 0) {
+    const window = new TauriWindowAdapter()
     return {
       filesystem: new TauriWorkspaceFilesystem(),
       metadata: new TauriMetadataRepository(),
-      window: new TauriWindowAdapter(),
+      window,
       scheduler: new BrowserScheduler(),
-      autoOpen: false,
+      autoOpen: window.openedAtLaunch,
     }
   }
   return {
@@ -56,6 +58,14 @@ export function createApplicationRuntime(): ApplicationRuntime {
         lastDocumentPath: 'Drafts/A portable chapter.md',
         typewriterEnabled: true,
       },
+      recent: [
+        {
+          canonicalPath: '~/Documents/Manuscript',
+          displayName: 'Manuscript',
+          lastOpenedAt: '2026-12-01T10:00:00.000Z',
+          available: true,
+        },
+      ],
     }),
     window: new BrowserWindowAdapter(),
     scheduler: new BrowserScheduler(),

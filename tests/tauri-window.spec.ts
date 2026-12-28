@@ -39,3 +39,17 @@ describe('TauriWindowAdapter openWorkspaceWindow', () => {
     })
   })
 })
+
+describe('TauriWindowAdapter openedAtLaunch', () => {
+  it('is true only for the window the app starts with', async () => {
+    expect(new TauriWindowAdapter().openedAtLaunch).toBe(true)
+
+    let label = ''
+    mockIPC((_, args) => {
+      label = (args as { options: { label: string } }).options.label
+    })
+    await new TauriWindowAdapter().openWorkspaceWindow()
+    mockWindows(label)
+    expect(new TauriWindowAdapter().openedAtLaunch).toBe(false)
+  })
+})

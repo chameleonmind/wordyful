@@ -16,3 +16,11 @@ describe('Content Security Policy', () => {
     expect(devCsp.replace(/ ws:\/\/(localhost|127\.0\.0\.1):\d+/g, '')).toBe(csp)
   })
 })
+
+describe('windows', () => {
+  it('starts with one, under the label by which the app knows it', () => {
+    expect(config.app.windows).toHaveLength(1)
+    // Tauri's default label, "main", applies.
+    expect(config.app.windows[0]).not.toHaveProperty('label')
+  })
+})

@@ -136,11 +136,8 @@
   }
 
   async function run() {
-    const recent = await until('the recent folder', () =>
-      document.querySelector('.recent-workspace-row > button'),
-    )
-    recent.click()
-    await shown('A short note')
+    // It has no last used document, so the app starts without one.
+    await until('the workspace to open', () => document.querySelector('.empty-workspace'))
     await pause(300)
 
     const rounds = []
