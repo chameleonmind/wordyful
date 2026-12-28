@@ -3,14 +3,15 @@ mod file_metadata;
 pub mod filesystem_safety;
 mod frame;
 pub mod metadata;
+mod quit;
 pub mod workspace;
 
 use error::{AppError, ErrorCode};
-use tauri::{webview::PageLoadEvent, Manager, WindowEvent};
+use tauri::{webview::PageLoadEvent, AppHandle, Manager, WindowEvent};
 
 /// Runs blocking filesystem or SQLite work on Tauri's blocking thread pool.
 ///
-/// Every command is `async` and hands its I/O to this function, so a slow disk, a large
+/// Every command that does I/O is `async` and hands it to this function, so a slow disk, a large
 /// folder or a network volume never stalls the main thread, which also drives the UI of
 /// every window.
 pub(crate) async fn blocking<T, F>(work: F) -> Result<T, AppError>
@@ -40,10 +41,16 @@ pub fn context() -> tauri::Context {
 pub fn builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .manage(workspace::WorkspaceManager::default())
+        .manage(quit::QuitManager::default())
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            quit::macos::intercept(app.handle());
+            Ok(())
+        })
         .on_window_event(|window, event| {
             let manager = window.state::<workspace::WorkspaceManager>();
             match event {
-                WindowEvent::Destroyed => manager.release_window(window.label()),
+                WindowEvent::Destroyed => release_window(window.app_handle(), window.label()),
                 WindowEvent::Focused(true) => {
                     if let Some(root) = manager.window_root(window.label()) {
                         metadata::record_use(window.app_handle().clone(), root);
@@ -55,9 +62,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
         // A page that starts loading replaces the one that knew the window's session.
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Started {
-                webview
-                    .state::<workspace::WorkspaceManager>()
-                    .release_window(webview.window().label());
+                release_window(webview.app_handle(), webview.window().label());
             }
         })
         .plugin(tauri_plugin_dialog::init())
@@ -88,7 +93,19 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             metadata::discard_recovery_draft,
             metadata::list_recent_workspaces,
             metadata::forget_recent_workspace,
+            quit::register_quit_handler,
+            quit::answer_quit,
         ])
+}
+
+/// Lets go of what belonged to a window's page, because the window closed or the page is gone.
+fn release_window(app: &AppHandle, window_label: &str) {
+    app.state::<workspace::WorkspaceManager>()
+        .release_window(window_label);
+    let decision = app
+        .state::<quit::QuitManager>()
+        .release_window(window_label);
+    quit::reply(app, decision);
 }
 
 #[cfg(test)]
