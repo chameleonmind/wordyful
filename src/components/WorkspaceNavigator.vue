@@ -351,19 +351,14 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
 <template>
   <button
     v-if="open"
-    class="navigator-backdrop"
+    class="drawer-backdrop"
     type="button"
     aria-label="Close file browser"
     @click="close()"
   />
 
-  <aside
-    v-if="open"
-    id="workspace-navigator"
-    class="workspace-navigator"
-    aria-label="Files and folders"
-  >
-    <div class="navigator-heading">
+  <aside v-if="open" id="workspace-navigator" class="drawer" aria-label="Files and folders">
+    <div class="drawer-heading">
       <div class="workspace-identity">
         <p class="workspace-name" :title="state.workspace?.displayName">
           {{ state.workspace?.displayName }}
@@ -543,7 +538,7 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
     <button type="button" class="new-workspace-window" @click="openWorkspaceWindow">
       Open Workspace in New Window
     </button>
-    <p class="navigator-shortcut">⌘⇧O to open · Esc to close</p>
+    <p class="drawer-shortcut">⌘⇧O to open · Esc to close</p>
   </aside>
 
   <Teleport to="body">

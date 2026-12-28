@@ -30,7 +30,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 - **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why and offers to open the file in your default editor, so Wordyful never rewrites syntax it does not understand.
 - **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, or the window closes. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten. On macOS, a file keeps its Finder tags, other extended attributes, access control list, creation date and hidden flag.
 - **Conflict handling and recovery.** Clean files reload automatically when they change on disk. If you have unsaved edits when that happens, autosave pauses and you choose to keep editing, save a copy, or reload. A recovery draft is kept until each write succeeds, and Wordyful offers it back if it differs from the file on disk.
-- **Typewriter mode.** Keeps the line you are typing at a fixed height in the window.
+- **Typewriter mode.** Keeps the line you are typing at a fixed height in the window. It is on by default, and you can turn it off for a workspace in the workspace settings.
 - **Restored context.** Remembers the cursor and scroll position for each document, and the last document open in each workspace.
 
 ## Supported Markdown
@@ -57,6 +57,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 | --------- | ---------------------------------------------- |
 | ⌘S        | Save now (and check the file on disk)          |
 | ⌘⇧O       | Open or close the file navigator (Esc closes)  |
+| ⌘,        | Open or close workspace settings (Esc closes)  |
 | ⌘B / ⌘I   | Bold / italic                                  |
 | ⌘\`       | Inline code                                    |
 | ⌘K        | Link the selected text, or edit the link there |
@@ -143,7 +144,7 @@ Rust commands ──► filesystem / SQLite / native platform
 ```
 src/
 ├── App.vue                    Shell: wires components to the workspace controller, global shortcuts
-├── components/                Navigator, dialogs, status, welcome screen
+├── components/                Navigator, workspace settings, dialogs, status, welcome screen
 ├── application/               Workflow orchestration: workspace controller, autosave coordinator, runtime wiring
 ├── domain/
 │   ├── contracts.ts           Shared types and port interfaces, including EditorPort (read this first)
@@ -174,7 +175,7 @@ Key invariants (full list with requirement IDs in [`docs/04-system-architecture.
 | Data                       | Location                                                                                          |
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
 | Your documents             | The `.md` files in the folder you opened                                                          |
-| Per-workspace metadata     | `<workspace>/.wordyful/workspace.db`: cursor, scroll, word counts, recovery drafts. Safe to delete. |
+| Per-workspace metadata     | `<workspace>/.wordyful/workspace.db`: workspace settings, cursor, scroll, word counts, recovery drafts. Safe to delete. |
 | Recent workspaces          | `app.db` in the app data directory (macOS: `~/Library/Application Support/com.protolith-labs.wordyful/`) |
 
 The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries and symbolic links are skipped. If the workspace database can't be opened, it is renamed to `workspace.db.invalid-<timestamp>` and rebuilt.

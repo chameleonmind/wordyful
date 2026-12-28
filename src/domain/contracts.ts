@@ -273,8 +273,18 @@ export interface EditorPort {
   /** Never throws: a failure to serialize is returned. */
   serialize(): SerializeResult
   focus(): void
+  /**
+   * The scroll position to store, or 0 without an editable document. It is never negative, and
+   * only `restoreScrollTop` can read it: it does not depend on typewriter mode or on the height of
+   * the window, so that it brings back the same text after either has changed.
+   */
   getScrollTop(): number
+  /** Takes a position from `getScrollTop`. */
   restoreScrollTop(value: number): void
+  /**
+   * Turning the mode on moves the line with the caret into place at once. Turning it off leaves
+   * the visible text where it is, as far as the ends of the document allow.
+   */
   setTypewriterMode(enabled: boolean): void
   getSelection(): SelectionSnapshot
   execute(command: EditorCommand): { applied: boolean; reason?: string }

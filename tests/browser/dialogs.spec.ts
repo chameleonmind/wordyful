@@ -90,11 +90,13 @@ test('app shortcuts do nothing while a dialog is open', async ({ page }) => {
 
   await page.keyboard.press('Meta+s')
   await page.keyboard.press('Meta+Shift+o')
+  await page.keyboard.press('Meta+,')
   await page.waitForTimeout(100)
 
   // Even with nothing to save, ⌘S would store the document's state.
   expect(await stateWrites(page)).toBe(0)
   await expect(page.locator('#workspace-navigator')).toHaveCount(0)
+  await expect(page.locator('#workspace-settings')).toHaveCount(0)
   await expect(recoveryDialog(page)).toBeVisible()
 
   await recoveryDialog(page).getByRole('button', { name: 'Discard Recovery' }).click()
@@ -155,6 +157,23 @@ test('Escape closes a dialog before the navigator behind it', async ({ page }) =
 
   await page.keyboard.press('Escape')
   await expect(page.locator('#workspace-navigator')).toHaveCount(0)
+})
+
+test('Escape closes a dialog before the settings behind it', async ({ page }) => {
+  await page.goto('/')
+  await editorOf(page).click()
+  await conflictOnNextSave(page)
+  await page.keyboard.type('LOCAL_WORDS ')
+  await page.keyboard.press('Meta+,')
+  await expect(conflictDialog(page)).toBeVisible({ timeout: 3_000 })
+
+  await page.keyboard.press('Escape')
+  await expect(conflictDialog(page)).toHaveCount(0)
+  await expect(page.getByRole('switch', { name: 'Typewriter mode' })).toBeFocused()
+
+  await page.keyboard.press('Escape')
+  await expect(page.locator('#workspace-settings')).toHaveCount(0)
+  await expect(editorOf(page)).toBeFocused()
 })
 
 test('the recovery dialog waits for a choice and never defaults to discarding', async ({

@@ -1,7 +1,13 @@
 .writing-stage {
+  --editor-font-size: 1.16rem;
+  --editor-line-height: 1.72;
+  // With typewriter mode off, the last line has only the bottom padding below it (WRITE-012, and
+  // `LINES_BELOW_CARET` in `typewriter.ts`). The extra pixel makes up for rounding.
+  --three-lines: calc(3 * var(--editor-line-height) * var(--editor-font-size) + 1px);
+
   height: 100%;
   overflow: auto;
-  padding: 5.5rem clamp(1.25rem, 8vw, 8rem) 16vh;
+  padding: 5.5rem clamp(1.25rem, 8vw, 8rem) max(16vh, var(--three-lines));
   scrollbar-gutter: stable;
 }
 
@@ -29,8 +35,8 @@
   color: var(--ink);
   caret-color: var(--primary);
   font-family: var(--font-editor);
-  font-size: 1.16rem;
-  line-height: 1.72;
+  font-size: var(--editor-font-size);
+  line-height: var(--editor-line-height);
   font-optical-sizing: auto;
   text-wrap: wrap;
 }
@@ -185,11 +191,9 @@
 
 @media (max-width: 700px) {
   .writing-stage {
-    padding: 5rem 1rem 12vh;
-  }
+    --editor-font-size: 1.08rem;
 
-  .editor-root .ProseMirror {
-    font-size: 1.08rem;
+    padding: 5rem 1rem max(12vh, var(--three-lines));
   }
 
   .editor-root .ProseMirror h1 {
