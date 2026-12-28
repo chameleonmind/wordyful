@@ -14,7 +14,7 @@ use wordyful_lib::filesystem_safety::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
 const OLD_BYTES: &[u8] = b"# Old\n\nComplete old content.\n";
 const NEW_BYTES: &[u8] = b"# New\n\nComplete new content.\n";
@@ -241,6 +241,284 @@ fn failure_at_every_checkpoint_leaves_only_a_complete_known_version() {
         };
         assert_eq!(disk, expected_disk, "failed at {failed_checkpoint:?}");
         assert!(temp_files(path.parent().unwrap()).is_empty());
+    }
+}
+
+/// A document that has a second name, which is returned last.
+#[cfg(unix)]
+fn hard_linked_file(bytes: &[u8]) -> (TempDir, PathBuf, PathBuf) {
+    let (root, path) = markdown_file(bytes);
+    let other = root.path().join("other-name.md");
+    fs::hard_link(&path, &other).expect("link a second name");
+    (root, path, other)
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_a_hard_linked_file_updates_every_name() {
+    // One shorter and one longer than the old content.
+    for bytes in [&b"short"[..], &[b'x'; 4096][..]] {
+        let (root, path, other) = hard_linked_file(OLD_BYTES);
+        let before = read_markdown(&path).unwrap();
+
+        let result =
+            conditional_atomic_replace(write_request(&path, before.hash, bytes, 1), &mut NoFaults)
+                .expect("overwrite in place");
+
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&other).unwrap(), bytes);
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
+        assert_eq!(result.snapshot.identity, before.identity);
+        assert_eq!(
+            result.modified,
+            fs::metadata(&path).unwrap().modified().unwrap()
+        );
+        assert!(temp_files(root.path()).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_save_of_a_hard_linked_file_leaves_a_complete_version_under_every_name() {
+    let checkpoints = [
+        (WriteCheckpoint::AfterFinalValidation, OLD_BYTES),
+        (WriteCheckpoint::AfterOverwrite, OLD_BYTES),
+        (WriteCheckpoint::AfterReplacement, NEW_BYTES),
+        (WriteCheckpoint::AfterDirectorySync, NEW_BYTES),
+    ];
+    for (failed_checkpoint, expected_disk) in checkpoints {
+        let (root, path, other) = hard_linked_file(OLD_BYTES);
+        let mut injector = |checkpoint| {
+            if checkpoint == failed_checkpoint {
+                Err(io::Error::other("injected write-stage failure"))
+            } else {
+                Ok(())
+            }
+        };
+
+        let error = conditional_atomic_replace(
+            write_request(&path, sha256(OLD_BYTES), NEW_BYTES, 1),
+            &mut injector,
+        )
+        .expect_err("checkpoint must fail");
+
+        assert!(
+            matches!(
+                error,
+                PersistenceError::WriteFailed { checkpoint, replaced, .. }
+                    if checkpoint == failed_checkpoint && replaced == (expected_disk == NEW_BYTES)
+            ),
+            "unexpected error {error:?}"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            expected_disk,
+            "{failed_checkpoint}"
+        );
+        assert_eq!(
+            fs::read(&other).unwrap(),
+            expected_disk,
+            "{failed_checkpoint}"
+        );
+        assert!(temp_files(root.path()).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_of_another_name_waits_for_an_overwrite_to_finish() {
+    let (_root, path, other) = hard_linked_file(OLD_BYTES);
+    let mut reader = None;
+    let mut injector = |checkpoint| {
+        if checkpoint == WriteCheckpoint::AfterOverwrite {
+            let other = other.clone();
+            reader = Some(thread::spawn(move || read_markdown(&other).unwrap().bytes));
+            // Long enough for a reader that does not wait to see the new bytes.
+            thread::sleep(Duration::from_millis(200));
+            return Err(io::Error::other("the new bytes are taken back"));
+        }
+        Ok(())
+    };
+
+    conditional_atomic_replace(
+        write_request(&path, sha256(OLD_BYTES), NEW_BYTES, 1),
+        &mut injector,
+    )
+    .expect_err("checkpoint must fail");
+
+    assert_eq!(reader.unwrap().join().unwrap(), OLD_BYTES);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_protected_hard_linked_file_is_replaced() {
+    let (_root, path, other) = hard_linked_file(OLD_BYTES);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    conditional_atomic_replace(
+        write_request(&path, sha256(OLD_BYTES), NEW_BYTES, 1),
+        &mut NoFaults,
+    )
+    .expect("the text is saved");
+
+    assert_eq!(fs::read(&path).unwrap(), NEW_BYTES);
+    assert_eq!(fs::read(&other).unwrap(), OLD_BYTES);
+}
+
+#[cfg(target_os = "macos")]
+mod macos_metadata {
+    use super::*;
+    use std::{
+        fs::{File, FileTimes},
+        os::macos::fs::{FileTimesExt, MetadataExt as _},
+        process::Command,
+        time::SystemTime,
+    };
+
+    fn save(path: &Path) -> Result<(), PersistenceError> {
+        let hash = read_markdown(path).unwrap().hash;
+        conditional_atomic_replace(write_request(path, hash, NEW_BYTES, 1), &mut NoFaults)?;
+        assert_eq!(fs::read(path).unwrap(), NEW_BYTES);
+        Ok(())
+    }
+
+    fn run(program: &str, arguments: &[&str], path: &Path) -> String {
+        let output = Command::new(program)
+            .args(arguments)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{program} failed: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The entries of the file's access control list, as `ls` prints them.
+    fn access_list(path: &Path) -> Vec<String> {
+        run("/bin/ls", &["-le"], path)
+            .lines()
+            .skip(1)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_save_keeps_extended_attributes_that_still_hold() {
+        let (_root, path) = markdown_file(OLD_BYTES);
+        let mut finder_info = [0; 32];
+        finder_info[9] = 0x0c; // The red label.
+        let kept: [(&str, &[u8]); 6] = [
+            // Not a real property list: the value is copied as it is.
+            ("com.apple.metadata:_kMDItemUserTags", b"Red\n6"),
+            ("com.apple.FinderInfo", &finder_info),
+            ("com.apple.ResourceFork", b"resource fork"),
+            (
+                "com.apple.quarantine",
+                b"0081;00000000;Safari;11111111-2222-3333-4444-555555555555",
+            ),
+            ("com.apple.TextEncoding", b"UTF-8;134217984"),
+            ("org.example.note", b"anything"),
+        ];
+        for (name, value) in kept {
+            xattr::set(&path, name, value).unwrap();
+        }
+        // The suffix is how an attribute's owner ties it to the exact content.
+        xattr::set(&path, "org.example.checksum#C", b"of the old text").unwrap();
+
+        save(&path).unwrap();
+
+        for (name, value) in kept {
+            assert_eq!(
+                xattr::get(&path, name).unwrap().as_deref(),
+                Some(value),
+                "{name}"
+            );
+        }
+        assert_eq!(xattr::get(&path, "org.example.checksum#C").unwrap(), None);
+    }
+
+    #[test]
+    fn a_save_drops_a_text_encoding_other_than_utf_8() {
+        let (_root, path) = markdown_file(OLD_BYTES);
+        xattr::set(&path, "com.apple.TextEncoding", b"macintosh;0").unwrap();
+
+        save(&path).unwrap();
+
+        assert_eq!(xattr::get(&path, "com.apple.TextEncoding").unwrap(), None);
+    }
+
+    #[test]
+    fn a_save_keeps_the_creation_date_hidden_flag_and_group() {
+        let (_root, path) = markdown_file(OLD_BYTES);
+        let created = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        File::open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_created(created))
+            .unwrap();
+        let current_group = fs::metadata(&path).unwrap().gid();
+        let groups = String::from_utf8(
+            Command::new("/usr/bin/id")
+                .arg("-G")
+                .output()
+                .unwrap()
+                .stdout,
+        );
+        let group = groups
+            .unwrap()
+            .split_whitespace()
+            .map(|group| group.parse().unwrap())
+            .find(|group| *group != current_group)
+            .expect("every macOS user is in several groups");
+        std::os::unix::fs::chown(&path, None, Some(group)).unwrap();
+        run("/usr/bin/chflags", &["hidden"], &path);
+        let started = SystemTime::now();
+
+        save(&path).unwrap();
+
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.created().unwrap(), created);
+        assert!(metadata.modified().unwrap() >= started - Duration::from_secs(1));
+        assert_eq!(metadata.gid(), group);
+        assert_eq!(metadata.st_flags() & libc::UF_HIDDEN, libc::UF_HIDDEN);
+    }
+
+    #[test]
+    fn a_save_keeps_the_access_list_as_it_was() {
+        let (root, path) = markdown_file(OLD_BYTES);
+        let without_list = root.path().join("without-list.md");
+        fs::write(&without_list, OLD_BYTES).unwrap();
+        run(
+            "/bin/chmod",
+            &["+a", "group:everyone deny writeextattr"],
+            &path,
+        );
+        xattr::set(&without_list, "org.example.note", b"anything").unwrap();
+        // New files in the folder, such as the temp file, start with this entry.
+        run(
+            "/bin/chmod",
+            &["+a", "group:everyone allow read,file_inherit"],
+            root.path(),
+        );
+        let before = access_list(&path);
+        assert_eq!(before.len(), 1);
+
+        save(&path).unwrap();
+        save(&without_list).unwrap();
+
+        assert_eq!(access_list(&path), before);
+        assert!(access_list(&without_list).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_may_not_be_deleted_fails_to_save_without_leaving_a_temp_file() {
+        let (root, path) = markdown_file(OLD_BYTES);
+        run("/bin/chmod", &["+a", "group:everyone deny delete"], &path);
+
+        let error = save(&path).expect_err("the file cannot be replaced");
+
+        assert_eq!(error.code(), ErrorCode::WriteFailed);
+        assert_eq!(fs::read(&path).unwrap(), OLD_BYTES);
+        assert!(temp_files(root.path()).is_empty());
+        run("/bin/chmod", &["-N"], &path);
     }
 }
 

@@ -1,4 +1,5 @@
 pub mod error;
+mod file_metadata;
 pub mod filesystem_safety;
 mod frame;
 pub mod metadata;

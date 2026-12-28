@@ -28,7 +28,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 - **Folder workspaces.** Open a folder (or a recent one) and browse its `.md` files in an overlay navigator. You can create, rename, move, and trash documents and folders. One workspace per window.
 - **Prose-first editing.** A custom Milkdown/ProseMirror editor with no block handles, slash menus, or visible Markdown punctuation.
 - **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why and offers to open the file in your default editor, so Wordyful never rewrites syntax it does not understand.
-- **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, or the window closes. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten.
+- **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, or the window closes. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten. On macOS, a file keeps its Finder tags, other extended attributes, access control list, creation date and hidden flag.
 - **Conflict handling and recovery.** Clean files reload automatically when they change on disk. If you have unsaved edits when that happens, autosave pauses and you choose to keep editing, save a copy, or reload. A recovery draft is kept until each write succeeds, and Wordyful offers it back if it differs from the file on disk.
 - **Typewriter mode.** Keeps the line you are typing at a fixed height in the window.
 - **Restored context.** Remembers the cursor and scroll position for each document, and the last document open in each workspace.
@@ -149,6 +149,7 @@ src/
 src-tauri/src/
 ├── workspace.rs               Workspace sessions, path containment, scanning, file operations, watcher
 ├── filesystem_safety.rs       Hash-conditional atomic replacement with fault-injection checkpoints
+├── file_metadata.rs           Carries tags, access lists and other metadata over to the replacement (macOS)
 ├── metadata.rs                Per-workspace and global SQLite stores, migrations
 ├── frame.rs                   Carries document bytes over IPC next to their JSON metadata
 └── error.rs                   AppError and the ErrorCode enum shared by every command
@@ -158,7 +159,7 @@ Key invariants (full list with requirement IDs in [`docs/04-system-architecture.
 
 - **Local-only.** No network requests, no remote assets, no telemetry.
 - **The `.md` file is canonical.** SQLite holds only disposable state. Losing or corrupting it must never block recovering a document.
-- **Conditional atomic writes.** Every write carries the content hash it expects to replace. If the file has changed since, the write is rejected with `EXTERNAL_CONFLICT`. Content hashes are the authority; timestamps are only hints.
+- **Conditional atomic writes.** Every write carries the content hash it expects to replace. If the file has changed since, the write is rejected with `EXTERNAL_CONFLICT`. Content hashes are the authority; timestamps are only hints. The one file not replaced by a rename is one with hard links: it is overwritten in place so that its other names see the change, with a complete temp copy next to it until that is done.
 - **Rust owns paths.** The frontend sends workspace-relative paths. Rust resolves them, rejects traversal and symlinks, and enforces containment.
 - **Ports, not platform calls.** Components never call `@tauri-apps/*` directly, and Milkdown/ProseMirror objects never cross `EditorPort`.
 
@@ -177,7 +178,7 @@ The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries 
 - `tests/*.spec.ts` (Vitest, jsdom) exercise domain and application logic against the in-memory adapters, with no Tauri and no real filesystem.
 - `tests/browser/*.spec.ts` (Playwright) drive the Vite-served app through the real editor and DOM, including a 100,000-word load-and-edit benchmark and typewriter alignment measurements.
 - `tests/fixtures/markdown/` holds the supported and unsupported Markdown fixtures that define the safe-editing subset.
-- `src-tauri/tests/filesystem_safety.rs` covers atomic replacement, stale-hash rejection, symlink refusal, and a failure injected at every write checkpoint.
+- `src-tauri/tests/filesystem_safety.rs` covers atomic replacement, stale-hash rejection, symlink refusal, hard links, kept file metadata, and a failure injected at every write checkpoint.
 
 The browser suites run against in-memory adapters, so they do not measure the Tauri IPC or disk path. Check those in `pnpm dev:app`.
 
