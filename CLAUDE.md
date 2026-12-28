@@ -63,7 +63,7 @@ Key invariants (see `docs/04-system-architecture.md` for full requirement IDs li
 
 ## Testing model
 
-- `tests/*.spec.ts` (vitest, jsdom) exercise domain/application logic against in-memory adapters — no Tauri, no real filesystem.
+- `tests/*.spec.ts` (vitest, jsdom) exercise domain/application logic against in-memory adapters — no Tauri, no real filesystem. The two application specs run in the `node` environment, so a browser global in the workspace controller or the autosave coordinator fails them; timers and frames come from the `Scheduler` port.
 - `tests/browser/*.spec.ts` (Playwright) drive the actual Vite-served app in a browser; same application workflows but through the real editor/DOM. CI runs neither them nor the Rust checks: `.githooks/pre-push` does, on every `git push` from macOS, so don't push with `--no-verify`.
 - `tests/fixtures/markdown/` contains supported vs. unsupported Markdown construct fixtures used to validate the editor's safe-editing subset (unsupported syntax must be detected, not silently mangled).
 - `src-tauri/tests/filesystem_safety.rs` covers Rust-side path containment/atomic-write guarantees directly.

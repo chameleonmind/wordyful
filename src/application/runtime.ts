@@ -1,3 +1,4 @@
+import { BrowserScheduler } from '../adapters/browser-scheduler'
 import { BrowserWindowAdapter } from '../adapters/browser-window'
 import { InMemoryMetadataRepository } from '../adapters/in-memory/metadata'
 import { InMemoryWorkspaceFilesystem } from '../adapters/in-memory/workspace'
@@ -6,12 +7,18 @@ import { TauriWindowAdapter } from '../adapters/tauri/window'
 import { TauriWorkspaceFilesystem } from '../adapters/tauri/workspace'
 import { sampleFixtures } from '../adapters/in-memory/fixtures'
 
-import type { MetadataRepository, WindowAdapter, WorkspaceFilesystem } from '../domain/contracts'
+import type {
+  MetadataRepository,
+  Scheduler,
+  WindowAdapter,
+  WorkspaceFilesystem,
+} from '../domain/contracts'
 
 export interface ApplicationRuntime {
   filesystem: WorkspaceFilesystem
   metadata: MetadataRepository
   window: WindowAdapter
+  scheduler: Scheduler
   autoOpen: boolean
 }
 
@@ -26,6 +33,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
       filesystem: new TauriWorkspaceFilesystem(),
       metadata: new TauriMetadataRepository(),
       window: new TauriWindowAdapter(),
+      scheduler: new BrowserScheduler(),
       autoOpen: false,
     }
   }
@@ -50,6 +58,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
       },
     }),
     window: new BrowserWindowAdapter(),
+    scheduler: new BrowserScheduler(),
     autoOpen: true,
   }
 }

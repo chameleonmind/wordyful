@@ -1,6 +1,8 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 
 import { InMemoryMetadataRepository } from '../src/adapters/in-memory/metadata'
+import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
 import { InMemoryWorkspaceFilesystem } from '../src/adapters/in-memory/workspace'
 import { WorkspaceController } from '../src/application/workspace-controller'
 
@@ -53,6 +55,8 @@ async function openWorkspace({
   editor = stubEditor(),
   window = stubWindow(),
   metadata = new InMemoryMetadataRepository(),
+  scheduler = new InMemoryScheduler(),
+  setScrollTop = (_value: number) => {},
 } = {}) {
   const filesystem = new InMemoryWorkspaceFilesystem({
     documents: {
@@ -65,9 +69,10 @@ async function openWorkspace({
     filesystem,
     metadata,
     window,
+    scheduler,
     editor,
     getScrollTop: () => 0,
-    setScrollTop: () => {},
+    setScrollTop,
   })
   await controller.openWorkspace()
   expect(controller.current.activePath).toBe('Draft.md')
@@ -119,6 +124,34 @@ async function openWithInput() {
 
 const paths = (controller: WorkspaceController) =>
   controller.current.entries.map(({ path }) => path)
+
+describe('WorkspaceController restoring the scroll position', () => {
+  it('scrolls on the frame after the document loads', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    await metadata.upsertDocumentState('memory-workspace', {
+      path: 'Draft.md',
+      cursorAnchor: 1,
+      cursorHead: 1,
+      scrollTop: 240,
+      wordCount: 1,
+      readingTimeMinutes: 1,
+      lastKnownHash: '',
+      lastModifiedNs: '0',
+      sizeBytes: 8,
+      lastOpenedAt: '',
+      updatedAt: '',
+    })
+    const scheduler = new InMemoryScheduler()
+    const setScrollTop = vi.fn<(value: number) => void>()
+    const { controller } = await openWorkspace({ metadata, scheduler, setScrollTop })
+    expect(setScrollTop).not.toHaveBeenCalled()
+
+    scheduler.runFrame()
+
+    expect(setScrollTop.mock.calls).toEqual([[240]])
+    controller.dispose()
+  })
+})
 
 describe('WorkspaceController watcher events', () => {
   it('does not rescan the tree when only file content changed', async () => {
@@ -264,7 +297,9 @@ describe('WorkspaceController when the editor cannot serialize', () => {
     let edit = (_event: { revision: number }) => {}
     let requestClose = async (): Promise<CloseDecision> => 'close'
     const close = vi.fn(async () => {})
+    const scheduler = new InMemoryScheduler()
     const { controller, filesystem } = await openWorkspace({
+      scheduler,
       editor: {
         ...stubEditor(),
         serialize: () =>
@@ -290,6 +325,7 @@ describe('WorkspaceController when the editor cannot serialize', () => {
     return {
       controller,
       filesystem,
+      scheduler,
       close,
       requestClose: () => requestClose(),
       edit: (revision: number) => edit({ revision }),
@@ -327,7 +363,8 @@ describe('WorkspaceController when the editor cannot serialize', () => {
     target.makeSerializable()
     target.edit(2)
     expect(controller.current.closeBlocked).toBe(false)
-    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'), 3_000)
+    target.scheduler.advance(750)
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'))
 
     expect(target.close).not.toHaveBeenCalled()
     expect(await target.requestClose()).toBe('close')
@@ -759,6 +796,7 @@ describe('WorkspaceController relocating the open document after a save', () => 
       }),
       metadata,
       window: stubWindow(),
+      scheduler: new InMemoryScheduler(),
       editor,
       getScrollTop: () => 0,
       setScrollTop: () => {},

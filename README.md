@@ -180,7 +180,7 @@ The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries 
 
 ## Testing
 
-- `tests/*.spec.ts` (Vitest, jsdom) exercise domain and application logic against the in-memory adapters, with no Tauri and no real filesystem.
+- `tests/*.spec.ts` (Vitest, jsdom) exercise domain and application logic against the in-memory adapters, with no Tauri and no real filesystem. The application specs run without jsdom, because that layer must not use browser globals.
 - `tests/browser/*.spec.ts` (Playwright) drive the Vite-served app through the real editor and DOM, including a 100,000-word load-and-edit benchmark and typewriter alignment measurements.
 - `tests/fixtures/markdown/` holds the supported and unsupported Markdown fixtures that define the safe-editing subset.
 - `src-tauri/tests/filesystem_safety.rs` covers atomic replacement, stale-hash rejection, symlink refusal, hard links, kept file metadata, and a failure injected at every write checkpoint.

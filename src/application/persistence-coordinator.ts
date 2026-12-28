@@ -9,6 +9,7 @@ import type {
   MetadataRepository,
   RelativePath,
   SaveState,
+  Scheduler,
   WorkspaceFilesystem,
 } from '../domain/contracts'
 import { normalizeAppError } from '../domain/contracts'
@@ -27,35 +28,23 @@ export type ReconcileResult =
   | { kind: 'reload'; snapshot: FileSnapshot }
   | { kind: 'conflict'; snapshot?: FileSnapshot }
 
-interface TimerPort {
-  now(): number
-  set(callback: () => void, delay: number): unknown
-  clear(handle: unknown): void
-}
-
 interface CoordinatorOptions {
   filesystem: WorkspaceFilesystem
   metadata: MetadataRepository
   editor: Pick<EditorPort, 'serialize' | 'getSelection'>
+  scheduler: Pick<Scheduler, 'now' | 'setTimer' | 'clearTimer'>
   getScrollTop?: () => number
   debounceMs?: number
-  timer?: TimerPort
   onStateChange?: (state: PersistenceViewState) => void
-}
-
-const systemTimer: TimerPort = {
-  now: () => Date.now(),
-  set: (callback, delay) => window.setTimeout(callback, delay),
-  clear: (handle) => window.clearTimeout(handle as number),
 }
 
 export class PersistenceCoordinator {
   private readonly filesystem: WorkspaceFilesystem
   private readonly metadata: MetadataRepository
   private readonly editor: Pick<EditorPort, 'serialize' | 'getSelection'>
+  private readonly scheduler: CoordinatorOptions['scheduler']
   private readonly getScrollTop: () => number
   private readonly debounceMs: number
-  private readonly timer: TimerPort
   private readonly onStateChange?: (state: PersistenceViewState) => void
   private session?: EditableDocumentSession
   private state: PersistenceViewState = { saveState: 'clean', metadataDegraded: false }
@@ -73,9 +62,9 @@ export class PersistenceCoordinator {
     this.filesystem = options.filesystem
     this.metadata = options.metadata
     this.editor = options.editor
+    this.scheduler = options.scheduler
     this.getScrollTop = options.getScrollTop ?? (() => 0)
     this.debounceMs = options.debounceMs ?? 750
-    this.timer = options.timer ?? systemTimer
     this.onStateChange = options.onStateChange
   }
 
@@ -122,7 +111,7 @@ export class PersistenceCoordinator {
   documentChanged(revision: number): void {
     if (!this.session || this.state.saveState === 'conflicted' || this.disposed) return
     this.session.revision = revision
-    this.deadline = this.timer.now() + this.debounceMs
+    this.deadline = this.scheduler.now() + this.debounceMs
     this.setState({ saveState: 'dirty', error: undefined })
     this.schedule()
   }
@@ -209,8 +198,8 @@ export class PersistenceCoordinator {
 
   private schedule(): void {
     this.cancelTimer()
-    const delay = Math.max(0, this.deadline - this.timer.now())
-    this.timerHandle = this.timer.set(() => {
+    const delay = Math.max(0, this.deadline - this.scheduler.now())
+    this.timerHandle = this.scheduler.setTimer(() => {
       this.timerHandle = undefined
       if (this.inFlight) {
         this.setState({ saveState: 'scheduled' })
@@ -275,7 +264,7 @@ export class PersistenceCoordinator {
       this.snapshot.saveState !== 'conflicted'
     ) {
       this.setState({ saveState: 'dirty', error: undefined })
-      if (this.deadline <= this.timer.now()) void this.startSave()
+      if (this.deadline <= this.scheduler.now()) void this.startSave()
       else this.schedule()
     }
     return result
@@ -452,7 +441,7 @@ export class PersistenceCoordinator {
 
   private cancelTimer(): void {
     if (this.timerHandle === undefined) return
-    this.timer.clear(this.timerHandle)
+    this.scheduler.clearTimer(this.timerHandle)
     this.timerHandle = undefined
   }
 }

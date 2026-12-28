@@ -1,6 +1,8 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 
 import { InMemoryMetadataRepository } from '../src/adapters/in-memory/metadata'
+import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
 import { InMemoryWorkspaceFilesystem } from '../src/adapters/in-memory/workspace'
 import { PersistenceCoordinator } from '../src/application/persistence-coordinator'
 import { prepareDocument } from '../src/domain/markdown'
@@ -22,6 +24,7 @@ async function harness(source = '# Draft\n') {
     documents: { 'Draft.md': encoder.encode(source) },
   })
   const metadata = new InMemoryMetadataRepository()
+  const scheduler = new InMemoryScheduler()
   let serialized: SerializeResult = { ok: true, markdown: '# Draft\n' }
   const editor = {
     serialize: () => serialized,
@@ -32,6 +35,7 @@ async function harness(source = '# Draft\n') {
     filesystem,
     metadata,
     editor,
+    scheduler,
     onStateChange: ({ saveState }) => states.push(saveState),
   })
   const snapshot = await filesystem.readDocument('memory-workspace', 'Draft.md')
@@ -48,6 +52,7 @@ async function harness(source = '# Draft\n') {
     filesystem,
     metadata,
     editor,
+    scheduler,
     coordinator,
     states,
     setMarkdown(next: string) {
@@ -77,19 +82,18 @@ function gateFirstWrite(target: Awaited<ReturnType<typeof harness>>) {
 
 describe('PersistenceCoordinator', () => {
   it('uses a 750 ms trailing debounce and writes only the latest revision', async () => {
-    vi.useFakeTimers()
     const target = await harness()
     const write = vi.spyOn(target.filesystem, 'atomicWrite')
 
     for (let revision = 1; revision <= 10; revision += 1) {
       target.setMarkdown(`# Draft ${revision}\n`)
       target.coordinator.documentChanged(revision)
-      await vi.advanceTimersByTimeAsync(100)
+      target.scheduler.advance(100)
     }
-    expect(write).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(649)
-    expect(write).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(1)
+    target.scheduler.advance(649)
+    expect(target.states).not.toContain('scheduled')
+    target.scheduler.advance(1)
+    expect(target.states).toContain('scheduled')
     await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1))
     await vi.waitFor(() => expect(target.coordinator.snapshot.saveState).toBe('clean'))
     expect(
@@ -97,39 +101,34 @@ describe('PersistenceCoordinator', () => {
         (await target.filesystem.readDocument('memory-workspace', 'Draft.md')).bytes,
       ),
     ).toBe('# Draft 10\n')
-    vi.useRealTimers()
   })
 
   it('keeps a newer revision dirty and saves it after an in-flight write', async () => {
-    vi.useFakeTimers()
     const target = await harness()
     const gate = gateFirstWrite(target)
 
     target.setMarkdown('# Revision one\n')
     target.coordinator.documentChanged(1)
-    await vi.advanceTimersByTimeAsync(750)
-    // Content hashing is real asynchronous work that fake timers do not wait for.
+    target.scheduler.advance(750)
+    // Content hashing is real asynchronous work that the scheduler does not wait for.
     await vi.waitFor(() => expect(gate.writes).toHaveLength(1))
     target.setMarkdown('# Revision two\n')
     target.coordinator.documentChanged(2)
-    await vi.advanceTimersByTimeAsync(750)
+    target.scheduler.advance(750)
     expect(gate.writes).toHaveLength(1)
     expect(target.coordinator.snapshot.saveState).toBe('scheduled')
     gate.release()
-    await vi.runAllTimersAsync()
     await vi.waitFor(() => expect(gate.writes).toHaveLength(2))
     await vi.waitFor(() => expect(target.coordinator.snapshot.saveState).toBe('clean'))
-    vi.useRealTimers()
   })
 
   it('does not rewrite the same content when a manual save lands during an autosave', async () => {
-    vi.useFakeTimers()
     const target = await harness()
     const gate = gateFirstWrite(target)
 
     target.setMarkdown('# One\n')
     target.coordinator.documentChanged(1)
-    await vi.advanceTimersByTimeAsync(750)
+    target.scheduler.advance(750)
     await vi.waitFor(() => expect(gate.writes).toHaveLength(1))
     target.setMarkdown('# Two\n')
     target.coordinator.documentChanged(2)
@@ -138,33 +137,30 @@ describe('PersistenceCoordinator', () => {
     expect(await saved).toBe(true)
 
     const statesAfterSave = target.states.length
-    expect(vi.getTimerCount()).toBe(0)
-    await vi.runAllTimersAsync()
+    expect(target.scheduler.pendingTimers).toBe(0)
+    target.scheduler.advance(10_000)
     expect(target.states.slice(statesAfterSave)).toEqual([])
     expect(gate.writes).toEqual(['# One\n', '# Two\n'])
     expect(target.coordinator.snapshot.saveState).toBe('clean')
-    vi.useRealTimers()
   })
 
   it('writes a newer revision once when a manual save waits on an autosave slower than the debounce', async () => {
-    vi.useFakeTimers()
     const target = await harness()
     const gate = gateFirstWrite(target)
 
     target.setMarkdown('# One\n')
     target.coordinator.documentChanged(1)
-    await vi.advanceTimersByTimeAsync(750)
+    target.scheduler.advance(750)
     await vi.waitFor(() => expect(gate.writes).toHaveLength(1))
     target.setMarkdown('# Two\n')
     target.coordinator.documentChanged(2)
     const saved = target.coordinator.flush('manual')
-    await vi.advanceTimersByTimeAsync(800)
+    target.scheduler.advance(800)
     gate.release()
     expect(await saved).toBe(true)
 
     expect(gate.writes).toEqual(['# One\n', '# Two\n'])
     expect(target.coordinator.snapshot.saveState).toBe('clean')
-    vi.useRealTimers()
   })
 
   it('writes once when two manual saves are requested together', async () => {
@@ -243,22 +239,20 @@ describe('PersistenceCoordinator', () => {
   )
 
   it('reports an autosave the editor cannot serialize and saves after the next edit', async () => {
-    vi.useFakeTimers()
     const target = await harness()
     const write = vi.spyOn(target.filesystem, 'atomicWrite')
     target.failSerialization()
     target.coordinator.documentChanged(1)
-    await vi.advanceTimersByTimeAsync(750)
+    target.scheduler.advance(750)
     expect(target.coordinator.snapshot.saveState).toBe('failed')
     expect(write).not.toHaveBeenCalled()
-    expect(vi.getTimerCount()).toBe(0)
+    expect(target.scheduler.pendingTimers).toBe(0)
 
     target.setMarkdown('# Next edit\n')
     target.coordinator.documentChanged(2)
-    await vi.advanceTimersByTimeAsync(750)
+    target.scheduler.advance(750)
     await vi.waitFor(() => expect(target.coordinator.snapshot.saveState).toBe('clean'))
     expect(write).toHaveBeenCalledTimes(1)
-    vi.useRealTimers()
   })
 
   it('keeps canonical success clean when metadata commit fails', async () => {

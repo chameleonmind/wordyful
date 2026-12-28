@@ -14,6 +14,7 @@ import type {
   RecentWorkspace,
   RecoveryDraft,
   SaveState,
+  Scheduler,
   TreeEntry,
   Unsubscribe,
   WindowAdapter,
@@ -57,6 +58,7 @@ interface ControllerOptions {
   filesystem: WorkspaceFilesystem
   metadata: MetadataRepository
   window: WindowAdapter
+  scheduler: Scheduler
   editor: EditorPort
   getScrollTop: () => number
   setScrollTop: (value: number) => void
@@ -67,6 +69,7 @@ export class WorkspaceController {
   private readonly filesystem: WorkspaceFilesystem
   private readonly metadata: MetadataRepository
   private readonly window: WindowAdapter
+  private readonly scheduler: Scheduler
   private readonly editor: EditorPort
   private readonly setScrollTop: (value: number) => void
   private readonly autoOpen: boolean
@@ -100,6 +103,7 @@ export class WorkspaceController {
     this.filesystem = options.filesystem
     this.metadata = options.metadata
     this.window = options.window
+    this.scheduler = options.scheduler
     this.editor = options.editor
     this.setScrollTop = options.setScrollTop
     this.autoOpen = options.autoOpen ?? false
@@ -107,6 +111,7 @@ export class WorkspaceController {
       filesystem: this.filesystem,
       metadata: this.metadata,
       editor: this.editor,
+      scheduler: this.scheduler,
       getScrollTop: options.getScrollTop,
       onStateChange: (persistence) => {
         this.patch({
@@ -546,7 +551,7 @@ export class WorkspaceController {
         baseSnapshot: snapshot,
         revision: 0,
       })
-      if (metadata) requestAnimationFrame(() => this.setScrollTop(metadata.scrollTop))
+      if (metadata) this.scheduler.nextFrame(() => this.setScrollTop(metadata.scrollTop))
       this.patch({
         screen: 'document-editable',
         activePath: snapshot.path,
