@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+import type { InvokeArgs } from '@tauri-apps/api/core'
 import type {
   AppError,
   AppErrorCode,
@@ -16,21 +17,19 @@ import type {
   WorkspaceId,
 } from '../../domain/contracts'
 import { normalizeAppError } from '../../domain/contracts'
+import { decodeFrame, encodeFrame } from './frame'
 
-interface WireSnapshot extends Omit<FileSnapshot, 'bytes'> {
-  bytes: number[] | Uint8Array
+import type { WireFrame } from './frame'
+
+/** A snapshot without its bytes, which follow it in the frame. */
+type WireSnapshot = Omit<FileSnapshot, 'bytes'>
+
+function snapshot(frame: WireFrame): FileSnapshot {
+  const { metadata, bytes } = decodeFrame<WireSnapshot>(frame)
+  return { ...metadata, bytes }
 }
 
-const snapshot = (value: WireSnapshot): FileSnapshot => ({
-  ...value,
-  bytes: value.bytes instanceof Uint8Array ? value.bytes : new Uint8Array(value.bytes),
-})
-
-async function command<T>(
-  name: string,
-  args?: Record<string, unknown>,
-  fallback?: AppErrorCode,
-): Promise<T> {
+async function command<T>(name: string, args?: InvokeArgs, fallback?: AppErrorCode): Promise<T> {
   try {
     return await invoke<T>(name, args)
   } catch (error) {
@@ -66,13 +65,11 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
   }
 
   async readDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
-    return snapshot(
-      await command<WireSnapshot>('read_document', { workspaceId, path }, 'READ_FAILED'),
-    )
+    return snapshot(await command<WireFrame>('read_document', { workspaceId, path }, 'READ_FAILED'))
   }
 
   async createDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
-    return snapshot(await command<WireSnapshot>('create_document', { workspaceId, path }))
+    return snapshot(await command<WireFrame>('create_document', { workspaceId, path }))
   }
 
   async createDirectory(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
@@ -96,11 +93,8 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
   }
 
   async atomicWrite(request: AtomicWriteRequest): Promise<FileSnapshot> {
-    return snapshot(
-      await command<WireSnapshot>('atomic_write', {
-        request: { ...request, bytes: Array.from(request.bytes) },
-      }),
-    )
+    const { bytes, ...metadata } = request
+    return snapshot(await command<WireFrame>('atomic_write', encodeFrame(metadata, bytes)))
   }
 
   async saveCopy(
@@ -109,13 +103,15 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
     suggestedName: string,
   ): Promise<ExternalSaveResult | null> {
     // Rust shows the save dialog, so the destination never passes through the webview.
-    const result = await unlessCancelled(
-      command<
-        { kind: 'workspace'; snapshot: WireSnapshot } | { kind: 'external'; displayPath: string }
-      >('save_copy', { workspaceId, suggestedName, bytes: Array.from(bytes) }),
+    const frame = await unlessCancelled(
+      command<WireFrame>('save_copy', encodeFrame({ workspaceId, suggestedName }, bytes)),
     )
-    return result?.kind === 'workspace'
-      ? { kind: 'workspace', snapshot: snapshot(result.snapshot) }
+    if (!frame) return null
+    const { metadata: result, bytes: saved } = decodeFrame<
+      { kind: 'workspace'; snapshot: WireSnapshot } | { kind: 'external'; displayPath: string }
+    >(frame)
+    return result.kind === 'workspace'
+      ? { kind: 'workspace', snapshot: { ...result.snapshot, bytes: saved } }
       : result
   }
 

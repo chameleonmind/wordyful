@@ -51,14 +51,14 @@ Rust commands -> filesystem / SQLite / native platform
 - `src/adapters/in-memory/` — deterministic fakes of the same ports, used so application/domain logic and browser tests run without Tauri, a filesystem, or a real database.
 - `src/adapters/milkdown/` — the Milkdown implementation of `EditorPort` (`milkdown-adapter.ts`, `plugins.ts` for the schema/keymaps/safe paste, `typewriter.ts`). Milkdown/ProseMirror objects must never leak past `EditorPort` into application or IPC code.
 - `src/components/` — presentational Vue components (`WorkspaceNavigator`, dialogs, status); `App.vue` wires them to the `WorkspaceController`.
-- `src-tauri/src/` — Rust commands: `workspace.rs`, `metadata.rs`, `filesystem_safety.rs`, `error.rs` (`AppError` and the `ErrorCode` enum, tested against the TypeScript `AppErrorCode` union), plus `lib.rs`/`main.rs`. Rust owns canonical path resolution, containment checks, atomic writes, SQLite, and trash/watcher integration — the frontend never constructs privileged absolute paths.
+- `src-tauri/src/` — Rust commands: `workspace.rs`, `metadata.rs`, `filesystem_safety.rs`, `error.rs` (`AppError` and the `ErrorCode` enum, tested against the TypeScript `AppErrorCode` union), `frame.rs`, plus `lib.rs`/`main.rs`. Rust owns canonical path resolution, containment checks, atomic writes, SQLite, and trash/watcher integration — the frontend never constructs privileged absolute paths.
 
 Key invariants (see `docs/04-system-architecture.md` for full requirement IDs like ARCH-001..009):
 
 - **Local-only**: no network requests, no remote editor assets, no telemetry.
 - **Canonical content is the `.md` file itself.** `.wordyful/workspace.db` (SQLite) holds only disposable state (cursor position, scroll, recovery drafts, word count) — its loss or corruption must never block recovering the real document.
 - **Conditional atomic writes**: every write carries an `expectedHash`; if disk content has since diverged, the write is rejected with `EXTERNAL_CONFLICT` rather than clobbering it. Timestamps are hints only; content hashes are the authority.
-- **Typed IPC**: commands use serializable request/response DTOs wrapped in a `Result<T, AppError>`-shaped pattern; errors normalize to one of the stable `AppErrorCode`s in `src/domain/contracts.ts`.
+- **Typed IPC**: commands use serializable request/response DTOs wrapped in a `Result<T, AppError>`-shaped pattern; errors normalize to one of the stable `AppErrorCode`s in `src/domain/contracts.ts`. Document bytes never travel as JSON: commands that carry them use the binary frame in `src-tauri/src/frame.rs` and `src/adapters/tauri/frame.ts`, which must change together.
 - Components must not call `@tauri-apps/*` directly — go through the adapter/port.
 
 ## Testing model

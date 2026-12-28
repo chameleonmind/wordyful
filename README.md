@@ -150,6 +150,7 @@ src-tauri/src/
 ├── workspace.rs               Workspace sessions, path containment, scanning, file operations, watcher
 ├── filesystem_safety.rs       Hash-conditional atomic replacement with fault-injection checkpoints
 ├── metadata.rs                Per-workspace and global SQLite stores, migrations
+├── frame.rs                   Carries document bytes over IPC next to their JSON metadata
 └── error.rs                   AppError and the ErrorCode enum shared by every command
 ```
 

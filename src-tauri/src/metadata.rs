@@ -1,5 +1,6 @@
 use crate::blocking;
 use crate::error::{AppError, ErrorCode};
+use crate::frame;
 use crate::workspace::WorkspaceManager;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -12,7 +13,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{
+    ipc::{Request, Response},
+    AppHandle, Manager, State,
+};
 
 const SCHEMA_VERSION: i64 = 1;
 
@@ -105,14 +109,21 @@ pub struct DocumentMetadataDto {
     pub updated_at: String,
 }
 
+/// Describes a recovery draft. Its Markdown follows it in the command's `frame`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryDraftDto {
     pub path: String,
     pub base_hash: String,
-    pub markdown_bytes: Vec<u8>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertRecoveryDraftDto {
+    pub workspace_id: String,
+    pub draft: RecoveryDraftDto,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -213,25 +224,28 @@ pub async fn get_recovery_draft(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
     path: String,
-) -> Result<Option<RecoveryDraftDto>, AppError> {
+) -> Result<Response, AppError> {
     with_workspace_db(&manager, &workspace_id, move |connection| {
-        connection
+        let found: Option<(RecoveryDraftDto, Vec<u8>)> = connection
             .query_row(
                 "SELECT path, base_hash, markdown_bytes, created_at, updated_at
                  FROM recovery_drafts WHERE path = ?1",
                 [path],
                 |row| {
-                    Ok(RecoveryDraftDto {
+                    let draft = RecoveryDraftDto {
                         path: row.get(0)?,
                         base_hash: row.get(1)?,
-                        markdown_bytes: row.get(2)?,
                         created_at: row.get(3)?,
                         updated_at: row.get(4)?,
-                    })
+                    };
+                    Ok((draft, row.get(2)?))
                 },
             )
             .optional()
-            .map_err(database_error)
+            .map_err(database_error)?;
+        // Without a draft, the metadata is `null` and no bytes follow it.
+        let (draft, markdown) = found.unzip();
+        frame::encode(&draft, &markdown.unwrap_or_default())
     })
     .await
 }
@@ -239,9 +253,13 @@ pub async fn get_recovery_draft(
 #[tauri::command]
 pub async fn upsert_recovery_draft(
     manager: State<'_, WorkspaceManager>,
-    workspace_id: String,
-    draft: RecoveryDraftDto,
+    request: Request<'_>,
 ) -> Result<(), AppError> {
+    let (request, markdown) = frame::decode::<UpsertRecoveryDraftDto>(&request)?;
+    let UpsertRecoveryDraftDto {
+        workspace_id,
+        draft,
+    } = request;
     with_workspace_db(&manager, &workspace_id, move |connection| {
         connection
             .execute(
@@ -254,7 +272,7 @@ pub async fn upsert_recovery_draft(
                 params![
                     draft.path,
                     draft.base_hash,
-                    draft.markdown_bytes,
+                    markdown,
                     draft.created_at,
                     draft.updated_at
                 ],
@@ -1070,13 +1088,12 @@ mod tests {
         let draft = RecoveryDraftDto {
             path: "Draft.md".into(),
             base_hash: "b".repeat(64),
-            markdown_bytes: b"candidate".to_vec(),
             created_at: now(),
             updated_at: now(),
         };
         connection.execute(
             "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![draft.path, draft.base_hash, draft.markdown_bytes, draft.created_at, draft.updated_at],
+            params![draft.path, draft.base_hash, b"candidate", draft.created_at, draft.updated_at],
         ).unwrap();
         let transaction = connection.transaction().unwrap();
         upsert_document(&transaction, &document("Draft.md")).unwrap();

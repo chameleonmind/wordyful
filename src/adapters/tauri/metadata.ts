@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 
+import type { InvokeArgs } from '@tauri-apps/api/core'
 import type {
   DocumentMetadata,
   MetadataRepository,
@@ -10,12 +11,14 @@ import type {
   WorkspaceState,
 } from '../../domain/contracts'
 import { normalizeAppError } from '../../domain/contracts'
+import { decodeFrame, encodeFrame } from './frame'
 
-interface WireDraft extends Omit<RecoveryDraft, 'markdownBytes'> {
-  markdownBytes: number[] | Uint8Array
-}
+import type { WireFrame } from './frame'
 
-async function command<T>(name: string, args?: Record<string, unknown>): Promise<T> {
+/** A draft without its Markdown, which follows it in the frame. */
+type WireDraft = Omit<RecoveryDraft, 'markdownBytes'>
+
+async function command<T>(name: string, args?: InvokeArgs): Promise<T> {
   try {
     return await invoke<T>(name, args)
   } catch (error) {
@@ -63,23 +66,17 @@ export class TauriMetadataRepository implements MetadataRepository {
     workspaceId: WorkspaceId,
     path: RelativePath,
   ): Promise<RecoveryDraft | null> {
-    const draft = await command<WireDraft | null>('get_recovery_draft', { workspaceId, path })
-    return draft
-      ? {
-          ...draft,
-          markdownBytes:
-            draft.markdownBytes instanceof Uint8Array
-              ? draft.markdownBytes
-              : new Uint8Array(draft.markdownBytes),
-        }
-      : null
+    const frame = await command<WireFrame>('get_recovery_draft', { workspaceId, path })
+    const { metadata, bytes } = decodeFrame<WireDraft | null>(frame)
+    return metadata ? { ...metadata, markdownBytes: bytes } : null
   }
 
   async upsertRecoveryDraft(workspaceId: WorkspaceId, draft: RecoveryDraft): Promise<void> {
-    await command('upsert_recovery_draft', {
-      workspaceId,
-      draft: { ...draft, markdownBytes: Array.from(draft.markdownBytes) },
-    })
+    const { markdownBytes, ...metadata } = draft
+    await command(
+      'upsert_recovery_draft',
+      encodeFrame({ workspaceId, draft: metadata }, markdownBytes),
+    )
   }
 
   async commitSuccessfulSave(workspaceId: WorkspaceId, state: DocumentMetadata): Promise<void> {
