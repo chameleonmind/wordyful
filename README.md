@@ -72,7 +72,7 @@ Markdown input rules also work as you type: `# `–`### `, `> `, `- `, `1. `, ` 
 
 - Node.js 22.22.2 or newer in the 22.x line, 24.15 or newer in 24.x, or 26 and later, and [pnpm](https://pnpm.io) 9 or newer
 - For the desktop app: a stable Rust toolchain, 1.91 or newer (via [rustup](https://rustup.rs)) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform (on macOS, the Xcode Command Line Tools)
-- For browser tests: a Playwright Chromium build (`pnpm exec playwright install chromium`)
+- For browser tests, which run before each push: a Playwright Chromium build (`pnpm exec playwright install chromium`)
 
 ### Install
 
@@ -81,6 +81,8 @@ pnpm install
 ```
 
 pnpm 10 and later block dependency build scripts by default. The one this project needs, `@parcel/watcher`, is approved in `pnpm-workspace.yaml`.
+
+Installing also turns on the Git hook in `.githooks`, which runs the [browser tests before each push](#before-each-push). If you installed the dependencies before the hook was added, run `pnpm run prepare` once to turn it on.
 
 ### Run
 
@@ -182,6 +184,14 @@ The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries 
 
 The browser suites run against in-memory adapters, so they do not measure the Tauri IPC or disk path. Check those in `pnpm dev:app`.
 
+### Before each push
+
+The browser tests run on your machine, not in CI, because GitHub often had no Mac free for them. `.githooks/pre-push` runs them on every `git push`, which takes about 15 seconds, and a failure stops the push.
+
+- They test the files in your folder, including uncommitted changes, not the commits being pushed.
+- If something already serves port 1420, such as `pnpm dev:app`, they test that instead of starting a server.
+- `git push --no-verify` skips them. Nothing else will run them for you then.
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push. It never rewrites files: lint and formatting problems fail the run.
@@ -189,7 +199,6 @@ The browser suites run against in-memory adapters, so they do not measure the Ta
 | Job              | Runner | Checks                                                                                     |
 | ---------------- | ------ | ------------------------------------------------------------------------------------------ |
 | Frontend         | Ubuntu | Typecheck, production bundle, oxlint, ESLint, Prettier, Vitest                             |
-| Browser tests    | macOS  | Playwright; the benchmark logs its timings but does not enforce its budgets; traces of failed tests are attached to the run                                 |
 | Rust             | macOS (Intel) | `cargo fmt --check`, Clippy with warnings as errors, `cargo test`                          |
 | Dependency audit | Ubuntu | `pnpm audit --prod` and `cargo audit` fail the run; `pnpm audit` with dev tools only reports |
 

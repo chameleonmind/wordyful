@@ -1,0 +1,15 @@
+#!/bin/sh
+# Runs the browser tests before each push. CI does not run them, because GitHub often had no Mac
+# free for them. `git push --no-verify` skips them.
+
+# Git lists what is pushed on stdin. A deleted branch has an all-zero local hash and needs no tests.
+pushes_code=false
+while read -r _ local_hash _; do
+  case $local_hash in
+    *[!0]*) pushes_code=true ;;
+  esac
+done
+$pushes_code || exit 0
+
+echo 'Running the browser tests before pushing (git push --no-verify skips them)...'
+exec pnpm test:browser --forbid-only --reporter=dot
