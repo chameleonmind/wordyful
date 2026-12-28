@@ -1,0 +1,38 @@
+# Wordyful
+
+The language of a local-first desktop editor that shows Markdown as styled prose and keeps ordinary `.md` files as the real documents.
+
+## Language
+
+### Files
+
+**Workspace**:
+One directory the user selected, with everything below it.
+_Avoid_: Project, vault, library
+
+**Workspace settings**:
+The choices that apply to one workspace and every document in it, such as whether typewriter mode is on. Losing them only brings back the defaults.
+_Avoid_: Preferences, options, app settings
+
+**Document**:
+A `.md` file in a workspace.
+_Avoid_: Note, page
+
+**Unsupported Markdown**:
+Syntax outside the subset Wordyful can edit without changing it. A document that contains any is read-only.
+
+### Saving
+
+**Clean**:
+The state of a document whose text in the editor equals what was last loaded or successfully written.
+_Avoid_: Saved, synced
+
+**Dirty**:
+The state of a document whose text in the editor differs from what was last loaded or successfully written.
+_Avoid_: Modified, unsaved
+
+### Writing
+
+**Typewriter mode**:
+A way of writing in which the line being typed stays at a fixed height in the window. Only typing moves the text; clicking, moving the caret, selecting, undoing and scrolling leave it where it is.
+_Avoid_: Focus mode (dimming the surrounding text, which Wordyful does not do), typewriter scrolling
