@@ -1,4 +1,5 @@
-//! Carries what a file has besides its content over to the new file a save replaces it with.
+//! Keeps what a file has besides its content true across a save. Most of it is carried over to
+//! the new file that replaces the old one.
 //!
 //! All of it is best effort. Some volumes and network shares support only part of it, and a
 //! tag that cannot be copied is no reason to refuse to save the text.
@@ -6,9 +7,13 @@
 //! Only macOS is covered so far. On other platforms these functions do nothing.
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{clear_access_list, copy_access_list, copy_attributes};
+pub(crate) use macos::{
+    clear_access_list, copy_access_list, copy_attributes, drop_outdated_attributes,
+};
 #[cfg(not(target_os = "macos"))]
-pub(crate) use unsupported::{clear_access_list, copy_access_list, copy_attributes};
+pub(crate) use unsupported::{
+    clear_access_list, copy_access_list, copy_attributes, drop_outdated_attributes,
+};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -58,6 +63,18 @@ mod macos {
         if flags != 0 {
             // SAFETY: fchflags only uses the descriptor, which `to` keeps open.
             unsafe { libc::fchflags(to.as_raw_fd(), flags) };
+        }
+    }
+
+    /// Removes from a file overwritten in place the extended attributes that `copy_attributes`
+    /// would not have given a new file.
+    pub(crate) fn drop_outdated_attributes(file: &File) {
+        for name in file.list_xattr().into_iter().flatten() {
+            if let Ok(Some(value)) = file.get_xattr(&name) {
+                if !outlives_edit(&name, &value) {
+                    let _ = file.remove_xattr(&name);
+                }
+            }
         }
     }
 
@@ -133,6 +150,8 @@ mod unsupported {
     use std::fs::{File, Metadata};
 
     pub(crate) fn copy_attributes(_from: &File, _metadata: &Metadata, _to: &File) {}
+
+    pub(crate) fn drop_outdated_attributes(_file: &File) {}
 
     pub(crate) fn copy_access_list(_from: &File, _to: &File) {}
 

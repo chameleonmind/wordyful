@@ -447,6 +447,33 @@ mod macos_metadata {
     }
 
     #[test]
+    fn overwriting_a_hard_linked_file_drops_attributes_only_once_it_succeeds() {
+        let (_root, path, other) = hard_linked_file(OLD_BYTES);
+        let kept = "com.apple.metadata:_kMDItemUserTags";
+        let dropped = ["com.apple.TextEncoding", "org.example.checksum#C"];
+        xattr::set(&path, kept, b"Red\n6").unwrap();
+        xattr::set(&path, dropped[0], b"macintosh;0").unwrap();
+        xattr::set(&path, dropped[1], b"of the old text").unwrap();
+        let present = |name| xattr::get(&other, name).unwrap().is_some();
+
+        let mut injector = |checkpoint| match checkpoint {
+            WriteCheckpoint::AfterOverwrite => Err(io::Error::other("the old text is put back")),
+            _ => Ok(()),
+        };
+        conditional_atomic_replace(
+            write_request(&path, sha256(OLD_BYTES), NEW_BYTES, 1),
+            &mut injector,
+        )
+        .expect_err("checkpoint must fail");
+        assert!(present(kept));
+        assert!(dropped.into_iter().all(present), "the old text is back");
+
+        save(&path).unwrap();
+        assert!(present(kept));
+        assert!(!dropped.into_iter().any(present), "the text is new");
+    }
+
+    #[test]
     fn a_save_keeps_the_creation_date_hidden_flag_and_group() {
         let (_root, path) = markdown_file(OLD_BYTES);
         let created = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);

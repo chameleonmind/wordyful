@@ -528,6 +528,8 @@ fn overwrite<I: WriteFaultInjector>(
             let restored = write_content(&mut file, old).is_ok();
             write_error(path, WriteCheckpoint::AfterOverwrite, !restored, source)
         })?;
+    // Only now, because they still hold for the old content if that is put back.
+    file_metadata::drop_outdated_attributes(&file);
     Ok(file)
 }
 
