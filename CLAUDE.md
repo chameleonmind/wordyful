@@ -29,7 +29,7 @@ pnpm format:rust
 
 Run a single vitest file/test: `pnpm vitest run tests/persistence-coordinator.spec.ts -t "test name"`.
 Run a single playwright spec: `pnpm playwright test tests/browser/typewriter.spec.ts`.
-Rust tests: `cargo test --manifest-path src-tauri/Cargo.toml`.
+Rust tests: `cargo test --manifest-path src-tauri/Cargo.toml`. The pre-push hook runs them with `cargo fmt --check` and Clippy; CI does not.
 
 App code is typechecked with browser types only (`types: ["vite/client"]`); Node types are limited to tests and tool configs. `tests/fixtures/` is excluded from Prettier because the fixtures are byte-exact inputs.
 
@@ -64,6 +64,6 @@ Key invariants (see `docs/04-system-architecture.md` for full requirement IDs li
 ## Testing model
 
 - `tests/*.spec.ts` (vitest, jsdom) exercise domain/application logic against in-memory adapters — no Tauri, no real filesystem.
-- `tests/browser/*.spec.ts` (Playwright) drive the actual Vite-served app in a browser; same application workflows but through the real editor/DOM. CI does not run them: `.githooks/pre-push` does, on every `git push` from macOS, so don't push with `--no-verify`.
+- `tests/browser/*.spec.ts` (Playwright) drive the actual Vite-served app in a browser; same application workflows but through the real editor/DOM. CI runs neither them nor the Rust checks: `.githooks/pre-push` does, on every `git push` from macOS, so don't push with `--no-verify`.
 - `tests/fixtures/markdown/` contains supported vs. unsupported Markdown construct fixtures used to validate the editor's safe-editing subset (unsupported syntax must be detected, not silently mangled).
 - `src-tauri/tests/filesystem_safety.rs` covers Rust-side path containment/atomic-write guarantees directly.
