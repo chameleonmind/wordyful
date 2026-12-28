@@ -69,3 +69,17 @@ Key invariants (see `docs/04-system-architecture.md` for full requirement IDs li
 - `tests/fixtures/markdown/` contains supported vs. unsupported Markdown construct fixtures used to validate the editor's safe-editing subset (unsupported syntax must be detected, not silently mangled).
 - `src-tauri/tests/filesystem_safety.rs` covers Rust-side path containment/atomic-write guarantees directly.
 - `src-tauri/benches/save_path.rs` (`pnpm bench:desktop`) starts the real app and drives its page with `save_path.js`, which relies on the interface's class names and status texts. Neither CI nor the hook runs it.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in Linear, team `CHA`, project Wordyful. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Triage roles map to Linear statuses, plus an `agent` label for agent-ready work. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` at the repo root and ADRs in `docs/adr/`, alongside the specification in `docs/`. See `docs/agents/domain.md`.
