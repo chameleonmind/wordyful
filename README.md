@@ -114,6 +114,7 @@ pnpm typecheck        # vue-tsc over the app, the tests, and the tool configs
 pnpm test             # Vitest (jsdom), tests/*.spec.ts
 pnpm test:watch       # Vitest in watch mode
 pnpm test:browser     # Playwright, tests/browser/**, against the dev server on 127.0.0.1:1420
+pnpm bench:desktop    # Times opening, typing and saving in the real desktop app
 
 pnpm lint             # oxlint --fix, then eslint --fix
 pnpm format           # Prettier (src/, tests/, root configs) and cargo fmt
@@ -185,7 +186,16 @@ The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries 
 - `tests/fixtures/markdown/` holds the supported and unsupported Markdown fixtures that define the safe-editing subset.
 - `src-tauri/tests/filesystem_safety.rs` covers atomic replacement, stale-hash rejection, symlink refusal, hard links, kept file metadata, and a failure injected at every write checkpoint.
 
-The browser suites run against in-memory adapters, so they do not measure the Tauri IPC or disk path. Check those in `pnpm dev:app`.
+The browser suites run against in-memory adapters, so they do not measure the Tauri IPC or disk path. The desktop benchmark does.
+
+### Desktop benchmark
+
+`pnpm bench:desktop` builds the app in release mode, opens it on a temporary folder, and opens, edits and autosaves the 100,000-word document 21 times. It prints the median and p95 of each step and fails if one is over its budget. The run takes about a minute, and the first one also compiles every Rust dependency in release mode.
+
+- Leave its window visible and focused until it closes. macOS stops drawing a covered window, and losing focus makes the app save early. The benchmark stops with an error if either one affects a measurement.
+- It does not touch your own workspaces or the list of recent folders.
+- Neither CI nor the pre-push hook runs it. Run it after changing the save path, the IPC or the editor's serialization.
+- `src-tauri/benches/save_path.rs` starts the app, and `save_path.js` next to it clicks and types in it. WebDriver, the usual tool for that, does not work with Tauri apps on macOS.
 
 ### Before each push
 

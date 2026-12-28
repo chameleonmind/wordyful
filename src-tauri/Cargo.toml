@@ -11,6 +11,11 @@ edition = "2021"
 name = "wordyful_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bench]]
+name = "save_path"
+# macOS only lets the main thread run the app, and the default harness would use another one.
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

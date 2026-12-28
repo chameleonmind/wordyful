@@ -20,6 +20,7 @@ pnpm tauri build --debug --bundles app
 pnpm test             # vitest run (jsdom, tests/**/*.spec.ts, excludes tests/browser)
 pnpm test:watch       # vitest watch mode
 pnpm test:browser     # playwright, tests/browser/**, against pnpm dev on 127.0.0.1:1420; the pre-push hook runs it
+pnpm bench:desktop    # release build of the real app, times open/type/autosave through IPC and disk; opens a window for a minute
 
 pnpm lint             # oxlint --fix then eslint --fix --cache
 pnpm format           # prettier (src/, tests/, root *.ts; config in .prettierrc.json) + cargo fmt (rust)
@@ -67,3 +68,4 @@ Key invariants (see `docs/04-system-architecture.md` for full requirement IDs li
 - `tests/browser/*.spec.ts` (Playwright) drive the actual Vite-served app in a browser; same application workflows but through the real editor/DOM. CI runs neither them nor the Rust checks: `.githooks/pre-push` does, on every `git push` from macOS, so don't push with `--no-verify`.
 - `tests/fixtures/markdown/` contains supported vs. unsupported Markdown construct fixtures used to validate the editor's safe-editing subset (unsupported syntax must be detected, not silently mangled).
 - `src-tauri/tests/filesystem_safety.rs` covers Rust-side path containment/atomic-write guarantees directly.
+- `src-tauri/benches/save_path.rs` (`pnpm bench:desktop`) starts the real app and drives its page with `save_path.js`, which relies on the interface's class names and status texts. Neither CI nor the hook runs it.
