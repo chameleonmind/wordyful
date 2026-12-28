@@ -16,7 +16,6 @@ use std::{
     io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
         Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
@@ -35,7 +34,6 @@ struct WorkspaceSession {
     root: PathBuf,
     window_label: String,
     watcher: Option<RecommendedWatcher>,
-    generation: Arc<AtomicU64>,
     self_writes: Arc<SelfWrites>,
     database: Arc<WorkspaceDatabase>,
 }
@@ -131,7 +129,6 @@ impl WorkspaceManager {
                 root: root.to_path_buf(),
                 window_label: window_label.to_owned(),
                 watcher: None,
-                generation: Arc::new(AtomicU64::new(1)),
                 self_writes: Arc::default(),
                 database: Arc::new(WorkspaceDatabase::new(root)),
             },
@@ -224,7 +221,6 @@ pub struct TreeEntry {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeSnapshot {
-    pub generation: u64,
     pub entries: Vec<TreeEntry>,
     /// Paths of the items that could not be read, for display only: a name that is not valid
     /// Unicode is approximated. A folder listed here is also in `entries`, without its contents,
@@ -394,13 +390,8 @@ pub async fn scan_workspace(
     manager: State<'_, WorkspaceManager>,
     workspace_id: String,
 ) -> Result<TreeSnapshot, AppError> {
-    let (root, generation) = manager.with_session(&workspace_id, |session| {
-        (
-            session.root.clone(),
-            session.generation.load(Ordering::Relaxed),
-        )
-    })?;
-    blocking(move || scan_tree(&root, generation)).await
+    let root = manager.with_session(&workspace_id, |session| session.root.clone())?;
+    blocking(move || scan_tree(&root)).await
 }
 
 #[tauri::command]
@@ -584,7 +575,6 @@ pub async fn watch_workspace(
         session.watcher.is_none().then(|| WatchTarget {
             root: session.root.clone(),
             label: session.window_label.clone(),
-            generation: Arc::clone(&session.generation),
             self_writes: Arc::clone(&session.self_writes),
         })
     })?;
@@ -817,7 +807,6 @@ struct WatchTarget {
     root: PathBuf,
     /// The window its events go to.
     label: String,
-    generation: Arc<AtomicU64>,
     self_writes: Arc<SelfWrites>,
 }
 
@@ -831,7 +820,6 @@ fn start_watcher(
     let WatchTarget {
         root,
         label,
-        generation,
         self_writes,
     } = target;
     let event_root = root.clone();
@@ -853,7 +841,6 @@ fn start_watcher(
             coalesce_watch_events(
                 &event_root,
                 &receiver,
-                &generation,
                 &self_writes,
                 WATCH_QUIET,
                 WATCH_MAX_DELAY,
@@ -960,7 +947,6 @@ impl WatchBatch {
 fn coalesce_watch_events(
     root: &Path,
     receiver: &mpsc::Receiver<notify::Result<notify::Event>>,
-    generation: &AtomicU64,
     self_writes: &SelfWrites,
     quiet: Duration,
     max_delay: Duration,
@@ -986,7 +972,6 @@ fn coalesce_watch_events(
         match received {
             Ok(Ok(event)) => {
                 if batch.record(root, &event) {
-                    generation.fetch_add(1, Ordering::Relaxed);
                     let now = Instant::now();
                     pending = Some((pending.map_or(now, |(first, _)| first), now));
                 }
@@ -1015,9 +1000,8 @@ fn coalesce_watch_events(
 
 /// Scans the workspace. Items that cannot be read are reported in the snapshot, and only a
 /// root that cannot be listed fails the scan.
-fn scan_tree(root: &Path, generation: u64) -> Result<TreeSnapshot, AppError> {
+fn scan_tree(root: &Path) -> Result<TreeSnapshot, AppError> {
     let mut tree = TreeSnapshot {
-        generation,
         entries: Vec::new(),
         skipped: Vec::new(),
     };
@@ -1466,7 +1450,7 @@ mod tests {
         fs::write(root.path().join("Draft.MD"), b"draft").unwrap();
         fs::write(root.path().join("notes.txt"), b"notes").unwrap();
         fs::write(root.path().join(".hidden.md"), b"hidden").unwrap();
-        let tree = scan_tree(root.path(), 1).unwrap();
+        let tree = scan_tree(root.path()).unwrap();
         assert!(tree.skipped.is_empty());
         let paths: Vec<_> = tree.entries.into_iter().map(|entry| entry.path).collect();
         assert!(paths.contains(&"Empty".into()));
@@ -1485,7 +1469,7 @@ mod tests {
             fs::write(root.path().join(path), b"text").unwrap();
         }
 
-        let tree = scan_tree(root.path(), 1).unwrap();
+        let tree = scan_tree(root.path()).unwrap();
 
         let entries: Vec<_> = tree
             .entries
@@ -1548,7 +1532,7 @@ mod tests {
             return;
         }
 
-        let tree = scan_tree(root.path(), 1).unwrap();
+        let tree = scan_tree(root.path()).unwrap();
 
         let mut paths: Vec<_> = tree.entries.iter().map(|entry| &*entry.path).collect();
         paths.sort_unstable();
@@ -1569,7 +1553,7 @@ mod tests {
             return;
         }
         assert_eq!(
-            scan_tree(root.path(), 1).unwrap_err().code,
+            scan_tree(root.path()).unwrap_err().code,
             ErrorCode::PermissionDenied
         );
     }
@@ -1580,7 +1564,7 @@ mod tests {
         let file = root.path().join("Draft.md");
         fs::write(&file, b"draft").unwrap();
         // Listing a file fails with an error that has no code of its own.
-        assert_eq!(scan_tree(&file, 1).unwrap_err().code, ErrorCode::ReadFailed);
+        assert_eq!(scan_tree(&file).unwrap_err().code, ErrorCode::ReadFailed);
     }
 
     #[test]
@@ -1606,7 +1590,7 @@ mod tests {
         fs::write(root.path().join(OsStr::from_bytes(b"bad\xff.txt")), b"").unwrap();
         fs::write(root.path().join("Draft.md"), b"draft").unwrap();
 
-        let tree = scan_tree(root.path(), 1).unwrap();
+        let tree = scan_tree(root.path()).unwrap();
 
         assert_eq!(tree.entries.len(), 1);
         assert_eq!(tree.entries[0].path, "Draft.md");
@@ -2094,7 +2078,7 @@ mod tests {
         root: &Path,
         events: Vec<notify::Result<notify::Event>>,
         max_delay: Duration,
-    ) -> (Vec<(WorkspaceEvent, Option<String>)>, u64) {
+    ) -> Vec<(WorkspaceEvent, Option<String>)> {
         coalesce_for(root, &SelfWrites::default(), events, max_delay)
     }
 
@@ -2104,24 +2088,22 @@ mod tests {
         self_writes: &SelfWrites,
         events: Vec<notify::Result<notify::Event>>,
         max_delay: Duration,
-    ) -> (Vec<(WorkspaceEvent, Option<String>)>, u64) {
+    ) -> Vec<(WorkspaceEvent, Option<String>)> {
         let (sender, receiver) = mpsc::channel();
         for event in events {
             sender.send(event).unwrap();
         }
         drop(sender);
-        let generation = AtomicU64::new(0);
         let mut emitted = Vec::new();
         coalesce_watch_events(
             root,
             &receiver,
-            &generation,
             self_writes,
             Duration::from_secs(60),
             max_delay,
             &mut |event, detail| emitted.push((event, detail)),
         );
-        (emitted, generation.load(Ordering::Relaxed))
+        emitted
     }
 
     /// Saves `bytes` over `path`, whose contents must still be `base`, from the window whose
@@ -2162,7 +2144,7 @@ mod tests {
         save(&root, &self_writes, "Draft.md", b"base", b"saved").unwrap();
 
         let events = vec![Ok(change(root.join("Draft.md")))];
-        let (emitted, _) = coalesce_for(&root, &self_writes, events, Duration::from_secs(60));
+        let emitted = coalesce_for(&root, &self_writes, events, Duration::from_secs(60));
 
         assert_eq!(emitted, [(WorkspaceEvent::RescanRequired, None)]);
     }
@@ -2179,19 +2161,19 @@ mod tests {
         // Another program writes over the save before the watcher looks.
         save(&root, &self_writes, "Draft.md", b"base", b"saved").unwrap();
         fs::write(root.join("Draft.md"), b"outside").unwrap();
-        let (emitted, _) = coalesce_for(&root, &self_writes, draft(), max_delay);
+        let emitted = coalesce_for(&root, &self_writes, draft(), max_delay);
         assert_eq!(content_changes(&emitted), ["Draft.md"]);
 
         // The window reloaded the outside text, so a change back to the saved bytes is news.
         fs::write(root.join("Draft.md"), b"saved").unwrap();
-        let (emitted, _) = coalesce_for(&root, &self_writes, draft(), max_delay);
+        let emitted = coalesce_for(&root, &self_writes, draft(), max_delay);
         assert_eq!(content_changes(&emitted), ["Draft.md"]);
 
         // A save the watcher has already seen counts once.
         save(&root, &self_writes, "Draft.md", b"saved", b"saved again").unwrap();
-        let (emitted, _) = coalesce_for(&root, &self_writes, draft(), max_delay);
+        let emitted = coalesce_for(&root, &self_writes, draft(), max_delay);
         assert!(content_changes(&emitted).is_empty(), "{emitted:?}");
-        let (emitted, _) = coalesce_for(&root, &self_writes, draft(), max_delay);
+        let emitted = coalesce_for(&root, &self_writes, draft(), max_delay);
         assert_eq!(content_changes(&emitted), ["Draft.md"]);
     }
 
@@ -2213,7 +2195,7 @@ mod tests {
             Ok(change(root.join("Draft.md"))),
             Ok(change(root.join("Other.md"))),
         ];
-        let (emitted, _) = coalesce_for(&root, &this_window, events, Duration::from_secs(60));
+        let emitted = coalesce_for(&root, &this_window, events, Duration::from_secs(60));
         assert_eq!(content_changes(&emitted), ["Draft.md", "Other.md"]);
     }
 
@@ -2230,7 +2212,7 @@ mod tests {
         // Reading the saved bytes back keeps the save the window's own.
         save(&root, &self_writes, "Draft.md", b"base", b"saved").unwrap();
         snapshot("Draft.md", &draft, &self_writes).unwrap();
-        let (emitted, _) = coalesce_for(&root, &self_writes, events(), max_delay);
+        let emitted = coalesce_for(&root, &self_writes, events(), max_delay);
         assert!(content_changes(&emitted).is_empty(), "{emitted:?}");
 
         // Before the watcher looks, the window reads another program's change, which then
@@ -2239,7 +2221,7 @@ mod tests {
         fs::write(&draft, b"outside").unwrap();
         snapshot("Draft.md", &draft, &self_writes).unwrap();
         fs::write(&draft, b"saved again").unwrap();
-        let (emitted, _) = coalesce_for(&root, &self_writes, events(), max_delay);
+        let emitted = coalesce_for(&root, &self_writes, events(), max_delay);
         assert_eq!(content_changes(&emitted), ["Draft.md"]);
 
         // The same once the window moves on to a copy saved where the file was.
@@ -2254,7 +2236,7 @@ mod tests {
         fs::remove_file(&draft).unwrap();
         write_copy(&root, &self_writes, &draft, b"rescued", || {}).unwrap();
         fs::write(&draft, b"saved last").unwrap();
-        let (emitted, _) = coalesce_for(&root, &self_writes, events(), max_delay);
+        let emitted = coalesce_for(&root, &self_writes, events(), max_delay);
         assert_eq!(content_changes(&emitted), ["Draft.md"]);
     }
 
@@ -2280,7 +2262,6 @@ mod tests {
                     coalesce_watch_events(
                         &root,
                         &receiver,
-                        &AtomicU64::new(0),
                         &self_writes,
                         WATCH_QUIET,
                         WATCH_MAX_DELAY,
@@ -2451,14 +2432,13 @@ mod tests {
             events.push(Ok(change(root.path().join("Draft.md"))));
             events.push(Ok(change(root.path().join(".wordyful/workspace.db"))));
         }
-        let (emitted, generation) = coalesce(root.path(), events, Duration::from_secs(60));
+        let emitted = coalesce(root.path(), events, Duration::from_secs(60));
         assert_eq!(emitted.len(), 2, "{emitted:?}");
         assert!(matches!(
             &emitted[0],
             (WorkspaceEvent::ContentChanged { path, size_bytes: 5, .. }, None) if path == "Draft.md"
         ));
         assert_eq!(emitted[1], (WorkspaceEvent::RescanRequired, None));
-        assert_eq!(generation, 5);
     }
 
     #[test]
@@ -2467,9 +2447,8 @@ mod tests {
         let events = (0..5)
             .map(|_| Ok(change(root.path().join(".wordyful/workspace.db"))))
             .collect();
-        let (emitted, generation) = coalesce(root.path(), events, Duration::from_secs(60));
+        let emitted = coalesce(root.path(), events, Duration::from_secs(60));
         assert!(emitted.is_empty(), "{emitted:?}");
-        assert_eq!(generation, 0);
     }
 
     #[test]
@@ -2479,7 +2458,7 @@ mod tests {
             Ok(change(root.path().join("Folder"))),
             Ok(change(root.path().join("Folder"))),
         ];
-        let (emitted, _) = coalesce(root.path(), events, Duration::ZERO);
+        let emitted = coalesce(root.path(), events, Duration::ZERO);
         assert_eq!(
             emitted,
             [
@@ -2496,7 +2475,7 @@ mod tests {
             Ok(change(root.path().join("Draft.md"))),
             Err(notify::Error::generic("watch lost")),
         ];
-        let (emitted, _) = coalesce(root.path(), events, Duration::from_secs(60));
+        let emitted = coalesce(root.path(), events, Duration::from_secs(60));
         assert_eq!(emitted.len(), 3, "{emitted:?}");
         assert!(matches!(
             &emitted[0],
