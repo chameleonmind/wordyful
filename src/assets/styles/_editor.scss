@@ -1,5 +1,6 @@
 .writing-stage {
   --editor-font-size: 1.16rem;
+  // `editor-line-box.py` has the same number.
   --editor-line-height: 1.72;
   // With typewriter mode off, the last line has only the bottom padding below it (WRITE-012, and
   // `LINES_BELOW_CARET` in `typewriter.ts`). The extra pixel makes up for rounding.
@@ -34,7 +35,12 @@
 .editor-root .ProseMirror {
   color: var(--ink);
   caret-color: var(--primary);
-  font-family: var(--font-editor);
+  // On every line but the first, WebKit draws the caret from the bottom of the text above to the
+  // bottom of the text on the line, so space between the two puts it too high. The first font in the
+  // list decides how high the text counts as being. This one has no characters and is as high as the
+  // line, which leaves no space. `size-adjust` cannot do it: it enlarges emoji and CJK text too, and
+  // WebKit does not support `ascent-override`.
+  font-family: 'Wordyful Line Box', var(--font-editor);
   font-size: var(--editor-font-size);
   line-height: var(--editor-line-height);
   font-optical-sizing: auto;
@@ -53,7 +59,8 @@
 .editor-root .ProseMirror h2,
 .editor-root .ProseMirror h3 {
   color: oklch(0.18 0.02 140);
-  font-family: inherit;
+  // Their lines are lower than the line box font.
+  font-family: var(--font-editor);
   font-weight: 650;
   line-height: 1.2;
   text-wrap: wrap;
@@ -120,7 +127,8 @@
 }
 
 .editor-root .ProseMirror pre code {
-  padding: 0;
+  // Fills the line for the caret, like the line box font. It does not change the layout.
+  padding: 0.36em 0;
   color: inherit;
   background: none;
 }

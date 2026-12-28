@@ -7,7 +7,8 @@ export const TYPEWRITER_TARGET_RATIO = 0.42
 export const TYPEWRITER_TOLERANCE_PX = 2
 /**
  * With the mode off, how many lines of body text have to fit below the caret: three free ones, and
- * the space between the letters and the end of their own line, which the caret does not reach.
+ * in a code block the space between the letters and the end of their own line, which the measured
+ * text does not reach.
  * `--three-lines` in `_editor.scss` makes the room for them at the end of a document.
  */
 const LINES_BELOW_CARET = 3.25
