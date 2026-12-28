@@ -59,7 +59,6 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   private readonly documents = new Map<RelativePath, MemoryDocument>()
   private readonly directories = new Set<RelativePath>()
   private readonly listeners = new Set<(event: WorkspaceEvent) => void>()
-  private generation = 1
   private clock = 1
 
   constructor(input?: {
@@ -119,7 +118,7 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
       if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1
       return left.name.localeCompare(right.name, undefined, { sensitivity: 'base' })
     })
-    return { generation: this.generation, entries, skipped: skipped.sort() }
+    return { entries, skipped: skipped.sort() }
   }
 
   async readDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<FileSnapshot> {
@@ -299,7 +298,6 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   }
 
   private changed(event: WorkspaceEvent): void {
-    this.generation += 1
     this.listeners.forEach((listener) => listener(event))
   }
 }
