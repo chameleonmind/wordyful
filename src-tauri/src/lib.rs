@@ -25,6 +25,19 @@ where
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    builder()
+        .run(context())
+        .expect("error while running tauri application");
+}
+
+/// The configuration, capabilities and bundled frontend. Apart from `run`, only the desktop
+/// benchmark uses this and `builder`, to start the same app.
+pub fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+/// The app with its state, window handling and commands.
+pub fn builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .manage(workspace::WorkspaceManager::default())
         .on_window_event(|window, event| {
@@ -71,8 +84,6 @@ pub fn run() {
             metadata::list_recent_workspaces,
             metadata::forget_recent_workspace,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
 }
 
 #[cfg(test)]

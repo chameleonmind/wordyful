@@ -23,7 +23,8 @@
     "tauri": "tauri",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:browser": "playwright test"
+    "test:browser": "playwright test",
+    "bench:desktop": "pnpm build && cargo bench --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol --bench save_path"
   },
   "dependencies": {
     "@milkdown/kit": "7.27.0",
