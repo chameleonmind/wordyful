@@ -117,7 +117,7 @@ impl WorkspaceManager {
             if existing.root != root {
                 return Err(AppError::new(
                     ErrorCode::InvalidPath,
-                    "Open another folder in a new Wordyful window.",
+                    "Open another workspace in a new Wordyful window.",
                 ));
             }
             return Ok(id.clone());
@@ -306,7 +306,7 @@ pub async fn choose_workspace(
         .dialog()
         .file()
         .set_parent(&window)
-        .set_title("Open writing folder");
+        .set_title("Open Workspace");
     let root = blocking(move || {
         let chosen = chosen_path(dialog.blocking_pick_folder())?;
         workspace_root(&chosen)
@@ -362,7 +362,7 @@ async fn open_session(
         manager.release_window(window.label());
         return Err(AppError::new(
             ErrorCode::InvalidPath,
-            "The window was closed before the folder opened.",
+            "The window was closed before the workspace opened.",
         ));
     }
     let descriptor = WorkspaceDescriptor {

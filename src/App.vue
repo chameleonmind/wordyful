@@ -259,7 +259,7 @@ onBeforeUnmount(async () => {
 
       <section class="writing-stage" aria-label="Document editor" data-typewriter-scroll-viewport>
         <div v-if="state.screen === 'workspace-empty'" class="empty-workspace">
-          <h1>This folder is ready.</h1>
+          <h1>This workspace is ready.</h1>
           <p>Create a Markdown document to begin writing.</p>
           <button type="button" @click="workspaceNavigator?.startCreateDocument()">
             New Document
@@ -298,7 +298,7 @@ onBeforeUnmount(async () => {
           class="workspace-error"
           role="alert"
         >
-          <h2>The writing folder is unavailable</h2>
+          <h2>The workspace is unavailable</h2>
           <p>{{ state.error?.message }} Your open text remains in this window.</p>
           <div>
             <button type="button" @click="controller.refreshTree()">Retry</button>

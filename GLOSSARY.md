@@ -8,7 +8,11 @@ The language of a local-first desktop editor that shows Markdown as styled prose
 
 **Workspace**:
 One directory the user selected, with everything below it.
-_Avoid_: Project, vault, library
+_Avoid_: Folder (a directory inside a workspace), project, vault, library
+
+**Folder**:
+A directory inside a workspace.
+_Avoid_: Subfolder
 
 **Workspace settings**:
 The choices that apply to one workspace and every document in it, such as whether typewriter mode is on. Losing them only brings back the defaults.
