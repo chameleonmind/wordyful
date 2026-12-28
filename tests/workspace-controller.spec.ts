@@ -741,40 +741,117 @@ describe('WorkspaceController relocating the open document after a save', () => 
     controller.dispose()
   })
 
-  it.each(['before', 'after'])(
-    'leaves nothing under the old path when the window blurs just %s the metadata moves',
-    async (moment) => {
-      let blur = () => {}
-      const metadata = new InMemoryMetadataRepository()
-      const { controller } = await openWorkspace({
-        metadata,
-        window: {
-          ...stubWindow(),
-          onBlur: (listener) => {
-            blur = listener
-            return () => {}
-          },
+  /** Opens Draft.md, and holds a rename open at the chosen step while `during` runs. */
+  async function openWithRenameHeld(
+    step: 'the file has moved' | 'its metadata moves' | 'its metadata has moved',
+    during: (target: { blur: () => void; edit: () => void; moveCursor: () => void }) => void,
+  ) {
+    let blur = () => {}
+    let changed: Parameters<EditorPort['onChange']>[0] = () => {}
+    let cursor = 1
+    const metadata = new InMemoryMetadataRepository()
+    const { controller, filesystem } = await openWorkspace({
+      metadata,
+      editor: {
+        ...stubEditor(),
+        serialize: () => ({ ok: true, markdown: '# Edited\n' }),
+        getSelection: () => ({ ...selection, anchor: cursor, head: cursor }),
+        onChange: (listener) => {
+          changed = listener
+          return () => {}
         },
+      },
+      window: {
+        ...stubWindow(),
+        onBlur: (listener) => {
+          blur = listener
+          return () => {}
+        },
+      },
+    })
+    await controller.start()
+    const hold = async () => {
+      during({
+        blur: () => blur(),
+        edit: () => changed({ revision: 1 }),
+        moveCursor: () => (cursor = 6),
       })
-      await controller.start()
-      const move = metadata.moveDocumentState.bind(metadata)
-      const store = vi.spyOn(metadata, 'upsertDocumentState')
-      vi.spyOn(metadata, 'moveDocumentState').mockImplementation(async (...args) => {
-        store.mockClear()
-        if (moment === 'after') await move(...args)
+      await settle()
+    }
+    const rename = filesystem.renameEntry.bind(filesystem)
+    vi.spyOn(filesystem, 'renameEntry').mockImplementation(async (...args) => {
+      await rename(...args)
+      if (step === 'the file has moved') await hold()
+    })
+    const move = metadata.moveDocumentState.bind(metadata)
+    vi.spyOn(metadata, 'moveDocumentState').mockImplementation(async (...args) => {
+      if (step === 'its metadata moves') await hold()
+      await move(...args)
+      if (step === 'its metadata has moved') await hold()
+    })
+    return {
+      controller,
+      filesystem,
+      metadata,
+      blur: () => blur(),
+      edit: () => changed({ revision: 1 }),
+    }
+  }
+
+  it.each(['the file has moved', 'its metadata moves', 'its metadata has moved'] as const)(
+    'stores the latest position under the new path when the window blurs as %s',
+    async (step) => {
+      const { controller, metadata } = await openWithRenameHeld(step, ({ blur, moveCursor }) => {
+        moveCursor()
         blur()
-        await settle()
-        expect(store).toHaveBeenCalledTimes(1)
-        if (moment === 'before') await move(...args)
       })
 
       expect(await controller.renameEntry('Draft.md', 'Renamed.md')).toBe(true)
+      await settle()
 
       expect(await metadata.getDocumentState('memory-workspace', 'Draft.md')).toBeNull()
-      expect(await metadata.getDocumentState('memory-workspace', 'Renamed.md')).not.toBeNull()
+      expect(await metadata.getDocumentState('memory-workspace', 'Renamed.md')).toMatchObject({
+        cursorAnchor: 6,
+      })
       controller.dispose()
     },
   )
+
+  it('saves text typed during a rename under the new path, without a conflict', async () => {
+    const { controller, filesystem, metadata } = await openWithRenameHeld(
+      'the file has moved',
+      ({ blur, edit }) => {
+        edit()
+        blur()
+      },
+    )
+
+    expect(await controller.renameEntry('Draft.md', 'Renamed.md')).toBe(true)
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'))
+
+    const saved = await filesystem.readDocument('memory-workspace', 'Renamed.md')
+    expect(new TextDecoder().decode(saved.bytes)).toBe('# Edited\n')
+    expect(await metadata.getRecoveryDraft('memory-workspace', 'Draft.md')).toBeNull()
+    controller.dispose()
+  })
+
+  it('saves text typed during a rename that fails under the old path', async () => {
+    const target = await openWithRenameHeld('the file has moved', () => {})
+    const { controller, filesystem } = target
+    vi.spyOn(filesystem, 'renameEntry').mockImplementation(async () => {
+      target.edit()
+      target.blur()
+      await settle()
+      throw { code: 'ALREADY_EXISTS', message: 'An item with this name already exists.' }
+    })
+
+    expect(await controller.renameEntry('Draft.md', 'Other.md')).toBe(false)
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'))
+
+    const saved = await filesystem.readDocument('memory-workspace', 'Draft.md')
+    expect(new TextDecoder().decode(saved.bytes)).toBe('# Edited\n')
+    controller.dispose()
+  })
 })
 
 describe('WorkspaceController opening the document that is already open', () => {

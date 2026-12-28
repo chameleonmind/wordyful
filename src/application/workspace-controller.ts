@@ -607,21 +607,21 @@ export class WorkspaceController {
     if (affectsActive && !(await this.coordinator.flush(kind))) return false
     try {
       this.mutationInProgress = true
-      if (kind === 'rename') await this.filesystem.renameEntry(workspace.id, from, to)
-      else await this.filesystem.moveEntry(workspace.id, from, to)
-      // Before the metadata moves: a blur meanwhile stores the cursor position, and must not
-      // recreate the entry under the old path.
-      if (affectsActive && this.state.activePath) {
-        const path = `${to}${this.state.activePath.slice(from.length)}`
-        this.coordinator.updatePath(path)
-        if (this.snapshot) this.snapshot.path = path
-        this.patch({ activePath: path })
-      }
-      try {
-        await this.metadata.moveDocumentState(workspace.id, from, to)
-      } catch (error) {
-        this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
-      }
+      await this.coordinator.relocate(async () => {
+        if (kind === 'rename') await this.filesystem.renameEntry(workspace.id, from, to)
+        else await this.filesystem.moveEntry(workspace.id, from, to)
+        try {
+          await this.metadata.moveDocumentState(workspace.id, from, to)
+        } catch (error) {
+          this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+        }
+        if (affectsActive && this.state.activePath) {
+          const path = `${to}${this.state.activePath.slice(from.length)}`
+          this.coordinator.updatePath(path)
+          if (this.snapshot) this.snapshot.path = path
+          this.patch({ activePath: path })
+        }
+      })
       await this.refreshTree()
       return true
     } catch (error) {

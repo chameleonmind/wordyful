@@ -62,6 +62,7 @@ export class PersistenceCoordinator {
   private timerHandle?: unknown
   private deadline = 0
   private inFlight?: Promise<boolean>
+  private relocation?: Promise<void>
   private pendingCandidateHash?: string
   /** The session whose last save reached disk but could not be committed to the metadata. */
   private uncommittedSave?: EditableDocumentSession
@@ -101,6 +102,19 @@ export class PersistenceCoordinator {
 
   updatePath(path: RelativePath): void {
     if (this.session) this.session.path = path
+  }
+
+  /**
+   * Runs a rename or move, and holds back every write until it is done. One in between would go
+   * to a path the file has left, or be replaced by the metadata that follows it.
+   */
+  async relocate(operation: () => Promise<void>): Promise<void> {
+    const running = operation()
+    const relocation = running.catch(() => {})
+    this.relocation = relocation
+    await relocation
+    if (this.relocation === relocation) this.relocation = undefined
+    return running
   }
 
   documentChanged(revision: number): void {
@@ -239,6 +253,7 @@ export class PersistenceCoordinator {
   ): Promise<boolean> {
     let result: boolean
     try {
+      if (this.relocation) await this.relocation
       const candidateHash = await hashBytes(bytes)
       this.pendingCandidateHash = candidateHash
       this.setState({ saveState: 'saving', error: undefined })
@@ -400,6 +415,7 @@ export class PersistenceCoordinator {
   private async persistMetadataOnly(): Promise<void> {
     const session = this.session
     if (!session) return
+    if (this.relocation) await this.relocation
     try {
       const metadata = this.buildMetadata(session)
       if (this.uncommittedSave === session) {
