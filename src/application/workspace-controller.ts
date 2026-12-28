@@ -723,7 +723,7 @@ export class WorkspaceController {
         screen: 'fatal-workspace-error',
         error: {
           code: event.reason === 'permission' ? 'PERMISSION_DENIED' : 'NOT_FOUND',
-          message: 'The writing folder is unavailable. Your open text is still in memory.',
+          message: 'The workspace is unavailable. Your open text is still in memory.',
         },
       })
       return

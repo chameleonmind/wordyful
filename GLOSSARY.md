@@ -8,7 +8,15 @@ The language of a local-first desktop editor that shows Markdown as styled prose
 
 **Workspace**:
 One directory the user selected, with everything below it.
-_Avoid_: Project, vault, library
+_Avoid_: Folder (a directory inside a workspace), project, vault, library
+
+**Last used workspace**:
+The workspace whose window had focus most recently. Opening a workspace counts as using it.
+_Avoid_: Last opened workspace
+
+**Folder**:
+A directory inside a workspace.
+_Avoid_: Subfolder
 
 **Workspace settings**:
 The choices that apply to one workspace and every document in it, such as whether typewriter mode is on. Losing them only brings back the defaults.
@@ -17,6 +25,10 @@ _Avoid_: Preferences, options, app settings
 **Document**:
 A `.md` file in a workspace.
 _Avoid_: Note, page
+
+**Last used document**:
+The document most recently open in a workspace, read-only ones included. Each workspace has its own.
+_Avoid_: Last edited document
 
 **Unsupported Markdown**:
 Syntax outside the subset Wordyful can edit without changing it. A document that contains any is read-only.
