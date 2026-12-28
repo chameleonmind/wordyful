@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs the browser tests before each push. CI does not run them, because GitHub often had no Mac
-# free for them. `git push --no-verify` skips them.
+# Runs the browser tests and the Rust checks before each push. CI does not run them, because the
+# GitHub Macs they need were often not free or got stuck. `git push --no-verify` skips them.
 
 # Git lists what is pushed on stdin. A deleted branch has an all-zero local hash and needs no tests.
 pushes_code=false
@@ -11,11 +11,34 @@ while read -r _ local_hash _; do
 done
 $pushes_code || exit 0
 
-# The tests press Meta shortcuts, which the editor maps to Ctrl on other platforms.
+# The browser tests press Meta shortcuts, which the editor maps to Ctrl on other platforms, and the
+# save path and its Rust tests have macOS-only parts.
 if [ "$(uname)" != Darwin ]; then
-  echo 'Skipping the browser tests: they only pass on macOS.'
+  echo 'Skipping the browser tests and Rust checks: they are only meant for macOS.'
   exit 0
 fi
 
-echo 'Running the browser tests before pushing (git push --no-verify skips them)...'
-exec pnpm test:browser --forbid-only --reporter=dot
+echo 'Running the browser tests and Rust checks before pushing (git push --no-verify skips them)...'
+
+# Both run at once to save time. The Rust output waits in a file so that the two do not mix.
+rust_log=$(mktemp) || exit 1
+trap 'rm -f "$rust_log"' EXIT
+(
+  cd src-tauri &&
+    cargo fmt --check &&
+    cargo clippy --locked --all-targets -- -D warnings &&
+    cargo test --locked
+) >"$rust_log" 2>&1 &
+rust_checks=$!
+
+pnpm test:browser --forbid-only --reporter=dot
+browser_status=$?
+
+if wait "$rust_checks"; then
+  echo 'The Rust checks passed.'
+else
+  cat "$rust_log"
+  echo 'The Rust checks failed.'
+  exit 1
+fi
+exit $browser_status
