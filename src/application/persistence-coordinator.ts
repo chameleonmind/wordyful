@@ -131,13 +131,15 @@ export class PersistenceCoordinator {
     if (this.state.saveState === 'conflicted') return false
 
     if (this.inFlight) await this.inFlight
-    if (!this.session) return true
+    const session = this.session
+    if (!session) return true
     if (this.state.saveState === 'clean') {
       if (reason === 'manual' && !(await this.verifyCleanSession())) return false
       await this.persistMetadataOnly()
-      return true
-    }
-    return this.startSave()
+    } else if (!(await this.startSave())) return false
+    // Text typed meanwhile is not saved yet, and the caller may be about to close or switch.
+    if (this.session === session && this.snapshot.saveState !== 'clean') return this.flush(reason)
+    return true
   }
 
   async retry(): Promise<boolean> {
