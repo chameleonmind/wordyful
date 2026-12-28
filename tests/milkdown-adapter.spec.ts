@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { MilkdownEditorAdapter } from '../src/adapters/milkdown/milkdown-adapter'
+import { parseNormalizedAst, prepareDocument } from '../src/domain/markdown'
 
 import type { Node } from '@milkdown/kit/prose/model'
 
@@ -84,5 +85,30 @@ describe('MilkdownEditorAdapter.serialize', () => {
 
     restore()
     expect(adapter.serialize()).toEqual({ ok: true, markdown: '# Title\n\nBody\n' })
+  })
+
+  it('turns a quoted paragraph into a code block that can be opened again', async () => {
+    await adapter.mount(document.createElement('div'))
+    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown: '> Quote\n' })
+    expect(adapter.execute({ type: 'set-block', block: 'code' })).toEqual({ applied: true })
+
+    const saved = adapter.serialize()
+    expect(saved).toEqual({ ok: true, markdown: '> ```\n> Quote\n> ```\n' })
+    if (!saved.ok) return
+    const reopened = await prepareDocument(new TextEncoder().encode(saved.markdown))
+    expect(reopened.mode).toBe('editable')
+  })
+
+  it.each([
+    ['a quote', '> Text\n>\n> ```ts meta\n> one\n>\n>   two\n> ```\n'],
+    ['a list item', '- ```\n  one\n\n    two\n  ```\n- next\n'],
+    ['a nested list', '- a\n  - b\n\n    ```\n    one\n      two\n    ```\n'],
+  ])('keeps fenced code in %s', async (_, markdown) => {
+    await adapter.mount(document.createElement('div'))
+    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown })
+
+    const saved = adapter.serialize()
+    expect(saved.ok).toBe(true)
+    if (saved.ok) expect(parseNormalizedAst(saved.markdown)).toEqual(parseNormalizedAst(markdown))
   })
 })

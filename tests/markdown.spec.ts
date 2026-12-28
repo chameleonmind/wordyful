@@ -134,6 +134,31 @@ describe('unsupported syntax protection', () => {
     }
   })
 
+  it.each([
+    ['in a quote', '> ```\n> code\n> ```\n'],
+    ['on the line of a list marker', '- ```\n  code\n  ```\n'],
+    ['in a nested list', '- a\n  - b\n\n    ```\n    code\n    ```\n'],
+    ['of tildes in a list in a quote', '> 1. ~~~\n>    code\n>    ~~~\n'],
+    ['after a tab', '-\t```\n\tcode\n\t```\n'],
+  ])('accepts fenced code %s', async (_, source) => {
+    const prepared = await prepareDocument(encode(source))
+    expect(prepared.mode).toBe('editable')
+  })
+
+  it.each([
+    ['in a quote', '>     code\n'],
+    ['on the line of a list marker', '-     code\n'],
+    ['in a list', '- a\n\n      code\n'],
+    ['that starts with backticks', '    ```\n'],
+    ['that starts with backticks in a quote', '>     ```\n'],
+    ['that starts with backticks after tabs', '-\t\t```\n'],
+  ])('diagnoses indented code %s', async (_, source) => {
+    const prepared = await prepareDocument(encode(source))
+    expect(prepared.mode).toBe('read-only-unsupported')
+    if (prepared.mode === 'read-only-unsupported')
+      expect(prepared.diagnostics.map(({ category }) => category)).toEqual(['indented-code'])
+  })
+
   it('does not mistake definition-like text inside code for a definition list', async () => {
     const prepared = await prepareDocument(encode('```text\nTerm\n: Definition\n```\n'))
     expect(prepared.mode).toBe('editable')
