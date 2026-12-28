@@ -62,6 +62,7 @@ export class PersistenceCoordinator {
   private timerHandle?: unknown
   private deadline = 0
   private inFlight?: Promise<boolean>
+  private relocation?: Promise<void>
   private pendingCandidateHash?: string
   /** The session whose last save reached disk but could not be committed to the metadata. */
   private uncommittedSave?: EditableDocumentSession
@@ -103,6 +104,19 @@ export class PersistenceCoordinator {
     if (this.session) this.session.path = path
   }
 
+  /**
+   * Runs a rename or move, and holds back every write until it is done. One in between would go
+   * to a path the file has left, or be replaced by the metadata that follows it.
+   */
+  async relocate(operation: () => Promise<void>): Promise<void> {
+    const running = operation()
+    const relocation = running.catch(() => {})
+    this.relocation = relocation
+    await relocation
+    if (this.relocation === relocation) this.relocation = undefined
+    return running
+  }
+
   documentChanged(revision: number): void {
     if (!this.session || this.state.saveState === 'conflicted' || this.disposed) return
     this.session.revision = revision
@@ -117,13 +131,15 @@ export class PersistenceCoordinator {
     if (this.state.saveState === 'conflicted') return false
 
     if (this.inFlight) await this.inFlight
-    if (!this.session) return true
+    const session = this.session
+    if (!session) return true
     if (this.state.saveState === 'clean') {
       if (reason === 'manual' && !(await this.verifyCleanSession())) return false
       await this.persistMetadataOnly()
-      return true
-    }
-    return this.startSave()
+    } else if (!(await this.startSave())) return false
+    // Text typed meanwhile is not saved yet, and the caller may be about to close or switch.
+    if (this.session === session && this.snapshot.saveState !== 'clean') return this.flush(reason)
+    return true
   }
 
   async retry(): Promise<boolean> {
@@ -239,6 +255,7 @@ export class PersistenceCoordinator {
   ): Promise<boolean> {
     let result: boolean
     try {
+      if (this.relocation) await this.relocation
       const candidateHash = await hashBytes(bytes)
       this.pendingCandidateHash = candidateHash
       this.setState({ saveState: 'saving', error: undefined })
@@ -295,7 +312,7 @@ export class PersistenceCoordinator {
     }
 
     session.baseSnapshot = snapshot
-    const metadata = this.buildMetadata(snapshot, session.envelope)
+    const metadata = this.buildMetadata(session)
     try {
       await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
       this.uncommittedSave = undefined
@@ -372,17 +389,16 @@ export class PersistenceCoordinator {
   }
 
   // Words are counted in the bytes on disk: the editor may already hold newer text, and
-  // serializing it again is slow for a long document.
-  private buildMetadata(
-    snapshot: FileSnapshot,
-    envelope: EditableDocumentSession['envelope'],
-  ): DocumentMetadata {
+  // serializing it again is slow for a long document. The path is the session's: the snapshot
+  // keeps the one it was read or written under, which a rename or move leaves outdated.
+  private buildMetadata(session: EditableDocumentSession): DocumentMetadata {
+    const snapshot = session.baseSnapshot
     const selection = this.editor.getSelection()
-    const body = decodeBody(snapshot.bytes, envelope)
+    const body = decodeBody(snapshot.bytes, session.envelope)
     const wordCount = [...body.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)].length
     const now = new Date().toISOString()
     return {
-      path: snapshot.path,
+      path: session.path,
       cursorAnchor: Math.max(0, selection.anchor),
       cursorHead: Math.max(0, selection.head),
       scrollTop: Math.max(0, this.getScrollTop()),
@@ -401,8 +417,9 @@ export class PersistenceCoordinator {
   private async persistMetadataOnly(): Promise<void> {
     const session = this.session
     if (!session) return
+    if (this.relocation) await this.relocation
     try {
-      const metadata = this.buildMetadata(session.baseSnapshot, session.envelope)
+      const metadata = this.buildMetadata(session)
       if (this.uncommittedSave === session) {
         await this.metadata.commitSuccessfulSave(session.workspaceId, metadata)
         this.uncommittedSave = undefined

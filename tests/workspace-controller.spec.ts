@@ -691,6 +691,169 @@ describe('WorkspaceController moving onto a path with stale metadata', () => {
   })
 })
 
+describe('WorkspaceController relocating the open document after a save', () => {
+  it.each([
+    ['renaming it', 'renameEntry', 'Part/Draft.md', 'Part/Renamed.md', 'Part/Renamed.md'],
+    ['moving it', 'moveEntry', 'Part/Draft.md', 'Draft.md', 'Draft.md'],
+    ['renaming its folder', 'renameEntry', 'Part', 'Chapter', 'Chapter/Draft.md'],
+  ] as const)('reopens at the latest position after %s', async (_, relocate, from, to, path) => {
+    let changed: Parameters<EditorPort['onChange']>[0] = () => {}
+    let cursor = 1
+    const editor: EditorPort = {
+      ...stubEditor(),
+      serialize: () => ({ ok: true, markdown: '# Edited\n' }),
+      getSelection: () => ({ ...selection, anchor: cursor, head: cursor }),
+      onChange: (listener) => {
+        changed = listener
+        return () => {}
+      },
+    }
+    const metadata = new InMemoryMetadataRepository()
+    const controller = new WorkspaceController({
+      filesystem: new InMemoryWorkspaceFilesystem({
+        documents: {
+          'Part/Draft.md': encoder.encode('# Draft\n'),
+          'Other.md': encoder.encode('# Other\n'),
+        },
+      }),
+      metadata,
+      window: stubWindow(),
+      editor,
+      getScrollTop: () => 0,
+      setScrollTop: () => {},
+    })
+    await controller.start()
+    await controller.openWorkspace()
+    await controller.openDocument('Part/Draft.md')
+    changed({ revision: 1 })
+    expect(await controller.manualSave()).toBe(true)
+
+    expect(await controller[relocate](from, to)).toBe(true)
+    cursor = 6
+    expect(await controller.openDocument('Other.md')).toBe(true)
+    const load = vi.spyOn(editor, 'load')
+    expect(await controller.openDocument(path)).toBe(true)
+
+    expect(load).toHaveBeenCalledWith(
+      expect.objectContaining({ documentId: path, selection: { anchor: 6, head: 6 } }),
+    )
+    expect(await metadata.getDocumentState('memory-workspace', 'Part/Draft.md')).toBeNull()
+    controller.dispose()
+  })
+
+  /** Opens Draft.md, and holds a rename open at the chosen step while `during` runs. */
+  async function openWithRenameHeld(
+    step: 'the file has moved' | 'its metadata moves' | 'its metadata has moved',
+    during: (target: { blur: () => void; edit: () => void; moveCursor: () => void }) => void,
+  ) {
+    let blur = () => {}
+    let changed: Parameters<EditorPort['onChange']>[0] = () => {}
+    let cursor = 1
+    const metadata = new InMemoryMetadataRepository()
+    const { controller, filesystem } = await openWorkspace({
+      metadata,
+      editor: {
+        ...stubEditor(),
+        serialize: () => ({ ok: true, markdown: '# Edited\n' }),
+        getSelection: () => ({ ...selection, anchor: cursor, head: cursor }),
+        onChange: (listener) => {
+          changed = listener
+          return () => {}
+        },
+      },
+      window: {
+        ...stubWindow(),
+        onBlur: (listener) => {
+          blur = listener
+          return () => {}
+        },
+      },
+    })
+    await controller.start()
+    const hold = async () => {
+      during({
+        blur: () => blur(),
+        edit: () => changed({ revision: 1 }),
+        moveCursor: () => (cursor = 6),
+      })
+      await settle()
+    }
+    const rename = filesystem.renameEntry.bind(filesystem)
+    vi.spyOn(filesystem, 'renameEntry').mockImplementation(async (...args) => {
+      await rename(...args)
+      if (step === 'the file has moved') await hold()
+    })
+    const move = metadata.moveDocumentState.bind(metadata)
+    vi.spyOn(metadata, 'moveDocumentState').mockImplementation(async (...args) => {
+      if (step === 'its metadata moves') await hold()
+      await move(...args)
+      if (step === 'its metadata has moved') await hold()
+    })
+    return {
+      controller,
+      filesystem,
+      metadata,
+      blur: () => blur(),
+      edit: () => changed({ revision: 1 }),
+    }
+  }
+
+  it.each(['the file has moved', 'its metadata moves', 'its metadata has moved'] as const)(
+    'stores the latest position under the new path when the window blurs as %s',
+    async (step) => {
+      const { controller, metadata } = await openWithRenameHeld(step, ({ blur, moveCursor }) => {
+        moveCursor()
+        blur()
+      })
+
+      expect(await controller.renameEntry('Draft.md', 'Renamed.md')).toBe(true)
+      await settle()
+
+      expect(await metadata.getDocumentState('memory-workspace', 'Draft.md')).toBeNull()
+      expect(await metadata.getDocumentState('memory-workspace', 'Renamed.md')).toMatchObject({
+        cursorAnchor: 6,
+      })
+      controller.dispose()
+    },
+  )
+
+  it('saves text typed during a rename under the new path, without a conflict', async () => {
+    const { controller, filesystem, metadata } = await openWithRenameHeld(
+      'the file has moved',
+      ({ blur, edit }) => {
+        edit()
+        blur()
+      },
+    )
+
+    expect(await controller.renameEntry('Draft.md', 'Renamed.md')).toBe(true)
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'))
+
+    const saved = await filesystem.readDocument('memory-workspace', 'Renamed.md')
+    expect(new TextDecoder().decode(saved.bytes)).toBe('# Edited\n')
+    expect(await metadata.getRecoveryDraft('memory-workspace', 'Draft.md')).toBeNull()
+    controller.dispose()
+  })
+
+  it('saves text typed during a rename that fails under the old path', async () => {
+    const target = await openWithRenameHeld('the file has moved', () => {})
+    const { controller, filesystem } = target
+    vi.spyOn(filesystem, 'renameEntry').mockImplementation(async () => {
+      target.edit()
+      target.blur()
+      await settle()
+      throw { code: 'ALREADY_EXISTS', message: 'An item with this name already exists.' }
+    })
+
+    expect(await controller.renameEntry('Draft.md', 'Other.md')).toBe(false)
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'))
+
+    const saved = await filesystem.readDocument('memory-workspace', 'Draft.md')
+    expect(new TextDecoder().decode(saved.bytes)).toBe('# Edited\n')
+    controller.dispose()
+  })
+})
+
 describe('WorkspaceController opening the document that is already open', () => {
   it.each([
     ['editable', '# Other\n', 'document-editable'],

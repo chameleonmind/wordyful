@@ -331,4 +331,72 @@ describe('PersistenceCoordinator', () => {
     const saved = await target.metadata.getDocumentState('memory-workspace', 'Draft.md')
     expect(saved?.wordCount).toBe(2)
   })
+
+  it('stores metadata under the new path when a saved document is renamed', async () => {
+    const target = await harness()
+    target.setMarkdown('# Saved\n')
+    target.coordinator.documentChanged(1)
+    await target.coordinator.flush('rename')
+    await target.filesystem.renameEntry('memory-workspace', 'Draft.md', 'Renamed.md')
+    await target.metadata.moveDocumentState('memory-workspace', 'Draft.md', 'Renamed.md')
+    target.coordinator.updatePath('Renamed.md')
+    vi.spyOn(target.editor, 'getSelection').mockReturnValue({ ...selection, anchor: 5, head: 5 })
+
+    await target.coordinator.flush('blur')
+
+    expect(await target.metadata.getDocumentState('memory-workspace', 'Draft.md')).toBeNull()
+    expect(await target.metadata.getDocumentState('memory-workspace', 'Renamed.md')).toMatchObject({
+      path: 'Renamed.md',
+      cursorAnchor: 5,
+      cursorHead: 5,
+    })
+  })
+
+  it.each(['a rename', 'storing the position', 'writing earlier text'] as const)(
+    'saves text typed while a close waits for %s before letting the window close',
+    async (step) => {
+      const target = await harness()
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let relocated: Promise<void> | undefined
+      if (step === 'a rename') {
+        relocated = target.coordinator.relocate(() => gate)
+      } else if (step === 'storing the position') {
+        vi.spyOn(target.metadata, 'upsertDocumentState').mockImplementationOnce(() => gate)
+      } else {
+        const write = target.filesystem.atomicWrite.bind(target.filesystem)
+        vi.spyOn(target.filesystem, 'atomicWrite').mockImplementationOnce(async (request) => {
+          await gate
+          return write(request)
+        })
+        target.setMarkdown('# Earlier\n')
+        target.coordinator.documentChanged(1)
+      }
+
+      const closing = target.coordinator.flush('close')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      target.setMarkdown('# Latest\n')
+      target.coordinator.documentChanged(2)
+      release()
+
+      expect(await closing).toBe(true)
+      await relocated
+      expect(target.coordinator.snapshot.saveState).toBe('clean')
+      const saved = await target.filesystem.readDocument('memory-workspace', 'Draft.md')
+      expect(new TextDecoder().decode(saved.bytes)).toBe('# Latest\n')
+    },
+  )
+
+  it('refuses a close when text typed while it waited cannot be saved', async () => {
+    const target = await harness()
+    vi.spyOn(target.metadata, 'upsertDocumentState').mockImplementationOnce(async () => {
+      target.failSerialization()
+      target.coordinator.documentChanged(1)
+    })
+
+    expect(await target.coordinator.flush('close')).toBe(false)
+    expect(target.coordinator.snapshot.saveState).toBe('failed')
+  })
 })
