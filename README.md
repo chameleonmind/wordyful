@@ -190,6 +190,7 @@ The browser tests run on your machine, not in CI, because GitHub often had no Ma
 
 - They test the files in your folder, including uncommitted changes, not the commits being pushed.
 - If something already serves port 1420, such as `pnpm dev:app`, they test that instead of starting a server.
+- They run only on macOS, because they press ⌘ shortcuts, which the editor maps to Ctrl elsewhere. On other platforms the hook says so and lets the push through.
 - `git push --no-verify` skips them. Nothing else will run them for you then.
 
 ### Continuous integration

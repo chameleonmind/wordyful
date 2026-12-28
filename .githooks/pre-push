@@ -11,5 +11,11 @@ while read -r _ local_hash _; do
 done
 $pushes_code || exit 0
 
+# The tests press Meta shortcuts, which the editor maps to Ctrl on other platforms.
+if [ "$(uname)" != Darwin ]; then
+  echo 'Skipping the browser tests: they only pass on macOS.'
+  exit 0
+fi
+
 echo 'Running the browser tests before pushing (git push --no-verify skips them)...'
 exec pnpm test:browser --forbid-only --reporter=dot
