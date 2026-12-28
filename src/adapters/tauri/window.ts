@@ -1,3 +1,4 @@
+import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
 
@@ -75,6 +76,14 @@ export class TauriWindowAdapter implements WindowAdapter {
         if (disposed) unlisten()
         else stop = unlisten
       })
+    // Quitting the app closes no window, so Rust asks each page and waits for its answer.
+    const onQuit = new Channel<null>(async () => {
+      // It has to answer whatever happens, or the app could never quit.
+      const decision =
+        this.allowClose || disposed ? 'close' : await handler().catch((): CloseDecision => 'cancel')
+      await invoke('answer_quit', { saved: decision === 'close' })
+    })
+    void invoke('register_quit_handler', { onQuit })
     return () => {
       disposed = true
       stop()

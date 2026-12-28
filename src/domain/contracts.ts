@@ -179,6 +179,11 @@ export interface WindowAdapter {
   setTitle(title: string): Promise<void>
   close(): Promise<void>
   onBlur(handler: () => void): Unsubscribe
+  /**
+   * Runs `handler` before the window closes and before the app quits. `cancel` prevents either.
+   * The window can stay open after `close`: before the app quits, every window has to agree, and
+   * may be asked again.
+   */
   requestClose(handler: () => Promise<CloseDecision>): Unsubscribe
 }
 

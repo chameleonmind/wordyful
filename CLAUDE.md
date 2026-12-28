@@ -52,7 +52,7 @@ Rust commands -> filesystem / SQLite / native platform
 - `src/adapters/in-memory/` — deterministic fakes of the same ports, used so application/domain logic and browser tests run without Tauri, a filesystem, or a real database.
 - `src/adapters/milkdown/` — the Milkdown implementation of `EditorPort` (`milkdown-adapter.ts`, `plugins.ts` for the schema/keymaps/safe paste, `link.ts`, `typewriter.ts`). Milkdown/ProseMirror objects must never leak past `EditorPort` into application or IPC code.
 - `src/components/` — presentational Vue components (`WorkspaceNavigator`, `WorkspaceSettings`, dialogs, status); `App.vue` wires them to the `WorkspaceController`.
-- `src-tauri/src/` — Rust commands: `workspace.rs`, `metadata.rs` (SQLite), `filesystem_safety.rs`, `file_metadata.rs` (what a save carries over besides content), `error.rs` (`AppError` and the `ErrorCode` enum, tested against the TypeScript `AppErrorCode` union), `frame.rs`, plus `lib.rs`/`main.rs`. Rust owns canonical path resolution, containment checks, atomic writes, SQLite, and trash/watcher integration — the frontend never constructs privileged absolute paths.
+- `src-tauri/src/` — Rust commands: `workspace.rs`, `metadata.rs` (SQLite), `filesystem_safety.rs`, `file_metadata.rs` (what a save carries over besides content), `error.rs` (`AppError` and the `ErrorCode` enum, tested against the TypeScript `AppErrorCode` union), `frame.rs`, `quit.rs` (has every window save before macOS quits the app), plus `lib.rs`/`main.rs`. Rust owns canonical path resolution, containment checks, atomic writes, SQLite, and trash/watcher integration — the frontend never constructs privileged absolute paths.
 
 Key invariants (see `docs/04-system-architecture.md` for full requirement IDs like ARCH-001..009):
 
