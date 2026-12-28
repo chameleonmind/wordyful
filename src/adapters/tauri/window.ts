@@ -5,6 +5,8 @@ import type { AppError, CloseDecision, WindowAdapter } from '../../domain/contra
 
 export class TauriWindowAdapter implements WindowAdapter {
   private readonly window = getCurrentWindow()
+  /** False in a window that `openWorkspaceWindow` made. "main" is the one Tauri starts with. */
+  readonly openedAtLaunch = this.window.label === 'main'
   private allowClose = false
 
   async openWorkspaceWindow(): Promise<void> {

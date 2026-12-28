@@ -13,6 +13,7 @@ import type {
   MetadataRepository,
   RecentWorkspace,
   RecoveryDraft,
+  RelativePath,
   SaveState,
   Scheduler,
   TreeEntry,
@@ -28,6 +29,8 @@ import { normalizeAppError } from '../domain/contracts'
 
 export type ApplicationScreen =
   | 'welcome'
+  /** The window stays blank until the workspace is there. */
+  | 'workspace-opening'
   | 'workspace-empty'
   | 'document-loading'
   | 'document-editable'
@@ -51,6 +54,8 @@ export interface ApplicationState {
   /** The folder watch could not start: changes made outside Wordyful need a manual refresh. */
   liveUpdatesUnavailable: boolean
   error?: AppError
+  /** What to tell the user about the workspace or last used document that did not open. */
+  openFailure?: string
   recoveryDraft?: RecoveryDraft
   closeBlocked: boolean
   conflictDialogOpen: boolean
@@ -65,7 +70,19 @@ interface ControllerOptions {
   editor: EditorPort
   getScrollTop: () => number
   setScrollTop: (value: number) => void
+  /** Start with the last used workspace, if there is one, instead of the welcome screen. */
   autoOpen?: boolean
+}
+
+/** The screen that shows these already says that the workspace is unavailable. */
+const unavailableReasons = {
+  missing: 'The workspace was moved, renamed or deleted, or its drive is not connected.',
+  permission: 'Wordyful does not have permission to read the workspace.',
+  'watcher-error': 'Wordyful can no longer see changes in the workspace.',
+}
+
+function couldNotOpen(name: string, error: AppError): string {
+  return `${name} could not be opened. ${error.message}`
 }
 
 export class WorkspaceController {
@@ -98,6 +115,13 @@ export class WorkspaceController {
   private unsubscribeWatch: Unsubscribe = () => {}
   private unsubscribeBlur: Unsubscribe = () => {}
   private unsubscribeClose: Unsubscribe = () => {}
+  /** Whether the window has a workspace, or is opening one. It never gets another. */
+  private assigned = false
+  /**
+   * How far opening the workspace got. If its contents could not be read, neither could its
+   * metadata, so the next refresh starts over instead of only reading the tree.
+   */
+  private workspaceLoad: 'pending' | 'failed' | 'done' = 'pending'
   private scanQueued = false
   private scansRequested = 0
   private scanApplied = 0
@@ -114,6 +138,7 @@ export class WorkspaceController {
     this.editor = options.editor
     this.setScrollTop = options.setScrollTop
     this.autoOpen = options.autoOpen ?? false
+    if (this.autoOpen) this.state.screen = 'workspace-opening'
     this.coordinator = new PersistenceCoordinator({
       filesystem: this.filesystem,
       metadata: this.metadata,
@@ -174,44 +199,46 @@ export class WorkspaceController {
     } catch {
       this.patch({ metadataDegraded: true })
     }
-    if (this.autoOpen) await this.openWorkspace()
+    if (!this.autoOpen) return
+    // The first one is the last used one. If it cannot be opened, no other opens instead.
+    const [lastUsed] = this.state.recentWorkspaces
+    if (lastUsed) await this.openWorkspace(lastUsed.canonicalPath)
+    else this.patch({ screen: 'welcome' })
   }
 
+  /**
+   * Opens the recent workspace at `path`, or one the user chooses. If it does not open, the
+   * window shows the welcome screen, which says why.
+   */
   async openWorkspace(path?: string): Promise<void> {
+    if (this.assigned) return
+    this.assigned = true
+    let workspace: WorkspaceDescriptor | null = null
     try {
-      const workspace = path
+      workspace = path
         ? await this.filesystem.reopenWorkspace(path)
         : await this.filesystem.openWorkspace()
-      if (!workspace) return
-      this.patch({ workspace, screen: 'workspace-empty', error: undefined })
-      const lastChange = this.typewriterChange
-      try {
-        await this.metadata.migrate(workspace.id)
-      } catch (error) {
-        this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
-      }
-      let stored: WorkspaceState = { lastDocumentPath: null, typewriterEnabled: true }
-      try {
-        stored = await this.metadata.getWorkspaceState(workspace.id)
-      } catch {
-        this.patch({ metadataDegraded: true })
-      }
-      // A change made in the meantime is newer than what was read.
-      if (this.typewriterChange === lastChange) this.applyTypewriterMode(stored.typewriterEnabled)
-      this.watchWorkspace(workspace)
-      await this.refreshTree()
-      const document =
-        this.state.entries.find(({ path: candidate }) => candidate === stored.lastDocumentPath)
-          ?.path ?? this.state.entries.find(({ kind }) => kind === 'document')?.path
-      if (document) await this.openDocument(document, false)
-      else this.patch({ screen: 'workspace-empty' })
-      await this.window.setTitle(`${workspace.displayName} — Wordyful`)
-    } catch (error) {
+    } catch (reason) {
+      const error = normalizeAppError(reason, 'INVALID_PATH')
+      const name =
+        this.state.recentWorkspaces.find(({ canonicalPath }) => canonicalPath === path)
+          ?.displayName ?? error.path?.split(/[\\/]/u).pop()
       this.patch({
-        screen: 'fatal-workspace-error',
-        error: normalizeAppError(error, 'INVALID_PATH'),
+        screen: 'welcome',
+        openFailure: couldNotOpen(name ? `“${name}”` : 'The workspace', error),
       })
     }
+    if (!workspace) {
+      this.assigned = false
+      return
+    }
+    this.patch({
+      workspace,
+      screen: 'workspace-opening',
+      error: undefined,
+      openFailure: undefined,
+    })
+    await this.loadWorkspace(workspace)
   }
 
   /**
@@ -257,6 +284,7 @@ export class WorkspaceController {
         recentWorkspaces: this.state.recentWorkspaces.filter(
           ({ canonicalPath }) => canonicalPath !== path,
         ),
+        openFailure: undefined,
       })
     } catch (error) {
       this.patch({ error: normalizeAppError(error, 'DATABASE_FAILED') })
@@ -467,6 +495,80 @@ export class WorkspaceController {
   async refreshTree(): Promise<void> {
     const workspace = this.state.workspace
     if (!workspace) return
+    if (this.workspaceLoad === 'failed') await this.loadWorkspace(workspace)
+    else await this.scanTree(workspace)
+  }
+
+  /**
+   * Picks up changes made outside Wordyful when the folder watch is not reporting them: tries
+   * the watch again, rescans the tree, and checks the open document against disk.
+   */
+  async refreshWorkspace(): Promise<void> {
+    const workspace = this.state.workspace
+    if (!workspace) return
+    if (this.state.liveUpdatesUnavailable) this.watchWorkspace(workspace)
+    await this.refreshTree()
+    // After the scan, which would otherwise replace a conflict screen this reports, and not
+    // once the scan has found the folder unavailable.
+    if (this.workspaceUnavailable || this.mutationInProgress) return
+    await this.reconcileActiveDocument()
+  }
+
+  dispose(): void {
+    this.unsubscribeEditor()
+    this.unsubscribeWatch()
+    this.unsubscribeBlur()
+    this.unsubscribeClose()
+    this.coordinator.dispose()
+  }
+
+  private async loadWorkspace(workspace: WorkspaceDescriptor): Promise<void> {
+    this.workspaceLoad = 'pending'
+    try {
+      await this.window.setTitle(`${workspace.displayName} — Wordyful`)
+      this.watchWorkspace(workspace)
+      // Before the metadata, which is in the workspace too: if that failed first and the scan
+      // then worked, the last used document would be taken for one that never existed.
+      await this.scanTree(workspace)
+      if (!this.workspaceUnavailable)
+        await this.openLastUsedDocument(workspace, await this.restoreWorkspaceState(workspace))
+    } catch (error) {
+      this.patch({
+        screen: 'fatal-workspace-error',
+        error: normalizeAppError(error, 'INVALID_PATH'),
+      })
+    }
+    if (this.workspaceLoad === 'pending') this.workspaceLoad = 'failed'
+  }
+
+  private get workspaceUnavailable(): boolean {
+    return this.state.screen === 'fatal-workspace-error'
+  }
+
+  /** Applies the stored settings. Returns the path of the last used document. */
+  private async restoreWorkspaceState(
+    workspace: WorkspaceDescriptor,
+  ): Promise<RelativePath | null> {
+    const lastChange = this.typewriterChange
+    this.patch({ metadataDegraded: this.typewriterUnstored })
+    try {
+      await this.metadata.migrate(workspace.id)
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
+    let stored: WorkspaceState = { lastDocumentPath: null, typewriterEnabled: true }
+    try {
+      stored = await this.metadata.getWorkspaceState(workspace.id)
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
+    // A change made in the meantime, or never stored, is newer than what was read.
+    if (this.typewriterChange === lastChange && !this.typewriterUnstored)
+      this.applyTypewriterMode(stored.typewriterEnabled)
+    return stored.lastDocumentPath
+  }
+
+  private async scanTree(workspace: WorkspaceDescriptor): Promise<void> {
     // Scans run concurrently and can finish out of order. A scan's result is dropped once a
     // later-requested scan has been applied, because it may predate a change the later one saw.
     const request = ++this.scansRequested
@@ -481,7 +583,9 @@ export class WorkspaceController {
           ? this.prepared?.mode === 'read-only-unsupported'
             ? 'document-read-only'
             : 'document-editable'
-          : 'workspace-empty',
+          : this.workspaceLoad === 'done'
+            ? 'workspace-empty'
+            : 'workspace-opening',
         error: undefined,
       })
     } catch (error) {
@@ -491,27 +595,31 @@ export class WorkspaceController {
     }
   }
 
-  /**
-   * Picks up changes made outside Wordyful when the folder watch is not reporting them: tries
-   * the watch again, rescans the tree, and checks the open document against disk.
-   */
-  async refreshWorkspace(): Promise<void> {
-    const workspace = this.state.workspace
-    if (!workspace) return
-    if (this.state.liveUpdatesUnavailable) this.watchWorkspace(workspace)
-    await this.refreshTree()
-    // After the scan, which would otherwise replace a conflict screen this reports, and not
-    // once the scan has found the folder unavailable.
-    if (this.state.screen === 'fatal-workspace-error' || this.mutationInProgress) return
-    await this.reconcileActiveDocument()
-  }
-
-  dispose(): void {
-    this.unsubscribeEditor()
-    this.unsubscribeWatch()
-    this.unsubscribeBlur()
-    this.unsubscribeClose()
-    this.coordinator.dispose()
+  /** Opens the workspace without a document if the last used one is gone or cannot be read. */
+  private async openLastUsedDocument(
+    workspace: WorkspaceDescriptor,
+    path: RelativePath | null,
+  ): Promise<void> {
+    let snapshot: FileSnapshot | undefined
+    let openFailure: string | undefined
+    if (path) {
+      try {
+        // The tree does not tell a document that is gone from one in a folder it could not read.
+        snapshot = await this.filesystem.readDocument(workspace.id, path)
+      } catch (reason) {
+        const error = normalizeAppError(reason, 'READ_FAILED')
+        if (error.code !== 'NOT_FOUND') openFailure = couldNotOpen(`“${path}”`, error)
+      }
+    }
+    // It may have become unavailable meanwhile, and the screen says so.
+    if (this.workspaceUnavailable) return
+    this.workspaceLoad = 'done'
+    // One that can be read without being listed is not a document of the workspace any more. Its
+    // name may only differ in letter case now, which many volumes ignore.
+    if (snapshot && this.state.entries.some((entry) => entry.path === path)) {
+      this.patch({ screen: 'document-loading', activePath: snapshot.path })
+      await this.loadSnapshot(snapshot, false)
+    } else this.patch({ screen: 'workspace-empty', openFailure })
   }
 
   private async loadDocument(path: string, focus: boolean): Promise<boolean> {
@@ -590,15 +698,12 @@ export class WorkspaceController {
         activePath: snapshot.path,
         diagnostics: [],
         error: undefined,
+        openFailure: undefined,
         externalReloaded: false,
         conflictDialogOpen: false,
       })
       await this.checkRecoveryDraft(snapshot)
-      try {
-        await this.metadata.setWorkspaceState(workspace.id, { lastDocumentPath: snapshot.path })
-      } catch {
-        this.patch({ metadataDegraded: true })
-      }
+      await this.storeLastUsedDocument(workspace, snapshot.path)
       if (focus) this.editor.focus()
     } else {
       this.coordinator.deactivate()
@@ -613,12 +718,25 @@ export class WorkspaceController {
         diagnostics: prepared.diagnostics,
         saveState: 'clean',
         error: loadError,
+        openFailure: undefined,
       })
+      await this.storeLastUsedDocument(workspace, snapshot.path)
     }
     await this.window.setTitle(
       `${snapshot.path.slice(snapshot.path.lastIndexOf('/') + 1)} — ${workspace.displayName} — Wordyful`,
     )
     return true
+  }
+
+  private async storeLastUsedDocument(
+    workspace: WorkspaceDescriptor,
+    path: RelativePath,
+  ): Promise<void> {
+    try {
+      await this.metadata.setWorkspaceState(workspace.id, { lastDocumentPath: path })
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
   }
 
   private async checkRecoveryDraft(snapshot: FileSnapshot): Promise<void> {
@@ -723,7 +841,7 @@ export class WorkspaceController {
         screen: 'fatal-workspace-error',
         error: {
           code: event.reason === 'permission' ? 'PERMISSION_DENIED' : 'NOT_FOUND',
-          message: 'The workspace is unavailable. Your open text is still in memory.',
+          message: unavailableReasons[event.reason],
         },
       })
       return

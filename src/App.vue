@@ -26,26 +26,10 @@ import WorkspaceSettings from './components/WorkspaceSettings.vue'
 import type { ApplicationState } from './application/workspace-controller'
 import type { LinkRequest } from './domain/contracts'
 
-const emptyState: ApplicationState = {
-  screen: 'welcome',
-  entries: [],
-  skippedPaths: [],
-  recentWorkspaces: [],
-  diagnostics: [],
-  saveState: 'clean',
-  metadataDegraded: false,
-  typewriterEnabled: true,
-  liveUpdatesUnavailable: false,
-  closeBlocked: false,
-  conflictDialogOpen: false,
-  externalReloaded: false,
-}
-
 const editorRoot = ref<HTMLElement>()
 const navigatorButton = ref<HTMLButtonElement>()
 const settingsButton = ref<HTMLButtonElement>()
 const workspaceNavigator = ref<InstanceType<typeof WorkspaceNavigator>>()
-const state = ref<ApplicationState>(emptyState)
 const navigatorOpen = ref(false)
 const settingsOpen = ref(false)
 const reloadConfirmation = ref(false)
@@ -65,6 +49,7 @@ const controller = markRaw(
     autoOpen: runtime.autoOpen,
   }),
 )
+const state = ref<ApplicationState>(controller.current)
 let unsubscribeState = () => {}
 let unsubscribeLinkRequest = () => {}
 
@@ -79,6 +64,7 @@ const editorFailed = computed(() =>
 const conflictOpen = computed(
   () => state.value.saveState === 'conflicted' && state.value.conflictDialogOpen,
 )
+const hasDocuments = computed(() => state.value.entries.some(({ kind }) => kind === 'document'))
 const modalOpen = computed(
   () => conflictOpen.value || reloadConfirmation.value || Boolean(state.value.recoveryDraft),
 )
@@ -122,18 +108,43 @@ function applyLink(href: string) {
   linkError.value = port.execute({ type: 'set-link', href }).reason ?? ''
 }
 
-/** The settings may have been opened while the document was loading. They keep focus then. */
+/** A drawer may have been opened while the document was loading. It keeps focus then. */
 function focusOpenedDocument() {
-  if (!settingsOpen.value) port.focus()
+  if (!settingsOpen.value && !navigatorOpen.value) port.focus()
+}
+
+async function openWorkspace(path?: string) {
+  await controller.openWorkspace(path)
+  focusOpenedDocument()
+}
+
+async function retryWorkspace() {
+  await controller.refreshTree()
+  // Otherwise focus stays on the button, to try once more.
+  if (state.value.screen !== 'fatal-workspace-error') focusOpenedDocument()
+}
+
+/** The button in the empty workspace that opened the navigator, if one did. */
+let navigatorInvoker: HTMLElement | undefined
+
+function openNavigatorFrom(event: MouseEvent, open: () => void) {
+  navigatorInvoker = event.currentTarget as HTMLElement
+  open()
 }
 
 function restoreNavigatorFocus() {
-  void nextTick(() => navigatorButton.value?.focus())
+  const invoker = navigatorInvoker
+  void nextTick(() => {
+    // It is gone once a document was opened.
+    if (invoker?.isConnected) invoker.focus()
+    else navigatorButton.value?.focus()
+  })
 }
 
 // Only one drawer is open at a time.
 watch(navigatorOpen, (open) => {
   if (open) settingsOpen.value = false
+  else navigatorInvoker = undefined
 })
 
 function openSettings() {
@@ -191,6 +202,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onWindowKeydown)
   await controller.start()
   workspaceNavigator.value?.expandFirstFolders()
+  focusOpenedDocument()
 })
 
 onBeforeUnmount(async () => {
@@ -207,11 +219,15 @@ onBeforeUnmount(async () => {
     <WelcomeState
       v-if="state.screen === 'welcome'"
       :recent-workspaces="state.recentWorkspaces"
-      @open-workspace="(path) => void controller.openWorkspace(path)"
+      :open-failure="state.openFailure"
+      @open-workspace="openWorkspace"
       @forget-workspace="(path) => void controller.forgetRecentWorkspace(path)"
     />
 
-    <div v-show="state.screen !== 'welcome'" class="workspace-surface">
+    <div
+      v-show="state.screen !== 'welcome' && state.screen !== 'workspace-opening'"
+      class="workspace-surface"
+    >
       <div class="corner-controls">
         <button
           ref="navigatorButton"
@@ -260,10 +276,27 @@ onBeforeUnmount(async () => {
       <section class="writing-stage" aria-label="Document editor" data-typewriter-scroll-viewport>
         <div v-if="state.screen === 'workspace-empty'" class="empty-workspace">
           <h1>This workspace is ready.</h1>
-          <p>Create a Markdown document to begin writing.</p>
-          <button type="button" @click="workspaceNavigator?.startCreateDocument()">
-            New Document
-          </button>
+          <div v-if="state.openFailure" class="open-failure" role="alert">
+            {{ state.openFailure }}
+          </div>
+          <p v-if="hasDocuments">Open a document, or create one to begin writing.</p>
+          <p v-else>Create a Markdown document to begin writing.</p>
+          <div class="empty-workspace-actions">
+            <button
+              type="button"
+              @click="openNavigatorFrom($event, () => workspaceNavigator?.startCreateDocument())"
+            >
+              New Document
+            </button>
+            <button
+              v-if="hasDocuments"
+              class="browse-documents"
+              type="button"
+              @click="openNavigatorFrom($event, () => workspaceNavigator?.show())"
+            >
+              Browse Documents
+            </button>
+          </div>
         </div>
         <div ref="editorRoot" class="editor-root" data-testid="editor-root" />
 
@@ -299,9 +332,12 @@ onBeforeUnmount(async () => {
           role="alert"
         >
           <h2>The workspace is unavailable</h2>
-          <p>{{ state.error?.message }} Your open text remains in this window.</p>
+          <p>
+            {{ state.error?.message }}
+            <template v-if="state.activePath">Your open text remains in this window.</template>
+          </p>
           <div>
-            <button type="button" @click="controller.refreshTree()">Retry</button>
+            <button type="button" @click="retryWorkspace">Retry</button>
             <button v-if="state.activePath" type="button" @click="controller.saveLocalCopy()">
               Save Copy…
             </button>

@@ -148,6 +148,7 @@ export interface RecoveryDraft {
 export interface RecentWorkspace {
   canonicalPath: string
   displayName: string
+  /** When it was last used: when it was opened, or when its window last got focus. */
   lastOpenedAt: string
   available: boolean
 }
@@ -158,12 +159,14 @@ export interface MetadataRepository {
   setWorkspaceState(workspaceId: WorkspaceId, patch: Partial<WorkspaceState>): Promise<void>
   getDocumentState(workspaceId: WorkspaceId, path: RelativePath): Promise<DocumentMetadata | null>
   upsertDocumentState(workspaceId: WorkspaceId, state: DocumentMetadata): Promise<void>
+  /** Also keeps the last used document, if it is the entry or inside it. */
   moveDocumentState(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
   deleteEntryState(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
   getRecoveryDraft(workspaceId: WorkspaceId, path: RelativePath): Promise<RecoveryDraft | null>
   upsertRecoveryDraft(workspaceId: WorkspaceId, draft: RecoveryDraft): Promise<void>
   commitSuccessfulSave(workspaceId: WorkspaceId, state: DocumentMetadata): Promise<void>
   discardRecoveryDraft(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
+  /** The last used workspace first. */
   listRecentWorkspaces(): Promise<RecentWorkspace[]>
   forgetRecentWorkspace(path: string): Promise<void>
 }

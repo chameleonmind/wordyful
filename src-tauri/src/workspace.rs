@@ -173,6 +173,15 @@ impl WorkspaceManager {
         Ok(read(session))
     }
 
+    /// The root of the window's workspace, if it has one.
+    pub(crate) fn window_root(&self, window_label: &str) -> Option<PathBuf> {
+        let sessions = self.sessions().ok()?;
+        let session = sessions
+            .values()
+            .find(|session| session.window_label == window_label)?;
+        Some(session.root.clone())
+    }
+
     pub fn root(&self, workspace_id: &str) -> Result<PathBuf, AppError> {
         self.with_session(workspace_id, |session| session.root.clone())
     }
@@ -335,8 +344,7 @@ pub async fn reopen_workspace(
 
 /// The canonical path of the folder at `path`, which must be a directory.
 fn workspace_root(path: &Path) -> Result<PathBuf, AppError> {
-    let failed =
-        |error: io::Error| io_error(error, &path.to_string_lossy(), ErrorCode::InvalidPath);
+    let failed = |error: io::Error| root_error(error, path, ErrorCode::InvalidPath);
     let root = fs::canonicalize(path).map_err(failed)?;
     if !fs::metadata(&root).map_err(failed)?.is_dir() {
         return Err(AppError::new(
@@ -347,8 +355,22 @@ fn workspace_root(path: &Path) -> Result<PathBuf, AppError> {
     Ok(root)
 }
 
+/// Like `io_error`, for a workspace's root. The messages of `io_error` are about an item in it.
+fn root_error(error: io::Error, root: &Path, fallback: ErrorCode) -> AppError {
+    let mut error = io_error(error, &root.to_string_lossy(), fallback);
+    error.message = match error.code {
+        ErrorCode::NotFound => {
+            "The workspace was moved, renamed or deleted, or its drive is not connected."
+        }
+        ErrorCode::PermissionDenied => "Wordyful does not have permission to read the workspace.",
+        _ => "The workspace could not be read.",
+    }
+    .into();
+    error
+}
+
 /// Starts the window's session for `root`, a canonical path the user chose, now or earlier,
-/// and records it as the most recent workspace.
+/// and records it as the last used workspace.
 async fn open_session(
     app: AppHandle,
     window: &Window,
@@ -377,8 +399,9 @@ async fn open_session(
     // Best effort: the session is registered, so a failure here must not fail the command.
     let display_name = descriptor.display_name.clone();
     let _ = blocking(move || {
-        cleanup_stale_temps(&root, SystemTime::now());
+        // First, because the cleanup can take long, and another window may get focus meanwhile.
         let _ = crate::metadata::record_recent(&app, &root, &display_name);
+        cleanup_stale_temps(&root, SystemTime::now());
         Ok(())
     })
     .await;
@@ -1006,7 +1029,7 @@ fn scan_tree(root: &Path) -> Result<TreeSnapshot, AppError> {
         skipped: Vec::new(),
     };
     scan_directory(root, root, &mut tree)
-        .map_err(|error| io_error(error, &root.to_string_lossy(), ErrorCode::ReadFailed))?;
+        .map_err(|error| root_error(error, root, ErrorCode::ReadFailed))?;
     tree.entries.sort_by(|left, right| {
         left.parent_path
             .cmp(&right.parent_path)
@@ -1986,6 +2009,36 @@ mod tests {
         assert_eq!(root("Novel/../Novel").unwrap(), canonical.join("Novel"));
         assert_eq!(root("Draft.md").unwrap_err().code, ErrorCode::InvalidPath);
         assert_eq!(root("Missing").unwrap_err().code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn a_missing_workspace_is_reported_as_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("Novel");
+        let expected =
+            "The workspace was moved, renamed or deleted, or its drive is not connected.";
+        for error in [
+            workspace_root(&missing).unwrap_err(),
+            scan_tree(&missing).unwrap_err(),
+        ] {
+            assert_eq!(error.code, ErrorCode::NotFound);
+            assert_eq!(error.message, expected);
+            assert_eq!(error.path.as_deref(), missing.to_str());
+        }
+        // Items inside a workspace keep their own wording.
+        let error = resolve_existing(directory.path(), "Novel", false).unwrap_err();
+        assert_eq!(error.message, "The file or folder no longer exists.");
+    }
+
+    #[test]
+    fn a_window_has_a_root_only_while_its_session_lasts() {
+        let manager = WorkspaceManager::default();
+        assert_eq!(manager.window_root("main"), None);
+        manager.register("main", Path::new("/novel")).unwrap();
+        assert_eq!(manager.window_root("main"), Some("/novel".into()));
+        assert_eq!(manager.window_root("workspace-2"), None);
+        manager.release_window("main");
+        assert_eq!(manager.window_root("main"), None);
     }
 
     #[test]

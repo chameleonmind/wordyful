@@ -41,10 +41,15 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .manage(workspace::WorkspaceManager::default())
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Destroyed) {
-                window
-                    .state::<workspace::WorkspaceManager>()
-                    .release_window(window.label());
+            let manager = window.state::<workspace::WorkspaceManager>();
+            match event {
+                WindowEvent::Destroyed => manager.release_window(window.label()),
+                WindowEvent::Focused(true) => {
+                    if let Some(root) = manager.window_root(window.label()) {
+                        metadata::record_use(window.app_handle().clone(), root);
+                    }
+                }
+                _ => {}
             }
         })
         // A page that starts loading replaces the one that knew the window's session.

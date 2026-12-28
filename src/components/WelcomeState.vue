@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import type { RecentWorkspace } from '../domain/contracts'
 
-defineProps<{ recentWorkspaces: RecentWorkspace[] }>()
+defineProps<{
+  recentWorkspaces: RecentWorkspace[]
+  /** Why the last attempt to open a workspace failed. */
+  openFailure?: string
+}>()
 
 const emit = defineEmits<{
   'open-workspace': [path?: string]
@@ -18,6 +22,7 @@ const emit = defineEmits<{
         A workspace is a folder on your computer. Open one to edit its Markdown documents without
         giving up ownership of them.
       </p>
+      <div v-if="openFailure" class="open-failure" role="alert">{{ openFailure }}</div>
       <button class="welcome-action" type="button" @click="emit('open-workspace')">
         Open Workspace
       </button>

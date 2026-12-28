@@ -111,9 +111,12 @@ async function show() {
   open.value = true
   await nextTick()
   const path = selectedEntryPath.value ?? props.state.activePath
-  if (path) {
-    document.querySelector<HTMLElement>(`[data-entry-path="${CSS.escape(path)}"]`)?.focus()
-  }
+  const entry = path && `[data-entry-path="${CSS.escape(path)}"]`
+  // Nothing may be selected, or it may be in a folder that is not expanded.
+  const target =
+    (entry && document.querySelector<HTMLElement>(entry)) ||
+    document.querySelector<HTMLElement>('[data-entry-path]')
+  target?.focus()
 }
 
 function close(restoreTrigger = true) {
