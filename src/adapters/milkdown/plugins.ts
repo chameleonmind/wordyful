@@ -151,6 +151,29 @@ export const safeCodeBlockSchema = $nodeSchema('code_block', () => ({
   },
 }))
 
+/**
+ * The schema makes every list item start with a paragraph, so an item that starts with another block
+ * gets an empty one. Saved as a blank line, it would end the item and move the rest out of the list.
+ */
+const safeListItemSchema = listItemSchema.extendSchema((previous) => (ctx) => ({
+  ...previous(ctx),
+  toMarkdown: {
+    match: (node) => node.type.name === 'list_item',
+    runner: (state, node) => {
+      let content = node.content
+      while (
+        content.childCount > 1 &&
+        content.firstChild?.type.name === 'paragraph' &&
+        content.firstChild.content.size === 0
+      )
+        content = content.cut(content.firstChild.nodeSize)
+      state.openNode('listItem', undefined, { spread: node.attrs.spread })
+      state.next(content)
+      state.closeNode()
+    },
+  },
+}))
+
 export const createSafeCodeBlockCommand = $command<string, 'CreateSafeCodeBlock'>(
   'CreateSafeCodeBlock',
   (ctx) =>
@@ -195,7 +218,7 @@ export const supportedSchemaPlugins: MilkdownPlugin[] = [
   orderedListAttr,
   orderedListSchema,
   listItemAttr,
-  listItemSchema,
+  safeListItemSchema,
   emphasisAttr,
   emphasisSchema,
   strongAttr,

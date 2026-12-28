@@ -150,9 +150,11 @@ function positionOf(node: MarkdownNode): SourcePosition | undefined {
   return node.position?.start
 }
 
-function isFencedCode(node: MarkdownNode, lines: string[]): boolean {
-  if (!node.position) return false
-  return /^[ ]{0,3}(?:`{3,}|~{3,})/.test(lines[node.position.start.line - 1] ?? '')
+/** A fenced block starts at its fence, wherever it is nested. An indented one starts with whitespace. */
+function isFencedCode(node: MarkdownNode, body: string): boolean {
+  const start = node.position?.start.offset
+  if (start === undefined) return false
+  return body.startsWith('```', start) || body.startsWith('~~~', start)
 }
 
 function addUnique(
@@ -169,8 +171,6 @@ function detectUnsupported(
   extendedAst: MarkdownNode,
 ): MarkdownDiagnostic[] {
   const found = new Map<UnsupportedCategory, MarkdownDiagnostic>()
-  // Split once: splitting for each code block made validation quadratic.
-  const lines = body.split('\n')
 
   walk(strictAst, (node) => {
     if (!allowedStrictNodes.has(node.type)) {
@@ -188,7 +188,7 @@ function detectUnsupported(
     if (node.type === 'heading' && (node.depth ?? 0) > 3)
       addUnique(found, 'heading-level', positionOf(node))
 
-    if (node.type === 'code' && !isFencedCode(node, lines))
+    if (node.type === 'code' && !isFencedCode(node, body))
       addUnique(found, 'indented-code', positionOf(node))
   })
 
