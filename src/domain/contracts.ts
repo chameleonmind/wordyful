@@ -211,6 +211,10 @@ export type EditorLoad =
 
 export type EditorCommand =
   | { type: 'toggle-strong' | 'toggle-emphasis' | 'toggle-inline-code' }
+  /**
+   * Links the selected text, or changes the link the selection is in. An empty `href` removes the
+   * link. Without `title`, an existing link keeps the one it has.
+   */
   | { type: 'set-link'; href: string; title?: string }
   | {
       type: 'set-block'
@@ -237,7 +241,20 @@ export interface SelectionSnapshot {
   collapsed: boolean
   marks: Record<'strong' | 'emphasis' | 'link' | 'inlineCode', MarkState>
   block: SupportedBlock | 'mixed'
-  coordinates?: { left: number; top: number; bottom: number }
+  coordinates?: TextCoordinates
+}
+
+/** Where a piece of text is in the window, in CSS pixels. */
+export interface TextCoordinates {
+  left: number
+  top: number
+  bottom: number
+}
+
+/** The writer pressed the link shortcut and has to be asked where the link should point. */
+export interface LinkRequest {
+  /** Where the link points now, or `null` if the text is not linked yet. */
+  href: string | null
 }
 
 /**
@@ -263,6 +280,15 @@ export interface EditorPort {
   execute(command: EditorCommand): { applied: boolean; reason?: string }
   onChange(listener: (event: { revision: number }) => void): Unsubscribe
   onSelectionChange(listener: (selection: SelectionSnapshot) => void): Unsubscribe
+  /**
+   * Answer a request with the `set-link` command or `cancelLinkRequest`. The listener gets `null`
+   * once it is over, which also happens when another document or version is loaded.
+   */
+  onLinkRequest(listener: (request: LinkRequest | null) => void): Unsubscribe
+  /** Does nothing without an open request. */
+  cancelLinkRequest(): void
+  /** Where the text of the open request is now. It moves when the editor scrolls or resizes. */
+  getLinkCoordinates(): TextCoordinates | undefined
   destroy(): Promise<void>
 }
 

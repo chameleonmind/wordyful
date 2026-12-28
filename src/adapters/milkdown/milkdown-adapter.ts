@@ -12,11 +12,9 @@ import { history, redoCommand, undoCommand } from '@milkdown/kit/plugin/history'
 import {
   headingSchema,
   insertHrCommand,
-  linkSchema,
   paragraphSchema,
   toggleEmphasisCommand,
   toggleInlineCodeCommand,
-  toggleLinkCommand,
   toggleStrongCommand,
   wrapInBlockquoteCommand,
   wrapInBulletListCommand,
@@ -25,6 +23,7 @@ import {
 import { getMarkdown } from '@milkdown/kit/utils'
 import { TextSelection as ProseTextSelection } from '@milkdown/kit/prose/state'
 
+import { createLinkHighlightPlugin, createLinkKeymap, highlightLink, linkTarget } from './link'
 import {
   createObserverPlugin,
   createSafeCodeBlockCommand,
@@ -40,19 +39,23 @@ import {
 } from './plugins'
 import { TypewriterController } from './typewriter'
 
-import type { Mark } from '@milkdown/kit/prose/model'
 import type { EditorState } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
+import type { LinkTarget } from './link'
 import type {
   EditorCommand,
   EditorLoad,
   EditorPort,
+  LinkRequest,
   MarkState,
   SelectionSnapshot,
   SerializeResult,
   SupportedBlock,
+  TextCoordinates,
   Unsubscribe,
 } from '../../domain/contracts'
+
+const notApplicable = 'The command is not valid for this selection.'
 
 const emptySelection: SelectionSnapshot = {
   anchor: 0,
@@ -145,15 +148,6 @@ function selectionSnapshot(view: EditorView): SelectionSnapshot {
   return snapshot
 }
 
-function removeLink(state: EditorState, view: EditorView, link: Mark['type']): boolean {
-  const { from, to, empty } = state.selection
-  if (empty) return false
-  const transaction = state.tr.removeMark(from, to, link)
-  if (!transaction.docChanged) return false
-  view.dispatch(transaction.scrollIntoView())
-  return true
-}
-
 export class MilkdownEditorAdapter implements EditorPort {
   private root?: HTMLElement
   private editor?: Editor
@@ -162,9 +156,12 @@ export class MilkdownEditorAdapter implements EditorPort {
   private revision = 0
   private loadsStarted = 0
   private suppressEvents = true
+  /** The text of the open link request. */
+  private linkRequest?: LinkTarget
   private readonly typewriter = new TypewriterController()
   private readonly changeListeners = new Set<(event: { revision: number }) => void>()
   private readonly selectionListeners = new Set<(selection: SelectionSnapshot) => void>()
+  private readonly linkListeners = new Set<(request: LinkRequest | null) => void>()
 
   async mount(root: HTMLElement): Promise<void> {
     this.root = root
@@ -250,6 +247,7 @@ export class MilkdownEditorAdapter implements EditorPort {
       return { applied: false, reason: 'Document is read-only.' }
     if (this.view.composing)
       return { applied: false, reason: 'Formatting is unavailable during text composition.' }
+    if (command.type === 'set-link') return this.setLink(this.view, command)
 
     const applied = this.editor.action((ctx) => {
       const commands = ctx.get(commandsCtx)
@@ -260,15 +258,6 @@ export class MilkdownEditorAdapter implements EditorPort {
           return commands.call(toggleEmphasisCommand.key)
         case 'toggle-inline-code':
           return commands.call(toggleInlineCodeCommand.key)
-        case 'set-link': {
-          const href = command.href.trim()
-          if (!href) return removeLink(this.view!.state, this.view!, linkSchema.type(ctx))
-          if (!isSafeLinkDestination(href)) return false
-          return commands.call(toggleLinkCommand.key, {
-            href,
-            title: command.title?.trim() || undefined,
-          })
-        }
         case 'toggle-bullet-list':
           return commands.call(wrapInBulletListCommand.key)
         case 'toggle-ordered-list':
@@ -300,9 +289,7 @@ export class MilkdownEditorAdapter implements EditorPort {
       }
     })
 
-    return applied
-      ? { applied: true }
-      : { applied: false, reason: 'The command is not valid for this selection.' }
+    return applied ? { applied: true } : { applied: false, reason: notApplicable }
   }
 
   onChange(listener: (event: { revision: number }) => void): Unsubscribe {
@@ -315,11 +302,36 @@ export class MilkdownEditorAdapter implements EditorPort {
     return () => this.selectionListeners.delete(listener)
   }
 
+  onLinkRequest(listener: (request: LinkRequest | null) => void): Unsubscribe {
+    this.linkListeners.add(listener)
+    return () => this.linkListeners.delete(listener)
+  }
+
+  cancelLinkRequest(): void {
+    if (!this.linkRequest) return
+    this.linkRequest = undefined
+    if (this.view) highlightLink(this.view, null)
+    this.linkListeners.forEach((listener) => listener(null))
+  }
+
+  getLinkCoordinates(): TextCoordinates | undefined {
+    if (!this.view || !this.linkRequest) return undefined
+    try {
+      const start = this.view.coordsAtPos(this.linkRequest.from, 1)
+      const end = this.view.coordsAtPos(this.linkRequest.to, -1)
+      return { left: start.left, top: start.top, bottom: end.bottom }
+    } catch {
+      // As for a selection, there may be no layout.
+      return undefined
+    }
+  }
+
   async destroy(): Promise<void> {
     await this.destroyEditor()
     this.root?.replaceChildren()
     this.changeListeners.clear()
     this.selectionListeners.clear()
+    this.linkListeners.clear()
   }
 
   private async createEditor(
@@ -368,6 +380,8 @@ export class MilkdownEditorAdapter implements EditorPort {
       .use(supportedBehaviorPlugins)
       .use(history)
       .use(formattingKeymap)
+      .use(createLinkKeymap(() => this.requestLink()))
+      .use(createLinkHighlightPlugin())
       .use(createSafePastePlugin())
       .use(createTypewriterPlugin(this.typewriter))
       .use(observer)
@@ -398,7 +412,49 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.selectionListeners.forEach((listener) => listener(snapshot))
   }
 
+  private requestLink(): boolean {
+    const view = this.view
+    if (!view || view.composing || this.mode !== 'editable') return false
+    const target = linkTarget(view.state)
+    if (!target) return false
+    this.linkRequest = target
+    highlightLink(view, target)
+    const request = { href: target.link ? String(target.link.attrs.href) : null }
+    this.linkListeners.forEach((listener) => listener(request))
+    return true
+  }
+
+  private setLink(
+    view: EditorView,
+    command: Extract<EditorCommand, { type: 'set-link' }>,
+  ): { applied: boolean; reason?: string } {
+    const { state } = view
+    const target = linkTarget(state)
+    if (!target) return { applied: false, reason: notApplicable }
+
+    const { from, to, link } = target
+    const type = state.schema.marks.link!
+    const href = command.href.trim()
+    const transaction = state.tr
+    if (!href) transaction.removeMark(from, to, type)
+    else {
+      // A document can hold destinations that are refused here. Leaving one as it is is fine.
+      if (href !== link?.attrs.href && !isSafeLinkDestination(href))
+        return {
+          applied: false,
+          reason: 'Enter a web address, a mailto: link, a path without spaces, or a #heading.',
+        }
+      const title =
+        command.title === undefined ? (link?.attrs.title ?? null) : command.title.trim() || null
+      transaction.addMark(from, to, type.create({ href, title }))
+    }
+    if (transaction.docChanged) view.dispatch(transaction.scrollIntoView())
+    this.cancelLinkRequest()
+    return { applied: true }
+  }
+
   private async destroyEditor() {
+    this.cancelLinkRequest()
     this.view = undefined
     if (this.editor) await this.editor.destroy(true)
     this.editor = undefined

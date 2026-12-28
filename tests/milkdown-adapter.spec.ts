@@ -127,3 +127,96 @@ describe('MilkdownEditorAdapter.serialize', () => {
     if (saved.ok) expect(parseNormalizedAst(saved.markdown)).toEqual(parseNormalizedAst(markdown))
   })
 })
+
+describe('MilkdownEditorAdapter links', () => {
+  const adapter = new MilkdownEditorAdapter()
+  const root = document.createElement('div')
+  afterEach(() => adapter.destroy())
+
+  async function load(markdown: string, anchor: number, head: number) {
+    await adapter.mount(root)
+    const selection = { anchor, head }
+    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown, selection })
+  }
+
+  function pressLinkShortcut() {
+    const mac = /Mac/.test(navigator.platform)
+    root.querySelector('.ProseMirror')!.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'k',
+        metaKey: mac,
+        ctrlKey: !mac,
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+  }
+
+  it.each([
+    ['links selected text without the spaces around it', 'a b c\n', [2, 5], 'a [b](new.md) c\n'],
+    ['changes the link around the caret', '[one two](old.md)\n', [3, 3], '[one two](new.md)\n'],
+    ['changes the link before the caret', '[one](old.md) two\n', [4, 4], '[one](new.md) two\n'],
+    ['changes a whole link', '[one **two**](old.md)\n', [6, 7], '[one **two**](new.md)\n'],
+    ['keeps the title', '[one](old.md "Title")\n', [2, 2], '[one](new.md "Title")\n'],
+    ['extends a link', 'a [b](old.md) c\n', [1, 6], '[a b c](new.md)\n'],
+  ])('%s', async (_, markdown, [anchor, head], expected) => {
+    await load(markdown, anchor!, head!)
+    expect(adapter.execute({ type: 'set-link', href: ' new.md ' })).toEqual({ applied: true })
+    expect(adapter.serialize()).toEqual({ ok: true, markdown: expected })
+  })
+
+  it('removes the whole link when the destination is empty', async () => {
+    await load('[one two](old.md) three\n', 3, 3)
+    expect(adapter.execute({ type: 'set-link', href: ' ' })).toEqual({ applied: true })
+    expect(adapter.serialize()).toEqual({ ok: true, markdown: 'one two three\n' })
+  })
+
+  it('refuses an unsafe destination with a reason, but leaves an existing one alone', async () => {
+    const markdown = '[one](<my file.md>)\n'
+    await load(markdown, 2, 2)
+    const refused = adapter.execute({ type: 'set-link', href: 'javascript:alert(1)' })
+    expect(refused).toMatchObject({ applied: false, reason: expect.stringContaining('Enter a') })
+    expect(adapter.execute({ type: 'set-link', href: 'my file.md' })).toEqual({ applied: true })
+    expect(adapter.serialize()).toEqual({ ok: true, markdown })
+  })
+
+  it.each([
+    ['at a caret in plain text', 'one [two](old.md)\n', [2, 2]],
+    ['in a code block', '```\ncode\n```\n', [1, 4]],
+  ])('has nothing to link %s', async (_, markdown, [anchor, head]) => {
+    await load(markdown, anchor!, head!)
+    const requested = vi.fn()
+    adapter.onLinkRequest(requested)
+    pressLinkShortcut()
+    expect(requested).not.toHaveBeenCalled()
+    expect(adapter.execute({ type: 'set-link', href: 'new.md' })).toMatchObject({ applied: false })
+  })
+
+  it.each([
+    ['a link is set', () => adapter.execute({ type: 'set-link', href: 'new.md' })],
+    ['it is cancelled', () => adapter.cancelLinkRequest()],
+    ['another version is loaded', () => load('Other\n', 1, 1)],
+  ])('asks for a destination until %s', async (_, finish) => {
+    await load('one [two](old.md)\n', 1, 4)
+    const requested = vi.fn()
+    adapter.onLinkRequest(requested)
+
+    pressLinkShortcut()
+    expect(requested.mock.calls).toEqual([[{ href: null }]])
+    expect(root.querySelector('.link-target')?.textContent).toBe('one')
+
+    await finish()
+    expect(requested.mock.calls).toEqual([[{ href: null }], [null]])
+    expect(root.querySelector('.link-target')).toBeNull()
+    adapter.cancelLinkRequest()
+    expect(requested).toHaveBeenCalledTimes(2)
+  })
+
+  it('asks with the destination of an existing link', async () => {
+    await load('one [two](old.md)\n', 6, 6)
+    const requested = vi.fn()
+    adapter.onLinkRequest(requested)
+    pressLinkShortcut()
+    expect(requested).toHaveBeenCalledExactlyOnceWith({ href: 'old.md' })
+  })
+})

@@ -36,6 +36,9 @@ function stubEditor(): EditorPort {
     execute: () => ({ applied: false }),
     onChange: () => () => {},
     onSelectionChange: () => () => {},
+    onLinkRequest: () => () => {},
+    cancelLinkRequest: () => {},
+    getLinkCoordinates: () => undefined,
     destroy: async () => {},
   }
 }
