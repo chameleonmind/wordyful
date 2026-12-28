@@ -76,6 +76,47 @@ async function openWorkspace({
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+interface WorkspaceInput {
+  blur: () => void
+  edit: () => void
+  moveCursor: () => void
+}
+
+/** Opens Draft.md with a window that can blur and an editor that can be typed in. */
+async function openWithInput() {
+  let blur = () => {}
+  let changed: Parameters<EditorPort['onChange']>[0] = () => {}
+  let cursor = 1
+  const metadata = new InMemoryMetadataRepository()
+  const { controller, filesystem } = await openWorkspace({
+    metadata,
+    editor: {
+      ...stubEditor(),
+      serialize: () => ({ ok: true, markdown: '# Edited\n' }),
+      getSelection: () => ({ ...selection, anchor: cursor, head: cursor }),
+      onChange: (listener) => {
+        changed = listener
+        return () => {}
+      },
+    },
+    window: {
+      ...stubWindow(),
+      onBlur: (listener) => {
+        blur = listener
+        return () => {}
+      },
+    },
+  })
+  await controller.start()
+  const input: WorkspaceInput = {
+    blur: () => blur(),
+    edit: () => changed({ revision: 1 }),
+    moveCursor: () => (cursor = 6),
+  }
+  return { controller, filesystem, metadata, input }
+}
+
 const paths = (controller: WorkspaceController) =>
   controller.current.entries.map(({ path }) => path)
 
@@ -744,38 +785,12 @@ describe('WorkspaceController relocating the open document after a save', () => 
   /** Opens Draft.md, and holds a rename open at the chosen step while `during` runs. */
   async function openWithRenameHeld(
     step: 'the file has moved' | 'its metadata moves' | 'its metadata has moved',
-    during: (target: { blur: () => void; edit: () => void; moveCursor: () => void }) => void,
+    during: (input: WorkspaceInput) => void,
   ) {
-    let blur = () => {}
-    let changed: Parameters<EditorPort['onChange']>[0] = () => {}
-    let cursor = 1
-    const metadata = new InMemoryMetadataRepository()
-    const { controller, filesystem } = await openWorkspace({
-      metadata,
-      editor: {
-        ...stubEditor(),
-        serialize: () => ({ ok: true, markdown: '# Edited\n' }),
-        getSelection: () => ({ ...selection, anchor: cursor, head: cursor }),
-        onChange: (listener) => {
-          changed = listener
-          return () => {}
-        },
-      },
-      window: {
-        ...stubWindow(),
-        onBlur: (listener) => {
-          blur = listener
-          return () => {}
-        },
-      },
-    })
-    await controller.start()
+    const target = await openWithInput()
+    const { filesystem, metadata, input } = target
     const hold = async () => {
-      during({
-        blur: () => blur(),
-        edit: () => changed({ revision: 1 }),
-        moveCursor: () => (cursor = 6),
-      })
+      during(input)
       await settle()
     }
     const rename = filesystem.renameEntry.bind(filesystem)
@@ -789,13 +804,7 @@ describe('WorkspaceController relocating the open document after a save', () => 
       await move(...args)
       if (step === 'its metadata has moved') await hold()
     })
-    return {
-      controller,
-      filesystem,
-      metadata,
-      blur: () => blur(),
-      edit: () => changed({ revision: 1 }),
-    }
+    return target
   }
 
   it.each(['the file has moved', 'its metadata moves', 'its metadata has moved'] as const)(
@@ -835,12 +844,32 @@ describe('WorkspaceController relocating the open document after a save', () => 
     controller.dispose()
   })
 
+  it('shows no conflict when the user saves during a rename', async () => {
+    const target = await openWithRenameHeld(
+      'the file has moved',
+      () => void controller.manualSave(),
+    )
+    const { controller } = target
+    const saveStates = new Set<string>()
+    controller.subscribe(({ saveState }) => saveStates.add(saveState))
+
+    expect(await controller.renameEntry('Draft.md', 'Renamed.md')).toBe(true)
+    await settle()
+
+    expect([...saveStates]).toEqual(['clean'])
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Renamed.md',
+    })
+    controller.dispose()
+  })
+
   it('saves text typed during a rename that fails under the old path', async () => {
-    const target = await openWithRenameHeld('the file has moved', () => {})
-    const { controller, filesystem } = target
+    const { controller, filesystem, input } = await openWithInput()
     vi.spyOn(filesystem, 'renameEntry').mockImplementation(async () => {
-      target.edit()
-      target.blur()
+      await settle()
+      input.edit()
+      input.blur()
       await settle()
       throw { code: 'ALREADY_EXISTS', message: 'An item with this name already exists.' }
     })
@@ -850,6 +879,104 @@ describe('WorkspaceController relocating the open document after a save', () => 
 
     const saved = await filesystem.readDocument('memory-workspace', 'Draft.md')
     expect(new TextDecoder().decode(saved.bytes)).toBe('# Edited\n')
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController trashing the open document', () => {
+  const actions = {
+    'the window blurs': ({ blur }: WorkspaceInput) => blur(),
+    'the window blurs after typing': ({ blur, edit }: WorkspaceInput) => {
+      edit()
+      blur()
+    },
+    'the user saves': (_: WorkspaceInput, controller: WorkspaceController) =>
+      void controller.manualSave(),
+    'the user saves after typing': ({ edit }: WorkspaceInput, controller: WorkspaceController) => {
+      edit()
+      void controller.manualSave()
+    },
+  }
+  type Action = keyof typeof actions
+
+  it.each(
+    (['its file is trashed', 'its metadata is deleted'] as const).flatMap((step) =>
+      (Object.keys(actions) as Action[]).map((action) => [action, step] as const),
+    ),
+  )('stores nothing and shows no conflict when %s as %s', async (action, step) => {
+    const { controller, filesystem, metadata, input } = await openWithInput()
+    const hold = async () => {
+      actions[action](input, controller)
+      await settle()
+    }
+    const trash = filesystem.trashEntry.bind(filesystem)
+    vi.spyOn(filesystem, 'trashEntry').mockImplementation(async (...args) => {
+      await trash(...args)
+      if (step === 'its file is trashed') await hold()
+    })
+    const forget = metadata.deleteEntryState.bind(metadata)
+    vi.spyOn(metadata, 'deleteEntryState').mockImplementation(async (...args) => {
+      await forget(...args)
+      if (step === 'its metadata is deleted') await hold()
+    })
+    const saveStates = new Set<string>()
+    controller.subscribe(({ saveState }) => saveStates.add(saveState))
+
+    expect(await controller.trashEntry('Draft.md')).toBe(true)
+    await settle()
+
+    expect(await metadata.getDocumentState('memory-workspace', 'Draft.md')).toBeNull()
+    expect(await metadata.getRecoveryDraft('memory-workspace', 'Draft.md')).toBeNull()
+    expect(saveStates).not.toContain('conflicted')
+    expect(saveStates).not.toContain('failed')
+    expect(controller.current).toMatchObject({
+      screen: 'workspace-empty',
+      activePath: undefined,
+      saveState: 'clean',
+      error: undefined,
+    })
+    controller.dispose()
+  })
+
+  it('keeps another document open that was chosen during the trash', async () => {
+    const { controller, filesystem } = await openWithInput()
+    const trash = filesystem.trashEntry.bind(filesystem)
+    let opened: Promise<boolean> | undefined
+    vi.spyOn(filesystem, 'trashEntry').mockImplementation(async (...args) => {
+      await settle()
+      opened = controller.openDocument('Other.md')
+      await settle()
+      await trash(...args)
+    })
+
+    expect(await controller.trashEntry('Draft.md')).toBe(true)
+    expect(await opened).toBe(true)
+    await settle()
+
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Other.md',
+    })
+    controller.dispose()
+  })
+
+  it('saves text typed during a trash that fails', async () => {
+    const { controller, filesystem, metadata, input } = await openWithInput()
+    vi.spyOn(filesystem, 'trashEntry').mockImplementation(async () => {
+      await settle()
+      input.edit()
+      input.blur()
+      await settle()
+      throw { code: 'PLATFORM_UNAVAILABLE', message: 'The trash is unavailable.' }
+    })
+
+    expect(await controller.trashEntry('Draft.md')).toBe(false)
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'))
+
+    const saved = await filesystem.readDocument('memory-workspace', 'Draft.md')
+    expect(new TextDecoder().decode(saved.bytes)).toBe('# Edited\n')
+    expect(controller.current.activePath).toBe('Draft.md')
+    expect(await metadata.getRecoveryDraft('memory-workspace', 'Draft.md')).toBeNull()
     controller.dispose()
   })
 })
