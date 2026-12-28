@@ -102,10 +102,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
 fn release_window(app: &AppHandle, window_label: &str) {
     app.state::<workspace::WorkspaceManager>()
         .release_window(window_label);
-    let decision = app
-        .state::<quit::QuitManager>()
-        .release_window(window_label);
-    quit::reply(app, decision);
+    quit::release_window(app, window_label);
 }
 
 #[cfg(test)]

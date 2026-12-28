@@ -920,6 +920,18 @@ describe('WorkspaceController when the editor cannot serialize', () => {
     controller.dispose()
   })
 
+  it('does not stay blocked after a later attempt saves but leaves the window open', async () => {
+    const target = await openUnserializable()
+    const { controller } = target
+    expect(await target.requestClose()).toBe('cancel')
+
+    // Another window can still keep the app from quitting, and this one with it.
+    target.makeSerializable()
+    expect(await target.requestClose()).toBe('close')
+    expect(controller.current).toMatchObject({ closeBlocked: false, saveState: 'clean' })
+    controller.dispose()
+  })
+
   it('gives up a blocked close when an edit follows, so a later close can succeed', async () => {
     const target = await openUnserializable()
     const { controller } = target

@@ -61,9 +61,9 @@ describe('TauriWindowAdapter requestClose', () => {
   /** Fakes Rust's side of quitting. `quit` asks the page, `answer` gets what it answers. */
   function mockQuit() {
     const answer = vi.fn()
-    let page: Channel<null> | undefined
+    let onQuit: Channel<null> | undefined
     mockIPC((command, args) => {
-      if (command === 'register_quit_handler') page = (args as { page: Channel<null> }).page
+      if (command === 'register_quit_handler') onQuit = (args as { onQuit: Channel<null> }).onQuit
       if (command === 'answer_quit') answer(args)
     })
     let index = 0
@@ -71,7 +71,7 @@ describe('TauriWindowAdapter requestClose', () => {
       const { __TAURI_INTERNALS__: internals } = window as unknown as {
         __TAURI_INTERNALS__: { runCallback: (id: number, message: object) => void }
       }
-      internals.runCallback(page!.id, { index: index++, message: null })
+      internals.runCallback(onQuit!.id, { index: index++, message: null })
     }
     return { quit, answer }
   }

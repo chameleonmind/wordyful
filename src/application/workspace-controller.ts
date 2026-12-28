@@ -191,7 +191,8 @@ export class WorkspaceController {
     this.unsubscribeBlur = this.window.onBlur(() => void this.coordinator.flush('blur'))
     this.unsubscribeClose = this.window.requestClose(async () => {
       const saved = await this.coordinator.flush('close')
-      if (!saved) this.patch({ closeBlocked: true })
+      // Saving does not always close the window: another one may keep the app from quitting.
+      if (this.state.closeBlocked === saved) this.patch({ closeBlocked: !saved })
       return saved ? 'close' : 'cancel'
     })
     try {

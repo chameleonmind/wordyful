@@ -8,6 +8,7 @@
 //!
 //! On other systems the app quits when its last window closes, so nothing asks here.
 
+use crate::error::AppError;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -32,32 +33,50 @@ pub struct QuitManager(Mutex<QuitState>);
 
 #[derive(Default)]
 struct QuitState {
-    /// Asks a window's page to save, by window label.
-    pages: HashMap<String, Channel<()>>,
+    /// Has a window's page save and then answer, by window label.
+    handlers: HashMap<String, Channel<()>>,
     /// The windows that have not answered yet.
     waiting: HashSet<String>,
-    /// Whether a window has answered that it could not save.
-    refused: bool,
+    /// The windows that could not save.
+    refused: HashSet<String>,
     /// Whether the app may quit after these answers. A window that has answered can still get
     /// new text while another one saves, so several windows are asked twice. The second time
-    /// there is little left to save, and no time to type.
+    /// there is little left to save, and hardly any time to type.
     last_round: bool,
 }
 
 impl QuitState {
     fn ask(&mut self) {
         self.waiting = self
-            .pages
+            .handlers
             .iter()
-            .filter(|(_, page)| page.send(()).is_ok())
+            .filter(|(_, handler)| handler.send(()).is_ok())
             .map(|(window_label, _)| window_label.clone())
             .collect();
+    }
+
+    /// Whether the app may quit, once no window has to answer any more.
+    fn decide(&mut self) -> Option<bool> {
+        if !self.waiting.is_empty() {
+            return None;
+        }
+        if !self.refused.is_empty() {
+            return Some(false);
+        }
+        if !self.last_round {
+            self.last_round = true;
+            self.ask();
+        }
+        self.waiting.is_empty().then_some(true)
     }
 }
 
 impl QuitManager {
-    fn register(&self, window_label: &str, page: Channel<()>) {
-        self.state().pages.insert(window_label.to_owned(), page);
+    fn register(&self, window_label: &str, handler: Channel<()>) {
+        let mut state = self.state();
+        state.handlers.insert(window_label.to_owned(), handler);
+        // If the others are saving right now, this window has not been asked yet.
+        state.last_round = false;
     }
 
     /// Asks every window to save, unless they still have to answer an earlier request.
@@ -68,7 +87,7 @@ impl QuitManager {
             return Request::AlreadyAsked;
         }
         state.ask();
-        state.refused = false;
+        state.refused.clear();
         state.last_round = state.waiting.len() == 1;
         if state.waiting.is_empty() {
             Request::Quit
@@ -84,24 +103,21 @@ impl QuitManager {
         if !state.waiting.remove(window_label) {
             return None;
         }
-        state.refused |= !saved;
-        if !state.waiting.is_empty() {
-            return None;
+        if !saved {
+            state.refused.insert(window_label.to_owned());
         }
-        if !state.refused && !state.last_round {
-            state.last_round = true;
-            state.ask();
-            if !state.waiting.is_empty() {
-                return None;
-            }
-        }
-        Some(!state.refused)
+        state.decide()
     }
 
-    /// Stops asking the window, because it closed or its page is gone. Returns what `answer` does.
-    pub(crate) fn release_window(&self, window_label: &str) -> Option<bool> {
-        self.state().pages.remove(window_label);
-        self.answer(window_label, true)
+    /// Stops asking the window and drops its answer. Returns what `answer` does.
+    fn release_window(&self, window_label: &str) -> Option<bool> {
+        let mut state = self.state();
+        state.handlers.remove(window_label);
+        state.refused.remove(window_label);
+        if !state.waiting.remove(window_label) {
+            return None;
+        }
+        state.decide()
     }
 
     fn state(&self) -> MutexGuard<'_, QuitState> {
@@ -109,31 +125,52 @@ impl QuitManager {
     }
 }
 
-/// Has the window's page asked through `page` before the app quits. It must then call
+/// Has the window's page asked through `on_quit` before the app quits. It must then call
 /// `answer_quit`.
 ///
 /// Neither command is `async`, so both run on the main thread, in order with the events on which
 /// a window is released.
 #[tauri::command]
-pub fn register_quit_handler(window: Window, manager: State<'_, QuitManager>, page: Channel<()>) {
-    manager.register(window.label(), page);
+pub fn register_quit_handler(
+    window: Window,
+    manager: State<'_, QuitManager>,
+    on_quit: Channel<()>,
+) -> Result<(), AppError> {
+    manager.register(window.label(), on_quit);
+    Ok(())
 }
 
 /// Says whether the window's document is safe, after its page was asked to save.
 #[tauri::command]
-pub fn answer_quit(window: Window, manager: State<'_, QuitManager>, saved: bool) {
+pub fn answer_quit(
+    window: Window,
+    manager: State<'_, QuitManager>,
+    saved: bool,
+) -> Result<(), AppError> {
     let decision = manager.answer(window.label(), saved);
     if !saved {
-        // It says why the app stays open, and may be behind another window or minimized.
+        // It says why the app stays open. The app may be hidden, or the window minimized or
+        // behind another one. `show` is for the hidden app: `set_focus` does nothing for a window
+        // that does not count as visible, and right after `unhide` it does not yet.
+        #[cfg(target_os = "macos")]
+        macos::unhide();
         let _ = window.unminimize();
+        let _ = window.show();
         let _ = window.set_focus();
     }
     reply(window.app_handle(), decision);
+    Ok(())
+}
+
+/// Stops asking a window that closed or whose page is gone, and no longer waits for it.
+pub(crate) fn release_window(app: &AppHandle, window_label: &str) {
+    let decision = app.state::<QuitManager>().release_window(window_label);
+    reply(app, decision);
 }
 
 /// Passes a decision on to macOS, if there is one.
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-pub(crate) fn reply(app: &AppHandle, decision: Option<bool>) {
+fn reply(app: &AppHandle, decision: Option<bool>) {
     #[cfg(target_os = "macos")]
     if let Some(quit) = decision {
         let _ = app.run_on_main_thread(move || macos::reply(quit));
@@ -207,6 +244,11 @@ pub(crate) mod macos {
     /// Answers the request that `should_terminate` left open.
     pub(super) fn reply(quit: bool) {
         application().replyToApplicationShouldTerminate(quit);
+    }
+
+    /// Shows the app's windows again if it is hidden, and makes it the active app.
+    pub(super) fn unhide() {
+        application().unhide(None);
     }
 
     fn application() -> Retained<NSApplication> {
@@ -316,5 +358,30 @@ mod tests {
         manager.register("main", Channel::new(|_| Err(tauri::Error::WebviewNotFound)));
 
         assert_eq!(manager.request(), Request::Quit);
+    }
+
+    #[test]
+    fn a_window_that_closes_takes_its_refusal_with_it() {
+        let manager = QuitManager::default();
+        let _pages = ["main", "workspace-1"].map(|window| page(&manager, window));
+
+        manager.request();
+        assert_eq!(manager.answer("main", false), None);
+        assert_eq!(manager.release_window("main"), None);
+        assert_eq!(manager.answer("workspace-1", true), None);
+        assert_eq!(manager.answer("workspace-1", true), Some(true));
+    }
+
+    #[test]
+    fn asks_a_window_that_opened_while_another_saved() {
+        let manager = QuitManager::default();
+        let _main = page(&manager, "main");
+
+        manager.request();
+        let opened = page(&manager, "workspace-1");
+        assert_eq!(manager.answer("main", true), None);
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+        assert_eq!(manager.answer("main", true), None);
+        assert_eq!(manager.answer("workspace-1", true), Some(true));
     }
 }
