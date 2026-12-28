@@ -1,15 +1,16 @@
 use crate::error::ErrorCode;
+use crate::file_metadata;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fmt,
     fs::{self, File, Metadata, OpenOptions, Permissions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::SystemTime,
 };
-use tempfile::Builder;
+use tempfile::{Builder, NamedTempFile};
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -79,6 +80,8 @@ pub enum WriteCheckpoint {
     AfterPermissionsCopied,
     AfterMetadataSync,
     AfterFinalValidation,
+    /// Reached only for a file with hard links, which is overwritten instead of replaced.
+    AfterOverwrite,
     AfterReplacement,
     AfterDirectorySync,
 }
@@ -196,7 +199,8 @@ impl PersistenceError {
 
 struct TargetState {
     snapshot: FileSnapshot,
-    permissions: Permissions,
+    file: File,
+    metadata: Metadata,
 }
 
 type PathLocks = Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>;
@@ -221,6 +225,16 @@ pub fn path_lock(path: &Path) -> Arc<Mutex<()>> {
     )
 }
 
+/// Held while a file with hard links is overwritten or read, so that no reader in this process
+/// sees half of a save. The path lock is not enough: the file has other paths too. Take it
+/// after the path lock.
+fn lock_linked_files() -> MutexGuard<'static, ()> {
+    static LINKED_FILES: Mutex<()> = Mutex::new(());
+    LINKED_FILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> ContentHash {
     ContentHash::digest(bytes)
@@ -231,6 +245,13 @@ pub fn read_markdown(path: &Path) -> Result<FileSnapshot, PersistenceError> {
     read_target(path).map(|state| state.snapshot)
 }
 
+/// Replaces the file's content if it still hashes to `expected_hash`, by renaming a complete
+/// new file over it. The new file takes over the old one's permission bits and, as far as the
+/// volume allows, its other metadata.
+///
+/// A rename would leave a hard-linked file's other names with the old content, so such a file
+/// is overwritten in place, unless it is write-protected. The new file then stays next to it
+/// until the overwrite is done, so a complete version is on disk throughout.
 pub fn conditional_atomic_replace<I: WriteFaultInjector>(
     request: AtomicWriteRequest<'_>,
     injector: &mut I,
@@ -333,9 +354,10 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
         false,
     )?;
 
+    file_metadata::copy_attributes(&initial.file, &initial.metadata, temporary.as_file());
     temporary
         .as_file()
-        .set_permissions(ordinary_permissions(&initial.permissions))
+        .set_permissions(ordinary_permissions(&initial.metadata.permissions()))
         .map_err(|source| {
             write_error(
                 request.path,
@@ -366,7 +388,12 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
         false,
     )?;
 
-    let final_state = read_for_conditional_write(request.path, request.expected_hash)?;
+    let linked = is_hard_linked(&initial.metadata).then(lock_linked_files);
+    let final_state = conflict_if_missing(
+        open_target(request.path).and_then(|target| read_opened(request.path, target)),
+        request.path,
+        request.expected_hash,
+    )?;
     if final_state.snapshot.hash != request.expected_hash
         || final_state.snapshot.identity != initial.snapshot.identity
     {
@@ -376,6 +403,7 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
             actual: Some(final_state.snapshot.hash),
         });
     }
+    drop(final_state);
     run_checkpoint(
         injector,
         request.path,
@@ -383,14 +411,18 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
         false,
     )?;
 
-    let persisted = temporary.persist(request.path).map_err(|error| {
-        write_error(
-            request.path,
-            WriteCheckpoint::AfterReplacement,
-            false,
-            error.error,
-        )
-    })?;
+    let overwritable = match &linked {
+        Some(_) => open_for_overwrite(request.path)?,
+        None => None,
+    };
+    let persisted = match overwritable {
+        Some(file) => {
+            let old_bytes = &initial.snapshot.bytes;
+            overwrite(file, request.path, old_bytes, request.bytes, injector)?
+        }
+        None => replace(temporary, request.path, initial.file)?,
+    };
+    drop(linked);
     run_checkpoint(
         injector,
         request.path,
@@ -449,6 +481,67 @@ pub fn conditional_atomic_replace<I: WriteFaultInjector>(
     })
 }
 
+/// Renames `temporary` over `path`, whose current file is `current`.
+fn replace(temporary: NamedTempFile, path: &Path, current: File) -> Result<File, PersistenceError> {
+    // Last, because an access list can forbid deleting the file it is on, which would also
+    // keep an abandoned temp file from being cleaned up.
+    file_metadata::copy_access_list(&current, temporary.as_file());
+    // Windows does not replace a file that is open.
+    drop(current);
+    temporary.persist(path).map_err(|error| {
+        file_metadata::clear_access_list(error.file.as_file());
+        write_error(path, WriteCheckpoint::AfterReplacement, false, error.error)
+    })
+}
+
+/// Opens a hard-linked file to overwrite it, or returns `None` if it is write-protected.
+/// Replacing it then still saves the text, and only the other names miss the change.
+fn open_for_overwrite(path: &Path) -> Result<Option<File>, PersistenceError> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    options.custom_flags(libc_o_nofollow());
+    match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(error) => Err(write_error(
+            path,
+            WriteCheckpoint::AfterOverwrite,
+            false,
+            error,
+        )),
+    }
+}
+
+/// Writes `new` over the content of `file`, which is at `path` and holds `old`. If that fails,
+/// puts `old` back, and reports the file as replaced only if that fails too.
+fn overwrite<I: WriteFaultInjector>(
+    mut file: File,
+    path: &Path,
+    old: &[u8],
+    new: &[u8],
+    injector: &mut I,
+) -> Result<File, PersistenceError> {
+    write_content(&mut file, new)
+        .and_then(|()| injector.checkpoint(WriteCheckpoint::AfterOverwrite))
+        .map_err(|source| {
+            let restored = write_content(&mut file, old).is_ok();
+            write_error(path, WriteCheckpoint::AfterOverwrite, !restored, source)
+        })?;
+    // Only now, because they still hold for the old content if that is put back.
+    file_metadata::drop_outdated_attributes(&file);
+    Ok(file)
+}
+
+/// Makes `bytes` the whole content of `file`. Old bytes past the new end go last, so the file
+/// is never empty on the way.
+fn write_content(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.rewind()?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    durable_file_sync(file)
+}
+
 /// Decides what a watcher event for `path` means from a fresh read of the file. A file that
 /// holds exactly the `pending` write's bytes is that write, even when they match the base.
 pub fn reconcile_watch_hint(
@@ -492,8 +585,15 @@ fn read_for_conditional_write(
     path: &Path,
     expected: ContentHash,
 ) -> Result<TargetState, PersistenceError> {
-    match read_target(path) {
-        Ok(state) => Ok(state),
+    conflict_if_missing(read_target(path), path, expected)
+}
+
+fn conflict_if_missing(
+    read: Result<TargetState, PersistenceError>,
+    path: &Path,
+    expected: ContentHash,
+) -> Result<TargetState, PersistenceError> {
+    match read {
         Err(PersistenceError::NotFound { .. }) | Err(PersistenceError::InvalidTarget { .. }) => {
             Err(PersistenceError::ExternalConflict {
                 path: path.to_path_buf(),
@@ -501,11 +601,17 @@ fn read_for_conditional_write(
                 actual: None,
             })
         }
-        Err(error) => Err(error),
+        read => read,
     }
 }
 
 fn read_target(path: &Path) -> Result<TargetState, PersistenceError> {
+    let target = open_target(path)?;
+    let _linked = is_hard_linked(&target.1).then(lock_linked_files);
+    read_opened(path, target)
+}
+
+fn open_target(path: &Path) -> Result<(File, Metadata), PersistenceError> {
     let link_metadata = fs::symlink_metadata(path).map_err(|source| read_error(path, source))?;
     if link_metadata.file_type().is_symlink() || !link_metadata.file_type().is_file() {
         return Err(PersistenceError::InvalidTarget {
@@ -518,7 +624,7 @@ fn read_target(path: &Path) -> Result<TargetState, PersistenceError> {
     #[cfg(unix)]
     options.custom_flags(libc_o_nofollow());
 
-    let mut file = options
+    let file = options
         .open(path)
         .map_err(|source| read_error(path, source))?;
     let metadata = file.metadata().map_err(|source| read_error(path, source))?;
@@ -528,6 +634,15 @@ fn read_target(path: &Path) -> Result<TargetState, PersistenceError> {
         });
     }
 
+    Ok((file, metadata))
+}
+
+/// Reads a file that `open_target` opened. If it has hard links, the caller holds
+/// `lock_linked_files`.
+fn read_opened(
+    path: &Path,
+    (mut file, metadata): (File, Metadata),
+) -> Result<TargetState, PersistenceError> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|source| read_error(path, source))?;
@@ -537,7 +652,8 @@ fn read_target(path: &Path) -> Result<TargetState, PersistenceError> {
             bytes,
             identity: file_identity(&metadata),
         },
-        permissions: metadata.permissions(),
+        file,
+        metadata,
     })
 }
 
@@ -631,6 +747,16 @@ fn file_identity(_metadata: &Metadata) -> FileIdentity {
         device: 0,
         inode: 0,
     }
+}
+
+#[cfg(unix)]
+fn is_hard_linked(metadata: &Metadata) -> bool {
+    metadata.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn is_hard_linked(_metadata: &Metadata) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
