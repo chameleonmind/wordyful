@@ -470,3 +470,35 @@ test('Backspace at the start of the first list item lifts it out of the list', a
   await expect(editor.locator('li')).toHaveText('Item two')
   expect(pageErrors).toEqual([])
 })
+
+test('no space is left between lines of text, which WebKit would add to the caret', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await openDocument(page, 'Long-form notes.md')
+  const editor = page.locator('.ProseMirror')
+  await expect(editor.locator('p')).toHaveCount(38)
+  await editor.locator('p').first().click()
+  await page.keyboard.press('Meta+ArrowRight')
+  await page.keyboard.press('Enter')
+  await page.keyboard.type('``` ')
+  await page.keyboard.type('first')
+  await page.keyboard.press('Enter')
+  await page.keyboard.type('second')
+  await page.evaluate(() => document.fonts.ready)
+
+  for (const selector of ['p >> nth=5', 'pre code']) {
+    const gaps = await editor.locator(selector).evaluate((element) => {
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      const text = [...range.getClientRects()]
+      // The padding of the code, which counts for the caret, is not part of its text.
+      const padding = parseFloat(getComputedStyle(element).paddingTop) * 2
+      const tops = [...new Set(text.map(({ top }) => top))]
+      const height = text[0]!.height + padding
+      return tops.slice(1).map((top, index) => top - tops[index]! - height)
+    })
+    expect(gaps.length, selector).toBeGreaterThan(0)
+    for (const gap of gaps) expect(Math.abs(gap), selector).toBeLessThan(1.5)
+  }
+})

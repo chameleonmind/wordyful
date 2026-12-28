@@ -22,6 +22,13 @@
   font-display: swap;
 }
 
+// Built by `editor-line-box.py`. `_editor.scss` says what it is for.
+@font-face {
+  font-family: 'Wordyful Line Box';
+  src: url('../fonts/editor-line-box.ttf') format('truetype');
+  font-display: swap;
+}
+
 :root {
   --font-ui: 'Golos Text', ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-editor: 'Source Serif 4', Charter, 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
