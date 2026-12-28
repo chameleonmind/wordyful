@@ -74,7 +74,7 @@ Markdown input rules also work as you type: `# `–`### `, `> `, `- `, `1. `, ` 
 - Node.js 22.22.2 or newer in the 22.x line, 24.15 or newer in 24.x, or 26 and later. pnpm warns about any other version. `.nvmrc` holds the version CI uses, so `nvm use` picks it.
 - [pnpm](https://pnpm.io) 10 or newer. It downloads and runs the exact version set as `packageManager` in `package.json`, whichever one you have installed.
 - For the desktop app: a stable Rust toolchain, 1.91 or newer (via [rustup](https://rustup.rs)) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform (on macOS, the Xcode Command Line Tools)
-- For browser tests, which run before each push: a Playwright Chromium build (`pnpm exec playwright install chromium`)
+- For browser tests, which run before each push: Playwright's Chromium and WebKit (`pnpm exec playwright install chromium webkit`)
 
 ### Install
 
@@ -183,7 +183,7 @@ The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries 
 ## Testing
 
 - `tests/*.spec.ts` (Vitest, jsdom) exercise domain and application logic against the in-memory adapters, with no Tauri and no real filesystem. The application specs run without jsdom, because that layer must not use browser globals.
-- `tests/browser/*.spec.ts` (Playwright) drive the Vite-served app through the real editor and DOM, including a 100,000-word load-and-edit benchmark and typewriter alignment measurements.
+- `tests/browser/*.spec.ts` (Playwright) drive the Vite-served app through the real editor and DOM, including a 100,000-word load-and-edit benchmark and typewriter alignment measurements. They run in Chromium, apart from `*.webkit.spec.ts`, which run in WebKit, the engine of the desktop app on macOS. Those compare the drawn caret with the pixels of the system caret.
 - `tests/fixtures/markdown/` holds the supported and unsupported Markdown fixtures that define the safe-editing subset.
 - `src-tauri/tests/filesystem_safety.rs` covers atomic replacement, stale-hash rejection, symlink refusal, hard links, kept file metadata, and a failure injected at every write checkpoint.
 
