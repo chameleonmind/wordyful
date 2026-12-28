@@ -1288,11 +1288,11 @@ fn is_markdown(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
+/// Whether a path is hidden from the navigator: it or a folder it is in starts with a dot, as
+/// `.wordyful` does.
 fn ignored_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        component.as_os_str().to_string_lossy().starts_with('.')
-            || component.as_os_str() == ".wordyful"
-    })
+    path.components()
+        .any(|component| component.as_os_str().to_string_lossy().starts_with('.'))
 }
 
 fn transport_path(path: &Path) -> Result<String, AppError> {
