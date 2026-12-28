@@ -297,18 +297,20 @@ export class WorkspaceController {
     if (affectsActive && !(await this.coordinator.flush('trash'))) return false
     try {
       this.mutationInProgress = true
-      await this.filesystem.trashEntry(workspace.id, path)
-      try {
-        await this.metadata.deleteEntryState(workspace.id, path)
-      } catch (error) {
-        this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
-      }
-      if (affectsActive) {
-        this.coordinator.deactivate()
-        this.prepared = undefined
-        this.snapshot = undefined
-        this.patch({ activePath: undefined, screen: 'workspace-empty', diagnostics: [] })
-      }
+      await this.coordinator.changeEntry(async () => {
+        await this.filesystem.trashEntry(workspace.id, path)
+        try {
+          await this.metadata.deleteEntryState(workspace.id, path)
+        } catch (error) {
+          this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+        }
+        if (affectsActive) {
+          this.coordinator.deactivate()
+          this.prepared = undefined
+          this.snapshot = undefined
+          this.patch({ activePath: undefined, screen: 'workspace-empty', diagnostics: [] })
+        }
+      })
       await this.refreshTree()
       return true
     } catch (error) {
@@ -607,7 +609,7 @@ export class WorkspaceController {
     if (affectsActive && !(await this.coordinator.flush(kind))) return false
     try {
       this.mutationInProgress = true
-      await this.coordinator.relocate(async () => {
+      await this.coordinator.changeEntry(async () => {
         if (kind === 'rename') await this.filesystem.renameEntry(workspace.id, from, to)
         else await this.filesystem.moveEntry(workspace.id, from, to)
         try {

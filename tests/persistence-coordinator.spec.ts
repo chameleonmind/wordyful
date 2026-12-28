@@ -362,7 +362,7 @@ describe('PersistenceCoordinator', () => {
       })
       let relocated: Promise<void> | undefined
       if (step === 'a rename') {
-        relocated = target.coordinator.relocate(() => gate)
+        relocated = target.coordinator.changeEntry(() => gate)
       } else if (step === 'storing the position') {
         vi.spyOn(target.metadata, 'upsertDocumentState').mockImplementationOnce(() => gate)
       } else {
@@ -388,6 +388,32 @@ describe('PersistenceCoordinator', () => {
       expect(new TextDecoder().decode(saved.bytes)).toBe('# Latest\n')
     },
   )
+
+  it.each([
+    ['nothing was typed', false],
+    ['text was typed', true],
+  ])('lets a close that waited for a trash through when %s', async (_, typed) => {
+    const target = await harness()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const trashed = target.coordinator.changeEntry(async () => {
+      await gate
+      target.coordinator.deactivate()
+    })
+    const write = vi.spyOn(target.filesystem, 'atomicWrite')
+    if (typed) target.coordinator.documentChanged(1)
+
+    const closing = target.coordinator.flush('close')
+    release()
+
+    expect(await closing).toBe(true)
+    await trashed
+    expect(write).not.toHaveBeenCalled()
+    expect(await target.metadata.getDocumentState('memory-workspace', 'Draft.md')).toBeNull()
+    expect(await target.metadata.getRecoveryDraft('memory-workspace', 'Draft.md')).toBeNull()
+  })
 
   it('refuses a close when text typed while it waited cannot be saved', async () => {
     const target = await harness()

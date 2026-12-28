@@ -62,7 +62,8 @@ export class PersistenceCoordinator {
   private timerHandle?: unknown
   private deadline = 0
   private inFlight?: Promise<boolean>
-  private relocation?: Promise<void>
+  /** Settles when the running rename, move or trash is done, whether or not it succeeded. */
+  private entryChange?: Promise<void>
   private pendingCandidateHash?: string
   /** The session whose last save reached disk but could not be committed to the metadata. */
   private uncommittedSave?: EditableDocumentSession
@@ -105,15 +106,16 @@ export class PersistenceCoordinator {
   }
 
   /**
-   * Runs a rename or move, and holds back every write until it is done. One in between would go
-   * to a path the file has left, or be replaced by the metadata that follows it.
+   * Runs a rename, move or trash, and holds back every write and disk check until it is done.
+   * One in between would find the file gone, or store metadata that the operation is about to
+   * replace or has just deleted. An operation that deactivates the session drops what it held.
    */
-  async relocate(operation: () => Promise<void>): Promise<void> {
+  async changeEntry(operation: () => Promise<void>): Promise<void> {
     const running = operation()
-    const relocation = running.catch(() => {})
-    this.relocation = relocation
-    await relocation
-    if (this.relocation === relocation) this.relocation = undefined
+    const entryChange = running.catch(() => {})
+    this.entryChange = entryChange
+    await entryChange
+    if (this.entryChange === entryChange) this.entryChange = undefined
     return running
   }
 
@@ -148,6 +150,7 @@ export class PersistenceCoordinator {
   }
 
   async reconcileExternalChange(): Promise<ReconcileResult> {
+    if (this.entryChange) await this.entryChange
     const session = this.session
     if (!session) return { kind: 'unchanged' }
     let disk: FileSnapshot
@@ -255,7 +258,9 @@ export class PersistenceCoordinator {
   ): Promise<boolean> {
     let result: boolean
     try {
-      if (this.relocation) await this.relocation
+      if (this.entryChange) await this.entryChange
+      // The document was trashed meanwhile, so there is nothing left to save.
+      if (this.session !== session) return true
       const candidateHash = await hashBytes(bytes)
       this.pendingCandidateHash = candidateHash
       this.setState({ saveState: 'saving', error: undefined })
@@ -365,6 +370,7 @@ export class PersistenceCoordinator {
   }
 
   private async verifyCleanSession(): Promise<boolean> {
+    if (this.entryChange) await this.entryChange
     const session = this.session
     if (!session) return true
     try {
@@ -417,7 +423,9 @@ export class PersistenceCoordinator {
   private async persistMetadataOnly(): Promise<void> {
     const session = this.session
     if (!session) return
-    if (this.relocation) await this.relocation
+    if (this.entryChange) await this.entryChange
+    // The document was trashed meanwhile, and its metadata must stay deleted.
+    if (this.session !== session) return
     try {
       const metadata = this.buildMetadata(session)
       if (this.uncommittedSave === session) {
