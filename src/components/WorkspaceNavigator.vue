@@ -361,7 +361,7 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
   />
 
   <aside v-if="open" id="workspace-navigator" class="drawer" aria-label="Files and folders">
-    <div class="drawer-heading">
+    <div class="drawer-heading" data-tauri-drag-region="deep">
       <div class="workspace-identity">
         <p class="workspace-name" :title="state.workspace?.displayName">
           {{ state.workspace?.displayName }}

@@ -31,6 +31,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 - **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, the window closes, or you quit the app. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten. On macOS, a file keeps its Finder tags, other extended attributes, access control list, creation date and hidden flag.
 - **Conflict handling and recovery.** Clean files reload automatically when they change on disk. If you have unsaved edits when that happens, autosave pauses and you choose to keep editing, save a copy, or reload. A recovery draft is kept until each write succeeds, and Wordyful offers it back if it differs from the file on disk.
 - **Typewriter mode.** Keeps the line you are typing at a fixed height in the window. It is on by default, and you can turn it off for a workspace in the workspace settings.
+- **A title bar that steps aside.** It holds the document name, the save status and the buttons, and fades out while you type. Move the pointer near the top of the window to bring it back, or turn the fading off for a workspace in the workspace settings.
 - **Picks up where you left off.** Starts with the workspace you used last and its last open document, with the cursor where it was. The cursor and scroll position are remembered for each document.
 
 ## Supported Markdown

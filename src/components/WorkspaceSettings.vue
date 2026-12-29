@@ -4,6 +4,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 /** The drawer for the workspace settings. Render it with `v-if`. */
 const props = defineProps<{
   typewriterEnabled: boolean
+  titleBarFadeEnabled: boolean
   /** A modal dialog is open in front of the drawer, so Escape belongs to the dialog. */
   modalOpen: boolean
 }>()
@@ -11,6 +12,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   /** Changes apply at once, and the drawer stays open so that their effect can be seen. */
   'set-typewriter-mode': [enabled: boolean]
+  'set-title-bar-fade': [enabled: boolean]
   close: []
 }>()
 
@@ -39,7 +41,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown))
   />
 
   <aside id="workspace-settings" class="drawer" aria-labelledby="workspace-settings-title">
-    <div class="drawer-heading">
+    <div class="drawer-heading" data-tauri-drag-region="deep">
       <h2 id="workspace-settings-title">Workspace settings</h2>
       <button
         class="icon-button"
@@ -66,6 +68,20 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown))
           @change="emit('set-typewriter-mode', ($event.target as HTMLInputElement).checked)"
         />
         <p id="typewriter-mode-description">Keeps the line you are typing at a fixed height.</p>
+      </div>
+      <div class="setting">
+        <label for="title-bar-fade">Hide the title bar while typing</label>
+        <input
+          id="title-bar-fade"
+          type="checkbox"
+          role="switch"
+          aria-describedby="title-bar-fade-description"
+          :checked="titleBarFadeEnabled"
+          @change="emit('set-title-bar-fade', ($event.target as HTMLInputElement).checked)"
+        />
+        <p id="title-bar-fade-description">
+          Move the pointer near the top of the window to bring it back.
+        </p>
       </div>
     </div>
 

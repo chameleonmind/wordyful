@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import { conflictOnNextSave } from './support'
+
 import type { Locator, Page } from '@playwright/test'
 
 const editorOf = (page: Page) => page.locator('.ProseMirror')
@@ -8,19 +10,6 @@ const conflictDialog = (page: Page) =>
 const reloadDialog = (page: Page) => page.getByRole('dialog', { name: 'Discard local changes?' })
 const recoveryDialog = (page: Page) =>
   page.getByRole('dialog', { name: 'Unsaved writing was found' })
-
-/** Changes the file on disk just before the next save reaches it, so that save conflicts. */
-async function conflictOnNextSave(page: Page) {
-  await page.evaluate(async (module) => {
-    const { InMemoryWorkspaceFilesystem } = await import(module)
-    const { atomicWrite } = InMemoryWorkspaceFilesystem.prototype
-    InMemoryWorkspaceFilesystem.prototype.atomicWrite = async function (request: { path: string }) {
-      InMemoryWorkspaceFilesystem.prototype.atomicWrite = atomicWrite
-      await this.replaceExternally(request.path, new TextEncoder().encode('Text from disk\n'))
-      return atomicWrite.call(this, request)
-    }
-  }, '/src/adapters/in-memory/workspace.ts')
-}
 
 async function openConflict(page: Page) {
   await page.goto('/')
@@ -146,6 +135,8 @@ test('Escape closes a dialog before the navigator behind it', async ({ page }) =
   await editorOf(page).click()
   await conflictOnNextSave(page)
   await page.keyboard.type('LOCAL_WORDS ')
+  // Typing hid the title bar with this button. The pointer brings it back on its way there.
+  await page.mouse.move(600, 60, { steps: 2 })
   await page.getByRole('button', { name: 'Browse files' }).click()
   await page.getByRole('treeitem', { name: 'Long-form notes.md' }).press('Enter')
   await expect(conflictDialog(page)).toBeVisible({ timeout: 3_000 })

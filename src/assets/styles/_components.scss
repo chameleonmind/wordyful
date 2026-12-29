@@ -1,49 +1,51 @@
-// Reaches into the corner of the window, so that pointing there shows the settings button.
-.corner-controls {
+// It floats over the text, so nothing here takes up space in the layout.
+.title-bar {
   position: fixed;
   z-index: 4;
-  top: 0;
-  left: 0;
+  inset: 0 0 auto;
   display: flex;
-  max-width: min(24rem, calc(100vw - 7rem));
+  height: var(--title-bar-height);
+  align-items: center;
   gap: 0.25rem;
-  padding: 0.9rem 0.5rem 0.5rem 1rem;
+  padding-left: calc(var(--window-controls-width) + 0.75rem);
+  background: var(--title-bar-bg);
+}
+
+// The welcome screen has another background.
+.title-bar.is-on-welcome {
+  background: var(--paper);
+}
+
+.title-bar,
+.save-status {
+  color: var(--muted);
+  cursor: default;
+  user-select: none;
+}
+
+.title-bar,
+.save-status,
+.workspace-warnings {
+  transition: opacity var(--title-bar-fade) ease-in-out;
+}
+
+// Only transparent, so that Tab still reaches the buttons. A failed save or a conflict stays.
+.is-title-bar-hidden :is(.title-bar, .save-status:not(.needs-attention), .workspace-warnings) {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .navigator-trigger,
 .settings-trigger {
-  display: inline-flex;
-  min-height: 2.25rem;
-  align-items: center;
+  display: grid;
+  width: 2rem;
+  height: 2rem;
+  flex: none;
+  place-items: center;
   border-radius: 8px;
-  color: var(--muted);
-  background: color-mix(in oklch, var(--bg) 92%, transparent);
-  font-size: 0.79rem;
-  font-weight: 600;
   transition:
     color 160ms ease,
-    background-color 160ms ease,
-    opacity 160ms ease;
-}
-
-.navigator-trigger {
-  min-width: 0;
-  gap: 0.55rem;
-  padding: 0.45rem 0.65rem;
-}
-
-// Only transparent, so that Tab still reaches it.
-.settings-trigger {
-  width: 2.25rem;
-  flex: none;
-  justify-content: center;
-  opacity: 0;
-}
-
-.corner-controls:hover .settings-trigger,
-.settings-trigger:focus,
-.settings-trigger[aria-expanded='true'] {
-  opacity: 1;
+    background-color 160ms ease;
 }
 
 .navigator-trigger:hover,
@@ -54,41 +56,53 @@
   background: var(--surface);
 }
 
-.navigator-trigger span {
+// In the middle of the window, not of the space between the two sides. Each side gets as much room
+// as the wider one can need, so that the name never moves when the save status changes.
+.title-bar-name {
+  position: absolute;
+  inset-inline: 10.5rem;
+  width: fit-content;
+  max-width: calc(100% - 21rem);
+  margin-inline: auto;
   overflow: hidden;
+  font-size: 0.79rem;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.document-status {
+.save-status {
   position: fixed;
   z-index: 4;
-  top: 1.35rem;
-  right: 1.2rem;
-  color: var(--muted);
+  top: 0.4rem;
+  right: 0.7rem;
+  display: flex;
+  height: calc(var(--title-bar-height) - 0.8rem);
+  align-items: center;
+  gap: 0.4rem;
+  border-radius: 8px;
+  padding-inline: 0.5rem;
   font-size: 0.73rem;
 }
 
-.document-status.needs-attention {
+// Text can be right behind it while the title bar is hidden.
+.save-status.needs-attention {
   color: var(--warning);
+  background: var(--title-bar-bg);
 }
 
-.status-stack {
+.workspace-warnings {
   position: fixed;
   z-index: 4;
-  top: 1.1rem;
-  right: 1.2rem;
+  top: var(--title-bar-height);
+  right: 0.7rem;
   display: grid;
   justify-items: end;
   gap: 0.15rem;
-}
-
-.status-stack .document-status {
-  position: static;
-}
-
-.metadata-status {
+  border-radius: 8px;
+  padding-inline: 0.5rem;
   color: var(--warning);
+  background: var(--title-bar-bg);
   font-size: 0.66rem;
 }
 
@@ -96,8 +110,6 @@
   display: flex;
   align-items: center;
   gap: 0.4rem;
-  color: var(--warning);
-  font-size: 0.66rem;
 }
 
 .live-updates-status button,
@@ -294,13 +306,18 @@
   }
 }
 
+// Takes the place of the title bar, which the drawer covers.
 .drawer-heading {
   display: flex;
-  min-height: 4.75rem;
+  min-height: var(--title-bar-height);
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  padding: 0.9rem 1rem 0.8rem 1.15rem;
+  margin-bottom: 0.7rem;
+  padding: 0 0.75rem 0 calc(var(--window-controls-width) + 1.15rem);
+  cursor: default;
+  user-select: none;
 }
 
 .drawer-heading h2 {
@@ -310,6 +327,7 @@
 
 .workspace-identity {
   min-width: 0;
+  line-height: 1.3;
 }
 
 .workspace-name,
@@ -681,6 +699,10 @@
   column-gap: 1rem;
 }
 
+.setting + .setting {
+  margin-top: 1.1rem;
+}
+
 .setting label {
   font-size: 0.82rem;
   font-weight: 650;
@@ -733,14 +755,6 @@
 }
 
 @media (max-width: 700px) {
-  .corner-controls {
-    padding-left: 0.65rem;
-  }
-
-  .document-status {
-    right: 0.8rem;
-  }
-
   .drawer {
     width: min(22.5rem, 92vw);
   }

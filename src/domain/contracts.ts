@@ -118,9 +118,22 @@ export interface WorkspaceFilesystem {
   ): Unsubscribe
 }
 
-export interface WorkspaceState {
-  lastDocumentPath: RelativePath | null
+/** The choices that apply to one workspace and every document in it. */
+export interface WorkspaceSettings {
+  /** The line being typed stays at a fixed height in the window. */
   typewriterEnabled: boolean
+  /** The title bar fades out while the writer types. */
+  titleBarFadeEnabled: boolean
+}
+
+/** What applies until the writer chooses otherwise, or when the settings cannot be read. */
+export const defaultWorkspaceSettings: Readonly<WorkspaceSettings> = {
+  typewriterEnabled: true,
+  titleBarFadeEnabled: true,
+}
+
+export interface WorkspaceState extends WorkspaceSettings {
+  lastDocumentPath: RelativePath | null
 }
 
 export interface DocumentMetadata {
@@ -178,6 +191,15 @@ export interface WindowAdapter {
   openWorkspaceWindow(): Promise<void>
   setTitle(title: string): Promise<void>
   close(): Promise<void>
+  /** Moves the window with the pointer until its button, which has to be down, is released. */
+  startDragging(): Promise<void>
+  /**
+   * Says whether the system draws its window buttons over the left end of the title bar: once it
+   * is known, and whenever it changes. Only macOS does, and not in full screen.
+   */
+  onControlsInTitleBar(handler: (inTitleBar: boolean) => void): Unsubscribe
+  /** Fades those buttons in or out. Hidden ones cannot be clicked. */
+  setControlsVisible(visible: boolean, durationMs: number): Promise<void>
   onBlur(handler: () => void): Unsubscribe
   /**
    * Runs `handler` before the window closes and before the app quits. `cancel` prevents either.
@@ -297,6 +319,11 @@ export interface EditorPort {
   getSelection(): SelectionSnapshot
   execute(command: EditorCommand): { applied: boolean; reason?: string }
   onChange(listener: (event: { revision: number }) => void): Unsubscribe
+  /**
+   * The writer typed or deleted text. Pasting, cutting, dragging, undoing and formatting do not
+   * count.
+   */
+  onTyping(listener: () => void): Unsubscribe
   onSelectionChange(listener: (selection: SelectionSnapshot) => void): Unsubscribe
   /**
    * Answer a request with the `set-link` command or `cancelLinkRequest`. The listener gets `null`

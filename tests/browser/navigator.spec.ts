@@ -33,6 +33,8 @@ test('choosing the open document keeps its undo history and cursor', async ({ pa
   await page.keyboard.type('FIRST')
   await expect(page.getByText('Saved', { exact: true })).toBeVisible({ timeout: 3_000 })
 
+  // Typing hid the title bar with this button. The pointer brings it back on its way there.
+  await page.mouse.move(600, 60, { steps: 2 })
   await page.getByRole('button', { name: 'Browse files' }).click()
   await page.getByRole('treeitem', { name: 'A portable chapter.md' }).click()
   await expect(page.locator('#workspace-navigator')).toHaveCount(0)

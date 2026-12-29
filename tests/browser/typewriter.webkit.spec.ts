@@ -22,7 +22,7 @@ async function createDocument(page: Page) {
   await page.getByRole('button', { name: 'New document' }).click()
   await page.getByLabel('New document').fill('Fresh scene')
   await page.getByRole('button', { name: 'Create' }).click()
-  await expect(page.getByRole('button', { name: 'Browse files' })).toContainText('Fresh scene.md')
+  await expect(page.locator('.title-bar-name')).toHaveText('Fresh scene.md')
   await expect(page.locator('.ProseMirror')).toBeFocused()
   await expect(page.locator('.ProseMirror')).toHaveText('')
   await settle(page)

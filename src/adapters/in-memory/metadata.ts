@@ -7,6 +7,7 @@ import type {
   WorkspaceId,
   WorkspaceState,
 } from '../../domain/contracts'
+import { defaultWorkspaceSettings } from '../../domain/contracts'
 
 const within = (path: RelativePath, entry: RelativePath) =>
   path === entry || path.startsWith(`${entry}/`)
@@ -40,7 +41,9 @@ export class InMemoryMetadataRepository implements MetadataRepository {
   }
 
   private workspaceState(workspaceId: WorkspaceId): WorkspaceState {
-    return this.workspace.get(workspaceId) ?? { lastDocumentPath: null, typewriterEnabled: true }
+    return (
+      this.workspace.get(workspaceId) ?? { lastDocumentPath: null, ...defaultWorkspaceSettings }
+    )
   }
 
   async getDocumentState(

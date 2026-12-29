@@ -7,6 +7,7 @@ import type { SaveState } from '../domain/contracts'
 const props = defineProps<{
   screen: ApplicationScreen
   saveState: SaveState
+  saveFailed: boolean
   metadataDegraded: boolean
   liveUpdatesUnavailable: boolean
   conflictDialogOpen: boolean
@@ -18,25 +19,23 @@ const label = computed(() => {
   if (props.screen === 'document-loading') return 'Opening…'
   if (props.screen === 'document-read-only') return 'Read only'
   if (props.saveState === 'conflicted') return 'Conflict'
-  if (props.saveState === 'failed') return 'Save failed'
+  if (props.saveFailed) return 'Save failed'
   if (props.saveState === 'saving') return 'Saving…'
   if (props.saveState === 'dirty' || props.saveState === 'scheduled') return 'Unsaved'
   return 'Saved'
 })
 
-const needsAttention = computed(() => ['failed', 'conflicted'].includes(props.saveState))
+const needsAttention = computed(() => props.saveFailed || props.saveState === 'conflicted')
 </script>
 
 <template>
-  <div class="status-stack">
-    <p
-      class="document-status"
-      :class="{ 'needs-attention': needsAttention }"
-      :aria-live="needsAttention ? 'polite' : 'off'"
-    >
-      {{ label }}
-    </p>
-    <p v-if="metadataDegraded" class="metadata-status">Metadata unavailable</p>
+  <!-- Not in the title bar element, because a failed save has to stay visible without it. -->
+  <div
+    class="save-status"
+    :class="{ 'needs-attention': needsAttention }"
+    data-tauri-drag-region="deep"
+  >
+    <p class="document-status" :aria-live="needsAttention ? 'polite' : 'off'">{{ label }}</p>
     <button
       v-if="saveState === 'conflicted' && !conflictDialogOpen"
       class="resolve-conflict"
@@ -45,6 +44,9 @@ const needsAttention = computed(() => ['failed', 'conflicted'].includes(props.sa
     >
       Resolve
     </button>
+  </div>
+  <div class="workspace-warnings">
+    <p v-if="metadataDegraded">Metadata unavailable</p>
     <div class="live-updates-status" aria-live="polite">
       <template v-if="liveUpdatesUnavailable">
         <p>Outside changes not tracked</p>

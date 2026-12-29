@@ -40,6 +40,11 @@ export function isTypewriterInsertion(inputType: string): boolean {
   ].includes(inputType)
 }
 
+/** Whether a `keypress` event is for a character, and not for a shortcut. */
+export function isTypedCharacter(event: KeyboardEvent): boolean {
+  return Boolean(event.charCode) && !event.metaKey && (!event.ctrlKey || event.altKey)
+}
+
 export function calculateBoundaryPadding(input: {
   viewportHeight: number
   firstNaturalTop: number
@@ -277,7 +282,7 @@ export class TypewriterController {
    * browser then sends no `beforeinput`.
    */
   onKeyPress(event: KeyboardEvent): void {
-    if (!event.charCode || event.metaKey || (event.ctrlKey && !event.altKey)) return
+    if (!isTypedCharacter(event)) return
     this.pendingTextInsertion = true
     this.clearPendingInsertionAfterEvent()
   }

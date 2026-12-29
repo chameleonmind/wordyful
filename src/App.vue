@@ -14,21 +14,22 @@ import { MilkdownEditorAdapter } from './adapters/milkdown/milkdown-adapter'
 import { createApplicationRuntime } from './application/runtime'
 import { WorkspaceController } from './application/workspace-controller'
 import ConflictDialog from './components/ConflictDialog.vue'
-import DocumentStatus from './components/DocumentStatus.vue'
 import LinkPopover from './components/LinkPopover.vue'
 import RecoveryDialog from './components/RecoveryDialog.vue'
 import ReloadConfirmDialog from './components/ReloadConfirmDialog.vue'
 import SaveErrorPanel from './components/SaveErrorPanel.vue'
+import TitleBar from './components/TitleBar.vue'
 import WelcomeState from './components/WelcomeState.vue'
 import WorkspaceNavigator from './components/WorkspaceNavigator.vue'
 import WorkspaceSettings from './components/WorkspaceSettings.vue'
+import { useTitleBarFade } from './components/title-bar-fade'
+import { useDragBehindOverlay, useWindowControls } from './components/title-bar-window'
 
 import type { ApplicationState } from './application/workspace-controller'
 import type { LinkRequest } from './domain/contracts'
 
 const editorRoot = ref<HTMLElement>()
-const navigatorButton = ref<HTMLButtonElement>()
-const settingsButton = ref<HTMLButtonElement>()
+const titleBar = ref<InstanceType<typeof TitleBar>>()
 const workspaceNavigator = ref<InstanceType<typeof WorkspaceNavigator>>()
 const navigatorOpen = ref(false)
 const settingsOpen = ref(false)
@@ -64,10 +65,35 @@ const editorFailed = computed(() =>
 const conflictOpen = computed(
   () => state.value.saveState === 'conflicted' && state.value.conflictDialogOpen,
 )
+const workspaceShown = computed(
+  () => state.value.screen !== 'welcome' && state.value.screen !== 'workspace-opening',
+)
 const hasDocuments = computed(() => state.value.entries.some(({ kind }) => kind === 'document'))
 const modalOpen = computed(
   () => conflictOpen.value || reloadConfirmation.value || Boolean(state.value.recoveryDraft),
 )
+
+const {
+  hidden: titleBarHidden,
+  fadeMs: titleBarFadeMs,
+  show: showTitleBar,
+} = useTitleBarFade({
+  editor: port,
+  window: runtime.window,
+  allowed: () =>
+    state.value.titleBarFadeEnabled &&
+    ['document-editable', 'document-conflicted'].includes(state.value.screen) &&
+    !navigatorOpen.value &&
+    !settingsOpen.value &&
+    !modalOpen.value &&
+    !state.value.closeBlocked,
+})
+
+const hasWindowControls = useWindowControls(runtime.window, {
+  hidden: titleBarHidden,
+  fadeMs: titleBarFadeMs,
+})
+useDragBehindOverlay(runtime.window, () => titleBar.value?.bottom() ?? 0)
 
 // The editor cannot take focus while a modal is open, so it does once the last one is gone.
 // With a drawer open, focus goes back to the control in it that had it.
@@ -137,7 +163,7 @@ function restoreNavigatorFocus() {
   void nextTick(() => {
     // It is gone once a document was opened.
     if (invoker?.isConnected) invoker.focus()
-    else navigatorButton.value?.focus()
+    else titleBar.value?.focusNavigatorButton()
   })
 }
 
@@ -158,7 +184,7 @@ async function closeSettings() {
   // The previous text is still there while a document loads, or once the open one was trashed.
   if (state.value.activePath && state.value.screen !== 'document-loading') port.focus()
   // An empty workspace or a read-only document has no text that could take focus.
-  if (!editorRoot.value?.contains(document.activeElement)) settingsButton.value?.focus()
+  if (!editorRoot.value?.contains(document.activeElement)) titleBar.value?.focusSettingsButton()
 }
 
 function toggleSettings() {
@@ -215,7 +241,22 @@ onBeforeUnmount(async () => {
 </script>
 
 <template>
-  <main class="editor-shell">
+  <main class="editor-shell" :class="{ 'has-window-controls': hasWindowControls }">
+    <TitleBar
+      ref="titleBar"
+      :state="state"
+      :workspace-shown="workspaceShown"
+      :hidden="titleBarHidden"
+      :fade-ms="titleBarFadeMs"
+      :navigator-open="navigatorOpen"
+      :settings-open="settingsOpen"
+      @open-navigator="workspaceNavigator?.show()"
+      @open-settings="openSettings"
+      @resolve-conflict="controller.showConflict()"
+      @refresh="controller.refreshWorkspace()"
+      @show="showTitleBar"
+    />
+
     <WelcomeState
       v-if="state.screen === 'welcome'"
       :recent-workspaces="state.recentWorkspaces"
@@ -224,55 +265,7 @@ onBeforeUnmount(async () => {
       @forget-workspace="(path) => void controller.forgetRecentWorkspace(path)"
     />
 
-    <div
-      v-show="state.screen !== 'welcome' && state.screen !== 'workspace-opening'"
-      class="workspace-surface"
-    >
-      <div class="corner-controls">
-        <button
-          ref="navigatorButton"
-          class="navigator-trigger"
-          type="button"
-          aria-label="Browse files"
-          :aria-expanded="navigatorOpen"
-          aria-controls="workspace-navigator"
-          @click="workspaceNavigator?.show()"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3.75 6.75h5l1.5 1.5h10v9a1.5 1.5 0 0 1-1.5 1.5h-15v-12Z" />
-            <path d="M3.75 8.25v-3h5l1.5 1.5" />
-          </svg>
-          <span>{{ activeDocument?.name ?? 'Choose a document' }}</span>
-        </button>
-
-        <button
-          v-if="state.workspace"
-          ref="settingsButton"
-          class="settings-trigger"
-          type="button"
-          aria-label="Workspace settings"
-          :aria-expanded="settingsOpen"
-          aria-controls="workspace-settings"
-          @click="openSettings"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4.5 7.5h7.25m5 0h2.75M4.5 16.5h2.75m5 0h7.25" />
-            <circle cx="14.25" cy="7.5" r="2.5" />
-            <circle cx="9.75" cy="16.5" r="2.5" />
-          </svg>
-        </button>
-      </div>
-
-      <DocumentStatus
-        :screen="state.screen"
-        :save-state="state.saveState"
-        :metadata-degraded="state.metadataDegraded"
-        :live-updates-unavailable="state.liveUpdatesUnavailable"
-        :conflict-dialog-open="state.conflictDialogOpen"
-        @resolve="controller.showConflict()"
-        @refresh="controller.refreshWorkspace()"
-      />
-
+    <div v-show="workspaceShown" class="workspace-surface">
       <section class="writing-stage" aria-label="Document editor" data-typewriter-scroll-viewport>
         <div v-if="state.screen === 'workspace-empty'" class="empty-workspace">
           <h1>This workspace is ready.</h1>
@@ -357,8 +350,10 @@ onBeforeUnmount(async () => {
       <WorkspaceSettings
         v-if="settingsOpen"
         :typewriter-enabled="state.typewriterEnabled"
+        :title-bar-fade-enabled="state.titleBarFadeEnabled"
         :modal-open="modalOpen"
         @set-typewriter-mode="(enabled) => void controller.setTypewriterMode(enabled)"
+        @set-title-bar-fade="(enabled) => void controller.setTitleBarFade(enabled)"
         @close="closeSettings"
       />
     </div>
