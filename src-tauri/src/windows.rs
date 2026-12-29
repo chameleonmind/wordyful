@@ -21,9 +21,13 @@ use tauri::{
     AppHandle, LogicalSize, Manager, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent,
 };
 
-/// How long a window has to keep still before its placement is read. Zooming and entering full
-/// screen are animated, and until they are done the window can have a size in between.
-const SETTLED: Duration = Duration::from_millis(500);
+/// How long a window has to keep still before its placement is read.
+///
+/// While a window is animated to fill the screen, macOS reports sizes in between about every 10 ms,
+/// and not as zoomed. A zoomed window that leaves full screen is not reported as zoomed for about
+/// 25 ms. None of these sizes may count as the normal one. But if this were much longer, a window
+/// that is zoomed right after it was moved would lose its new position.
+const SETTLED: Duration = Duration::from_millis(100);
 
 /// Remembers the placement of the app's windows.
 struct WindowManager {
@@ -256,7 +260,7 @@ fn read_placements(app: &AppHandle) {
     }
 }
 
-/// How the window is arranged now, or nothing while it is minimized.
+/// How the window is arranged now, or nothing if that cannot be told while it is minimized.
 fn read_placement(window: &WebviewWindow) -> tauri::Result<Option<Placement>> {
     // The rect is read first: if the window is zoomed or enters full screen meanwhile, the
     // rect from before does not count.
@@ -269,7 +273,9 @@ fn read_placement(window: &WebviewWindow) -> tauri::Result<Option<Placement>> {
         zoomed: window.is_maximized()?,
         full_screen: window.is_fullscreen()?,
     };
-    Ok((!window.is_minimized()?).then_some(placement))
+    // On macOS a minimized window keeps its position and size.
+    let known = cfg!(target_os = "macos") || !window.is_minimized()?;
+    Ok(known.then_some(placement))
 }
 
 #[cfg(target_os = "macos")]
