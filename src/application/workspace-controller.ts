@@ -8,6 +8,7 @@ import {
 
 import type {
   AppError,
+  DocumentMetadata,
   EditorPort,
   FileSnapshot,
   MetadataRepository,
@@ -652,9 +653,10 @@ export class WorkspaceController {
     if (this.state.recoveryDraft && this.state.recoveryDraft.path !== snapshot.path)
       this.patch({ recoveryDraft: undefined })
     let prepared = await prepareDocument(snapshot.bytes)
+    const reloaded = this.snapshot?.path === snapshot.path
     this.snapshot = snapshot
     this.prepared = prepared
-    let metadata
+    let metadata: DocumentMetadata | null | undefined
     try {
       metadata = await this.metadata.getDocumentState(workspace.id, snapshot.path)
     } catch (error) {
@@ -693,7 +695,10 @@ export class WorkspaceController {
         baseSnapshot: snapshot,
         revision: 0,
       })
-      if (metadata) this.scheduler.nextFrame(() => this.setScrollTop(metadata.scrollTop))
+      // Without a stored position a reload stays where it is, but another document must not start
+      // where the previous one was.
+      const scrollTop = metadata?.scrollTop ?? (reloaded ? undefined : 0)
+      if (scrollTop !== undefined) this.scheduler.nextFrame(() => this.setScrollTop(scrollTop))
       this.patch({
         screen: 'document-editable',
         activePath: snapshot.path,

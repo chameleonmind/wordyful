@@ -52,6 +52,11 @@ describe('typewriter positioning math', () => {
     expect(clampTypewriterScroll(100, 25, -10)).toBe(0)
   })
 
+  it('scrolls to the nearest whole pixel, because WebKit drops the fraction', () => {
+    expect(clampTypewriterScroll(100, 25.6, 500)).toBe(126)
+    expect(clampTypewriterScroll(100, -25.6, 500)).toBe(74)
+  })
+
   it('adds only the boundary padding needed to reach the target', () => {
     expect(
       calculateBoundaryPadding({

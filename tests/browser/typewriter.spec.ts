@@ -96,11 +96,18 @@ test('composition waits for commit before repositioning', async ({ page }) => {
   await stage.evaluate((element) => {
     element.scrollTop = Math.max(0, element.scrollTop - 180)
   })
-  await editor.dispatchEvent('beforeinput', {
-    inputType: 'insertCompositionText',
-    data: '文',
-    isComposing: true,
-  })
+  // `dispatchEvent` of Playwright would send a plain event, without the input type.
+  await editor.evaluate((element) =>
+    element.dispatchEvent(
+      new InputEvent('beforeinput', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertCompositionText',
+        data: '文',
+        isComposing: true,
+      }),
+    ),
+  )
   await page.waitForTimeout(50)
   expect(Number(await stage.getAttribute('data-typewriter-adjustments'))).toBe(adjustments)
   await editor.dispatchEvent('compositionend', { data: '文' })
