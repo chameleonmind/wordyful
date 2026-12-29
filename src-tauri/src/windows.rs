@@ -27,7 +27,7 @@ use tauri::{
 /// and not as zoomed. A zoomed window that leaves full screen is not reported as zoomed for about
 /// 25 ms. None of these sizes may count as the normal one. But if this were much longer, a window
 /// that is zoomed right after it was moved would lose its new position.
-const SETTLED: Duration = Duration::from_millis(100);
+const SETTLED: Duration = Duration::from_millis(300);
 
 /// Remembers the placement of the app's windows.
 struct WindowManager {
