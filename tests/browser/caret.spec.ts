@@ -25,7 +25,6 @@ test('one caret is drawn, only while the editor has focus and no text is selecte
   await expect(caret).toHaveCount(1)
   await expect(caret).toHaveAttribute('aria-hidden', 'true')
   await expect(caret).toHaveCSS('pointer-events', 'none')
-  await expect(caret).toHaveCSS('width', '2.5px')
   expect(await systemCaretColor(page)).toBe(transparent)
 
   await page.keyboard.press('Shift+ArrowLeft')

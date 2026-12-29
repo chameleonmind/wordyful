@@ -80,15 +80,29 @@ async function systemCaret(page: Page) {
   }, image)
 }
 
+/** The height of the line with the caret. That of code in it is lower. */
+const caretLine = (page: Page) =>
+  page.evaluate(() => {
+    const { focusNode } = getSelection()!
+    const element = focusNode instanceof Element ? focusNode : focusNode!.parentElement!
+    return parseFloat(getComputedStyle(element.closest('h2, p, pre')!).lineHeight)
+  })
+
 /** Describes the difference between the two carets, or is empty if there is none. */
 async function difference(page: Page): Promise<string> {
   let result = ''
+  // The middles differ on purpose, because the drawn caret is not as high as the line.
+  const tolerance = (await caretLine(page)) / 4
   // The system caret may be blinking, or not have moved yet.
   for (const wait of [15, 120, 250, 400]) {
     await page.waitForTimeout(wait)
     const [drawn, system] = [await drawnCaret(page), await systemCaret(page)]
-    // The drawn caret is a little higher on purpose, but far less than a line.
-    if (drawn && system && Math.abs(drawn.x - system.x) < 1.6 && Math.abs(drawn.y - system.y) < 6)
+    if (
+      drawn &&
+      system &&
+      Math.abs(drawn.x - system.x) < 1.6 &&
+      Math.abs(drawn.y - system.y) < tolerance
+    )
       return ''
     const near = await page.evaluate(() => {
       const { focusNode, focusOffset } = getSelection()!

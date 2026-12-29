@@ -208,17 +208,14 @@ for (const mode of ['on', 'off'])
     }
   })
 
-/** The free space below the block with the caret, in lines of body text. */
-const linesBelowCaret = (page: Page) =>
-  page.evaluate(() => {
-    const { focusNode } = getSelection()!
-    const element = focusNode instanceof Element ? focusNode : focusNode!.parentElement!
-    const block = element.closest('.ProseMirror > *')!
-    const bodyLine = parseFloat(
-      getComputedStyle(document.querySelector('.ProseMirror')!).lineHeight,
-    )
-    return (window.innerHeight - block.getBoundingClientRect().bottom) / bodyLine
-  })
+/** How many lines of body text fit below the line being typed. Its paragraph may go on below it. */
+async function linesBelowTyped(page: Page) {
+  const { top, bottom, windowHeight } = await typedCharacter(page)
+  const bodyLine = await page
+    .locator('.ProseMirror')
+    .evaluate((element) => parseFloat(getComputedStyle(element).lineHeight))
+  return (windowHeight - (top + bottom + bodyLine) / 2) / bodyLine
+}
 
 for (const size of [
   { width: 800, height: 600 },
@@ -239,7 +236,7 @@ for (const size of [
         await page.keyboard.press('Enter')
         await page.keyboard.type(`${line}`)
         await settle(page)
-        expect(await linesBelowCaret(page), `line ${line}`).toBeGreaterThanOrEqual(3)
+        expect(await linesBelowTyped(page), `line ${line}`).toBeGreaterThanOrEqual(3)
       }
     })
 
@@ -320,8 +317,5 @@ for (const mode of ['on', 'off'])
     await settle(page)
     await expect(paragraphsOf(page)).toHaveCount(37)
     if (mode === 'on') expect(await distanceFromTarget(page)).toBeLessThanOrEqual(2)
-    else {
-      const { bottom, windowHeight } = await typedCharacter(page)
-      expect(windowHeight - bottom).toBeGreaterThanOrEqual(3 * 32)
-    }
+    else expect(await linesBelowTyped(page)).toBeGreaterThanOrEqual(3)
   })
