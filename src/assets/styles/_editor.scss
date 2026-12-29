@@ -16,6 +16,13 @@
   scroll-behavior: auto;
 }
 
+// While the mode holds the line in place, macOS would show the scrollbar on every new line. Code
+// blocks inherit this. `scrollbar-width: none` would let the text wrap differently each time where
+// scrollbars take up space.
+.writing-stage[data-typewriter-status='positioned'] {
+  scrollbar-color: transparent transparent;
+}
+
 .writing-stage[data-typewriter-active='true'] .editor-root .ProseMirror {
   padding-top: var(--typewriter-padding-top, 0);
   padding-bottom: var(--typewriter-padding-bottom, 0);
