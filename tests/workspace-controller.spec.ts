@@ -569,6 +569,32 @@ describe('WorkspaceController restoring the scroll position', () => {
     expect(setScrollTop.mock.calls).toEqual([[240]])
     controller.dispose()
   })
+
+  it('starts a document without a stored position at the top', async () => {
+    const scheduler = new InMemoryScheduler()
+    const setScrollTop = vi.fn<(value: number) => void>()
+    const { controller } = await openWorkspace({ scheduler, setScrollTop })
+
+    scheduler.runFrame()
+
+    expect(setScrollTop.mock.calls).toEqual([[0]])
+    controller.dispose()
+  })
+
+  it('leaves a reloaded document without a stored position where it is', async () => {
+    const scheduler = new InMemoryScheduler()
+    const setScrollTop = vi.fn<(value: number) => void>()
+    const { controller, filesystem } = await openWorkspace({ scheduler, setScrollTop })
+    scheduler.runFrame()
+    setScrollTop.mockClear()
+
+    await filesystem.replaceExternally('Draft.md', encoder.encode('# External\n'))
+    await vi.waitFor(() => expect(controller.current.externalReloaded).toBe(true))
+    scheduler.runFrame()
+
+    expect(setScrollTop).not.toHaveBeenCalled()
+    controller.dispose()
+  })
 })
 
 describe('WorkspaceController typewriter mode', () => {

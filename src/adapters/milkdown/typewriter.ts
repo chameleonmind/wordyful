@@ -22,7 +22,8 @@ export function clampTypewriterScroll(
   delta: number,
   maximumScrollTop: number,
 ): number {
-  return Math.min(Math.max(currentScrollTop + delta, 0), Math.max(0, maximumScrollTop))
+  // WebKit drops the fraction, which would leave the line up to a pixel too low.
+  return Math.min(Math.max(Math.round(currentScrollTop + delta), 0), Math.max(0, maximumScrollTop))
 }
 
 export function isWithinTypewriterTolerance(delta: number): boolean {
@@ -103,6 +104,7 @@ export class TypewriterController {
   private composing = false
   private pendingTextInsertion = false
   private positionRequested = false
+  private scrollTopBeforeDeletion?: number
   private paddingDirty = true
   private topPadding = 0
   private bottomPadding = 0
@@ -236,8 +238,10 @@ export class TypewriterController {
   }
 
   update(view: EditorView, previousState: EditorState): void {
-    if (view !== this.view || !this.enabled) return
+    if (view !== this.view) return
     const documentChanged = !view.state.doc.eq(previousState.doc)
+    if (documentChanged) this.undoScrollOfDeletion()
+    if (!this.enabled) return
     const selectionChanged = !view.state.selection.eq(previousState.selection)
 
     if (documentChanged) {
@@ -263,8 +267,9 @@ export class TypewriterController {
 
   onBeforeInput(event: InputEvent): void {
     this.pendingTextInsertion = isTypewriterInsertion(event.inputType)
-    if (!this.pendingTextInsertion || event.isComposing) return
-    this.clearPendingInsertionAfterEvent()
+    if (event.isComposing) return
+    if (this.pendingTextInsertion) this.clearPendingInsertionAfterEvent()
+    else if (event.inputType.startsWith('delete')) this.rememberScrollTopForEvent()
   }
 
   /**
@@ -329,6 +334,25 @@ export class TypewriterController {
     }, 0)
   }
 
+  private rememberScrollTopForEvent(): void {
+    this.scrollTopBeforeDeletion = this.viewport?.scrollTop
+    window.setTimeout(() => (this.scrollTopBeforeDeletion = undefined), 0)
+  }
+
+  /**
+   * A line that loses its last character has no height until ProseMirror puts a line break in it.
+   * At the end of a document the browser scrolls up in that moment, because the text got shorter.
+   * ProseMirror still scrolls to the caret afterwards if it is out of view.
+   */
+  private undoScrollOfDeletion(): void {
+    const viewport = this.viewport
+    const before = this.scrollTopBeforeDeletion
+    this.scrollTopBeforeDeletion = undefined
+    if (!viewport || before === undefined || viewport.scrollTop >= before) return
+    this.programmaticScrollUntil = performance.now() + 100
+    viewport.scrollTop = before
+  }
+
   private invalidateLayout(): void {
     if (!this.enabled) return
     this.programmaticScrollUntil = performance.now() + 200
@@ -360,13 +384,14 @@ export class TypewriterController {
       const firstPosition = TextSelection.atStart(view.state.doc).head
       const lastPosition = TextSelection.atEnd(view.state.doc).head
       const first = view.coordsAtPos(firstPosition, 1)
-      const last = view.coordsAtPos(lastPosition, -1)
+      const last = view.coordsAtPos(lastPosition, 1)
       const firstContentTop = (first.top - box.top) / box.scale + viewport.scrollTop
-      const lastContentTop = (last.top - box.top) / box.scale + viewport.scrollTop
       const firstNaturalTop = firstContentTop - this.topPadding
-      const naturalScrollHeight = viewport.scrollHeight - this.topPadding - this.bottomPadding
-      const lastNaturalTop = lastContentTop - this.topPadding
-      const trailingAfterLast = naturalScrollHeight - lastNaturalTop
+      // Not from `scrollHeight`, which is never less than the height of the viewport.
+      const contentBottom = view.dom.getBoundingClientRect().bottom - this.bottomPadding * box.scale
+      const trailingAfterLast =
+        (contentBottom - last.top) / box.scale +
+        parseFloat(getComputedStyle(viewport).paddingBottom)
       const padding = calculateBoundaryPadding({
         viewportHeight: box.height / box.scale,
         firstNaturalTop,

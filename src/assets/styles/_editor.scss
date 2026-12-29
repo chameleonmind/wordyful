@@ -21,6 +21,12 @@
   padding-bottom: var(--typewriter-padding-bottom, 0);
 }
 
+// The padding makes the editor high enough. A minimum height would take in part of it, and let an
+// empty document scroll.
+.writing-stage[data-typewriter-active='true'] :is(.editor-root, .milkdown, .ProseMirror) {
+  min-height: 0;
+}
+
 .editor-root {
   --code-ink: oklch(0.9 0.012 140);
 
