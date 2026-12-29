@@ -243,6 +243,20 @@ for (const size of [
       }
     })
 
+test('with the mode off, typing does not hide the scrollbar', async ({ page }) => {
+  await openLongDocument(page)
+  await click(page, paragraphsOf(page).nth(20))
+  await page.keyboard.type('x')
+  await expect(stageOf(page)).not.toHaveCSS('scrollbar-color', 'auto')
+
+  await toggle(page)
+  await expect(stageOf(page)).toHaveCSS('scrollbar-color', 'auto')
+  await closeDrawer(page)
+  await page.keyboard.type('y')
+  await settle(page)
+  await expect(stageOf(page)).toHaveCSS('scrollbar-color', 'auto')
+})
+
 test('with the mode off, typing scrolls only when the line gets close to the bottom', async ({
   page,
 }) => {
