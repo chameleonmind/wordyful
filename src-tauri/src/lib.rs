@@ -72,7 +72,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(
-            // A plugin also hears of it in the benchmark, which does not go through `run`.
+            // A plugin hears of the exit in the benchmark too, which does not go through `run`.
             tauri::plugin::Builder::<tauri::Wry>::new("window-placement")
                 .on_event(|app, event| {
                     if matches!(event, RunEvent::Exit) {

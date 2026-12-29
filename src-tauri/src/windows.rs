@@ -6,7 +6,7 @@
 use crate::{
     error::{AppError, ErrorCode},
     metadata,
-    window_placement::{Desktop, Frame, Placement, Screen},
+    window_placement::{Desktop, Placement, Rect, Screen},
 };
 use std::{
     collections::HashMap,
@@ -17,7 +17,9 @@ use std::{
     thread,
     time::Duration,
 };
-use tauri::{AppHandle, Manager, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
+use tauri::{
+    AppHandle, LogicalSize, Manager, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent,
+};
 
 /// How long a window has to keep still before its placement is read. Zooming and entering full
 /// screen are animated, and until they are done the window can have a size in between.
@@ -33,21 +35,29 @@ struct WindowManager {
 }
 
 impl WindowManager {
+    fn new(changes: Sender<()>) -> Self {
+        Self {
+            placements: Mutex::default(),
+            stored: Mutex::default(),
+            changes,
+        }
+    }
+
     fn placements(&self) -> MutexGuard<'_, Placements> {
         self.placements
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stores the remembered placement, unless it already is.
-    fn store(&self, app: &AppHandle) {
+    /// Has `write` store the remembered placement, unless it already is.
+    fn store(&self, write: impl FnOnce(Placement) -> Result<(), AppError>) {
         let mut stored = self.stored.lock().unwrap_or_else(PoisonError::into_inner);
         let remembered = self.placements().remembered;
         if *stored == remembered {
             return;
         }
         // Best effort: without it, the next start uses an older placement or the default one.
-        if remembered.is_some_and(|new| metadata::record_window_placement(app, new).is_ok()) {
+        if remembered.is_some_and(|placement| write(placement).is_ok()) {
             *stored = remembered;
         }
     }
@@ -64,8 +74,12 @@ struct Placements {
 }
 
 impl Placements {
-    /// Notes how a window is arranged now. Its frame only counts while it is neither zoomed nor
-    /// in full screen, so that leaving either one can bring back the frame from before.
+    fn get(&self, window_label: &str) -> Option<Placement> {
+        self.windows.get(window_label).copied()
+    }
+
+    /// Notes how a window is arranged now. Its rect only counts while it is neither zoomed nor
+    /// in full screen, so that leaving either one can bring back the rect from before.
     fn update(&mut self, window_label: &str, now: Placement) {
         let placement = self.windows.entry(window_label.to_owned()).or_insert(now);
         placement.full_screen = now.full_screen;
@@ -73,7 +87,7 @@ impl Placements {
         if !now.full_screen {
             placement.zoomed = now.zoomed;
             if !now.zoomed {
-                placement.frame = now.frame;
+                placement.rect = now.rect;
             }
         }
         self.remember();
@@ -89,10 +103,11 @@ impl Placements {
     }
 
     fn remember(&mut self) {
-        let focused = self.focused.as_ref();
-        if let Some(placement) = focused.and_then(|label| self.windows.get(label)) {
-            self.remembered = Some(*placement);
-        }
+        let focused = self.focused.as_deref();
+        // A window that closed is still the remembered one, until another gets focus.
+        self.remembered = focused
+            .and_then(|label| self.get(label))
+            .or(self.remembered);
     }
 }
 
@@ -102,13 +117,9 @@ impl Placements {
 /// This has to run on the main thread, without returning to the event loop in between.
 pub(crate) fn start(app: &AppHandle) -> tauri::Result<()> {
     let (changes, received) = mpsc::channel();
-    app.manage(WindowManager {
-        placements: Mutex::default(),
-        stored: Mutex::default(),
-        changes,
-    });
+    app.manage(WindowManager::new(changes));
     let handle = app.clone();
-    thread::spawn(move || store_changes(&handle, &received));
+    thread::spawn(move || after_changes(&received, SETTLED, || read_and_store(&handle)));
 
     // Without a placement that can be read, this is like the first start.
     let remembered = metadata::window_placement(app).ok().flatten();
@@ -129,15 +140,9 @@ pub async fn open_workspace_window(app: AppHandle, window: Window) -> Result<(),
     let opener = app
         .state::<WindowManager>()
         .placements()
-        .windows
-        .get(window.label())
-        .copied();
+        .get(window.label());
     let placement = desktop(&app).map(|desktop| match opener {
-        Some(opener) => Placement {
-            frame: desktop.beside(opener.frame),
-            zoomed: false,
-            full_screen: false,
-        },
+        Some(opener) => desktop.beside(opener.rect),
         None => desktop.first_placement(),
     });
     let label = format!("workspace-{}", uuid::Uuid::new_v4());
@@ -160,13 +165,13 @@ fn open(app: &AppHandle, label: Option<String>, placement: Option<Placement>) ->
     // It is shown once it has its final size.
     config.visible = false;
     if let Some(Placement {
-        frame,
+        rect,
         zoomed,
         full_screen,
     }) = placement
     {
-        (config.x, config.y) = (Some(frame.x), Some(frame.y));
-        (config.width, config.height) = (frame.width, frame.height);
+        (config.x, config.y) = (Some(rect.x), Some(rect.y));
+        (config.width, config.height) = (rect.width, rect.height);
         config.fullscreen = full_screen;
         // On macOS this would zoom the window only after it is shown.
         config.maximized = zoomed && cfg!(not(target_os = "macos"));
@@ -199,7 +204,7 @@ fn desktop(app: &AppHandle) -> Option<Desktop> {
             .map(Screen::from)
             .or(screens.first().copied())?,
         screens,
-        minimum: (
+        minimum: LogicalSize::new(
             config.min_width.unwrap_or_default(),
             config.min_height.unwrap_or_default(),
         ),
@@ -223,17 +228,22 @@ pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
 
 /// Stores what has not been stored yet, before the app exits.
 pub(crate) fn on_exit(app: &AppHandle) {
-    read_placements(app);
-    app.state::<WindowManager>().store(app);
+    read_and_store(app);
 }
 
-/// Stores the remembered placement whenever the windows have settled after a change.
-fn store_changes(app: &AppHandle, changes: &Receiver<()>) {
+/// Runs `settled` after every burst of changes, once `quiet` has passed without another one.
+/// Returns when nothing can report changes any more.
+fn after_changes(changes: &Receiver<()>, quiet: Duration, mut settled: impl FnMut()) {
     while changes.recv().is_ok() {
-        while changes.recv_timeout(SETTLED).is_ok() {}
-        read_placements(app);
-        app.state::<WindowManager>().store(app);
+        while changes.recv_timeout(quiet).is_ok() {}
+        settled();
     }
+}
+
+fn read_and_store(app: &AppHandle) {
+    read_placements(app);
+    app.state::<WindowManager>()
+        .store(|placement| metadata::record_window_placement(app, placement));
 }
 
 fn read_placements(app: &AppHandle) {
@@ -248,18 +258,14 @@ fn read_placements(app: &AppHandle) {
 
 /// How the window is arranged now, or nothing while it is minimized.
 fn read_placement(window: &WebviewWindow) -> tauri::Result<Option<Placement>> {
-    let scale_factor = window.scale_factor()?;
-    let position = window.outer_position()?.to_logical(scale_factor);
-    let size = window.inner_size()?.to_logical(scale_factor);
-    // The frame is read first: if the window is zoomed or enters full screen meanwhile, the
-    // frame from before does not count.
+    // The rect is read first: if the window is zoomed or enters full screen meanwhile, the
+    // rect from before does not count.
     let placement = Placement {
-        frame: Frame {
-            x: position.x,
-            y: position.y,
-            width: size.width,
-            height: size.height,
-        },
+        rect: Rect::from_pixels(
+            window.outer_position()?,
+            window.inner_size()?,
+            window.scale_factor()?,
+        ),
         zoomed: window.is_maximized()?,
         full_screen: window.is_fullscreen()?,
     };
@@ -276,15 +282,15 @@ mod macos {
     /// Shows a window for the first time, at once with its final size and position.
     pub(super) fn show(window: WebviewWindow, placement: Placement) -> tauri::Result<()> {
         let Placement {
-            frame,
+            rect,
             zoomed,
             full_screen,
         } = placement;
         if full_screen {
             // It was built as large as the screen and enters full screen when the event loop goes
-            // on. The frame it has then is the one it gets back afterwards.
-            window.set_size(LogicalSize::new(frame.width, frame.height))?;
-            window.set_position(LogicalPosition::new(frame.x, frame.y))?;
+            // on. The rect it has then is the one it gets back afterwards.
+            window.set_size(LogicalSize::new(rect.width, rect.height))?;
+            window.set_position(LogicalPosition::new(rect.x, rect.y))?;
         }
         if zoomed {
             // SAFETY: Tauri returns the `NSWindow` of a window that exists. Only the window the app
@@ -305,7 +311,7 @@ mod macos {
         window.show()?;
         if !zoomed {
             // Showing a window for the first time moves it if it is partly off the screen.
-            window.set_position(LogicalPosition::new(frame.x, frame.y))?;
+            window.set_position(LogicalPosition::new(rect.x, rect.y))?;
         }
         Ok(())
     }
@@ -314,19 +320,64 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::window_placement::Frame;
+    use std::time::Instant;
 
     fn normal(x: f64) -> Placement {
-        Placement {
-            frame: Frame {
-                x,
-                y: 50.0,
-                width: 900.0,
-                height: 700.0,
-            },
-            zoomed: false,
-            full_screen: false,
+        Placement::normal(Rect {
+            x,
+            y: 50.0,
+            width: 900.0,
+            height: 700.0,
+        })
+    }
+
+    #[test]
+    fn a_burst_of_changes_settles_once_after_a_quiet_time() {
+        const QUIET: Duration = Duration::from_millis(200);
+        let (changes, received) = mpsc::channel();
+        let (settled, settlings) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            after_changes(&received, QUIET, || settled.send(Instant::now()).unwrap());
+        });
+
+        let mut last = Instant::now();
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(10));
+            last = Instant::now();
+            changes.send(()).unwrap();
         }
+        assert!(settlings.recv().unwrap() - last >= QUIET);
+        // Later changes count again.
+        changes.send(()).unwrap();
+        settlings.recv().unwrap();
+
+        drop(changes);
+        worker.join().unwrap();
+        assert!(settlings.recv().is_err());
+    }
+
+    #[test]
+    fn stores_only_a_new_placement_and_tries_again_after_a_failure() {
+        let manager = WindowManager::new(mpsc::channel().0);
+        let mut written = Vec::new();
+        // No window has had focus yet.
+        manager.store(|placement| {
+            written.push(placement);
+            Ok(())
+        });
+        assert_eq!(written, []);
+
+        manager.placements().update("main", normal(1.0));
+        manager.placements().focus("main");
+        manager.store(|_| Err(AppError::from_code(ErrorCode::DatabaseFailed)));
+        for x in [1.0, 1.0, 2.0] {
+            manager.placements().update("main", normal(x));
+            manager.store(|placement| {
+                written.push(placement);
+                Ok(())
+            });
+        }
+        assert_eq!(written, [normal(1.0), normal(2.0)]);
     }
 
     #[test]

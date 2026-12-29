@@ -1,7 +1,7 @@
 use crate::blocking;
 use crate::error::{AppError, ErrorCode};
 use crate::frame;
-use crate::window_placement::{Frame, Placement};
+use crate::window_placement::{Placement, Rect};
 use crate::workspace::WorkspaceManager;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -511,7 +511,7 @@ fn read_window_placement(connection: &Connection) -> Result<Option<Placement>, A
             [],
             |row| {
                 Ok(Placement {
-                    frame: Frame {
+                    rect: Rect {
                         x: row.get(0)?,
                         y: row.get(1)?,
                         width: row.get(2)?,
@@ -532,7 +532,7 @@ pub fn record_window_placement(app: &AppHandle, placement: Placement) -> Result<
 
 fn write_window_placement(connection: &Connection, placement: Placement) -> Result<(), AppError> {
     let Placement {
-        frame,
+        rect,
         zoomed,
         full_screen,
     } = placement;
@@ -551,10 +551,10 @@ fn write_window_placement(connection: &Connection, placement: Placement) -> Resu
                full_screen = excluded.full_screen,
                updated_at = excluded.updated_at",
             params![
-                frame.x,
-                frame.y,
-                frame.width,
-                frame.height,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
                 zoomed,
                 full_screen,
                 now()
@@ -1413,7 +1413,7 @@ mod tests {
         let connection = open_database(&path, &GLOBAL_SCHEMA).unwrap();
         assert_eq!(read_window_placement(&connection).unwrap(), None);
         let placement = Placement {
-            frame: Frame {
+            rect: Rect {
                 x: -1200.5,
                 y: 40.0,
                 width: 900.0,
