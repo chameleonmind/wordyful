@@ -3,9 +3,9 @@ import type { EditorView } from '@milkdown/kit/prose/view'
 
 // The look of the caret (WRITE-013), in pixels of body text. `_editor.scss` has its color, glide and
 // blink.
-const WIDTH = 2.5
-const RAISED_BY = 2
-const TALLER_BY = 2
+const WIDTH = 3.5
+const RAISED_BY = -3
+const TALLER_BY = 10
 /** Space above the tallest and below the lowest letter, in em. */
 const OVERSHOOT = 0.05
 

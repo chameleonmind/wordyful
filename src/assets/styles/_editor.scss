@@ -1,5 +1,5 @@
 .writing-stage {
-  --editor-font-size: 1.16rem;
+  --editor-font-size: 1.65rem;
   // `editor-line-box.py` has the same number.
   --editor-line-height: 1.72;
   // With typewriter mode off, the last line has only the bottom padding below it (WRITE-012, and
@@ -37,7 +37,8 @@
 .editor-root {
   --code-ink: oklch(0.9 0.012 140);
 
-  width: min(100%, 72ch);
+  /* width: min(100%, 72ch); */
+  width: min(100%, 940px);
   min-height: 70vh;
   margin: 0 auto;
 }
@@ -96,8 +97,8 @@
 
 .drawn-caret > div {
   height: 100%;
-  border-radius: 1px;
-  background: var(--primary);
+  border-radius: 4px;
+  background: var(--caret-color);
   animation: caret-blink 1.1s linear 0.5s infinite;
 }
 
@@ -247,7 +248,8 @@
 }
 
 .unsupported-diagnostics {
-  width: min(100%, 72ch);
+  /* width: min(100%, 72ch); */
+  width: min(100%, 970px);
   margin: 2.5rem auto 0;
   border-radius: 10px;
   padding: 1rem 1.1rem;
@@ -284,7 +286,7 @@
 
 @media (max-width: 700px) {
   .writing-stage {
-    --editor-font-size: 1.08rem;
+    --editor-font-size: 1.5rem;
 
     padding: 5rem 1rem max(12vh, var(--three-lines));
   }
