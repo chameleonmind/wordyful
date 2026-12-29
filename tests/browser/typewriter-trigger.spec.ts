@@ -52,7 +52,7 @@ test('caret placement and selection never trigger typewriter centering', async (
   await page.waitForTimeout(120)
   expect(await adjustmentCount(stage)).toBe(afterNavigation)
   expect(await stage.evaluate((element) => element.scrollTop)).toBe(scrollBeforeDelete)
-  await expect(stage).toHaveAttribute('data-typewriter-status', 'suspended')
+  await expect(stage).toHaveAttribute('data-typewriter-status', 'free')
   await expect(editor).toBeFocused()
 })
 
@@ -62,7 +62,7 @@ test('typing new text resumes and triggers typewriter centering', async ({ page 
   await stage.evaluate((element) => {
     element.scrollTop = Math.max(0, element.scrollTop - 180)
   })
-  await expect(stage).toHaveAttribute('data-typewriter-status', 'suspended')
+  await expect(stage).toHaveAttribute('data-typewriter-status', 'free')
   const beforeTyping = await adjustmentCount(stage)
 
   await page.keyboard.insertText('x')

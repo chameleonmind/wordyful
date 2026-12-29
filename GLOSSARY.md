@@ -49,8 +49,24 @@ _Avoid_: Modified, unsaved
 A way of writing in which the line being typed stays at a fixed height in the window. Only typing moves the text; clicking, moving the caret, selecting, undoing and scrolling leave it where it is.
 _Avoid_: Focus mode (dimming the surrounding text, which Wordyful does not do), typewriter scrolling
 
+**Holding the line**:
+What typewriter mode does once text is typed or the mode is turned on: it keeps the line with the caret at its height, also while the window is resized. It lets go of the line when the writer clicks, moves the caret or scrolls, until text is typed again.
+_Avoid_: Centering, locking, suspended
+
 ### Window
 
 **Title bar**:
 The strip at the top of a window that holds the window's own buttons, the file and settings buttons, the document name and the save status.
 _Avoid_: Strip, top bar, toolbar, header
+
+**Zoomed**:
+The state of a window enlarged to fill the screen beside the menu bar and the Dock, for example by double-clicking the title bar.
+_Avoid_: Maximized
+
+**Full screen**:
+The state of a window that has a screen to itself, without the menu bar and the Dock.
+_Avoid_: Maximized, focus mode
+
+**Window placement**:
+The size and position of a window, and whether it is zoomed or in full screen. The size and position are those it has when it is neither.
+_Avoid_: Window state, geometry, bounds

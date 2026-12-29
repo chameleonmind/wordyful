@@ -105,10 +105,17 @@ export class TypewriterController {
   private viewport?: HTMLElement
   private enabled = false
   private restoring = true
-  private suspended = false
+  /**
+   * What the mode does with the line that has the caret. A `held` line keeps its place when the text
+   * wraps differently. It is `away` after a change that is not typing, such as a paste or an undo,
+   * took the caret elsewhere: the text then stays where it is, until typing or another change
+   * brings the two together. `free` is before anything was typed, and after the writer let go.
+   */
+  private line: 'held' | 'away' | 'free' = 'free'
   private composing = false
   private pendingTextInsertion = false
   private positionRequested = false
+  private textChanged = false
   private scrollTopBeforeDeletion?: number
   private paddingDirty = true
   private topPadding = 0
@@ -119,8 +126,8 @@ export class TypewriterController {
   private adjustmentCount = 0
   private resizeObserver?: ResizeObserver
 
-  private readonly onWheel = () => this.suspendForManualScroll()
-  private readonly onTouchMove = () => this.suspendForManualScroll()
+  private readonly onWheel = () => this.letGoOfLine()
+  private readonly onTouchMove = () => this.letGoOfLine()
   private readonly onScroll = () => {
     if (!this.enabled || this.restoring) return
     if (
@@ -129,15 +136,14 @@ export class TypewriterController {
       this.verificationFrame !== undefined
     )
       return
-    this.suspendForManualScroll()
+    this.letGoOfLine()
   }
   private readonly onViewportPointerDown = (event: PointerEvent) => {
     const viewport = this.viewport
     if (!viewport || this.view?.dom.contains(event.target as Node)) return
     const rect = viewport.getBoundingClientRect()
     const scrollbarWidth = viewport.offsetWidth - viewport.clientWidth
-    if (scrollbarWidth > 0 && event.clientX >= rect.right - scrollbarWidth)
-      this.suspendForManualScroll()
+    if (scrollbarWidth > 0 && event.clientX >= rect.right - scrollbarWidth) this.letGoOfLine()
   }
   private readonly onFontLayout = () => this.invalidateLayout()
 
@@ -149,7 +155,7 @@ export class TypewriterController {
   setEnabled(enabled: boolean): void {
     if (this.enabled === enabled) return
     this.enabled = enabled
-    this.suspended = false
+    this.line = 'free'
     this.cancelFrames()
     const viewport = this.viewport
     if (!viewport) return
@@ -180,7 +186,7 @@ export class TypewriterController {
   setRestoring(restoring: boolean): void {
     this.restoring = restoring
     if (restoring) {
-      this.suspended = false
+      this.line = 'free'
       this.composing = false
       this.pendingTextInsertion = false
       this.cancelFrames()
@@ -237,7 +243,7 @@ export class TypewriterController {
     this.clearPresentation()
     this.view = undefined
     this.viewport = undefined
-    this.suspended = false
+    this.line = 'free'
     this.composing = false
     this.pendingTextInsertion = false
   }
@@ -252,16 +258,19 @@ export class TypewriterController {
     if (documentChanged) {
       this.paddingDirty = true
       const shouldPosition = this.pendingTextInsertion && !this.composing
-      if (!this.composing) this.pendingTextInsertion = false
-      if (shouldPosition) {
-        this.suspended = false
+      if (!this.composing) {
+        this.pendingTextInsertion = false
+        // During a composition the line may be elsewhere only because nothing is repositioned then.
+        this.textChanged = true
       }
+      // It would follow the caret, also when this change must not move the text.
+      this.cancelVerification()
       this.schedule(shouldPosition)
       return
     }
 
     if (!selectionChanged) return
-    this.suspendForManualScroll()
+    this.letGoOfLine()
   }
 
   /** Runs before ProseMirror scrolls a selection into view. It still does so afterwards. */
@@ -298,7 +307,6 @@ export class TypewriterController {
       if (this.view !== view) return
       const shouldPosition = this.pendingTextInsertion
       this.pendingTextInsertion = false
-      if (shouldPosition) this.suspended = false
       this.paddingDirty = true
       this.schedule(shouldPosition)
     }, 0)
@@ -306,7 +314,7 @@ export class TypewriterController {
 
   onPointerStart(): void {
     this.pendingTextInsertion = false
-    this.suspendForManualScroll()
+    this.letGoOfLine()
   }
 
   onKeyDown(event: KeyboardEvent): void {
@@ -330,7 +338,7 @@ export class TypewriterController {
     )
       return
     this.pendingTextInsertion = false
-    this.suspendForManualScroll()
+    this.letGoOfLine()
   }
 
   private clearPendingInsertionAfterEvent(): void {
@@ -373,8 +381,13 @@ export class TypewriterController {
       this.frame = undefined
       const positionRequested = this.positionRequested
       this.positionRequested = false
+      const textChanged = this.textChanged
+      this.textChanged = false
       if (this.paddingDirty) this.recalculatePadding()
       if (positionRequested) this.positionCaret()
+      else if (textChanged) this.checkLine()
+      // The focus can be in a drawer or a popover while the window is resized.
+      else if (this.line === 'held') this.positionCaret(false)
     })
   }
 
@@ -421,13 +434,23 @@ export class TypewriterController {
     }
   }
 
+  /** After a change that did not move the text, notes whether the line with the caret is in place. */
+  private checkLine(): void {
+    if (this.line === 'free') return
+    const measurement = this.measureCaret()
+    const isInPlace =
+      measurement && isWithinTypewriterTolerance(measurement.caretTop - measurement.targetY)
+    this.line = isInPlace ? 'held' : 'away'
+  }
+
   private positionCaret(focusRequired = true): void {
     if (!this.isEligible(focusRequired)) return
     const measurement = this.measureCaret()
     if (!measurement) return
+    this.line = 'held'
     const delta = measurement.caretTop - measurement.targetY
     this.recordMeasurement(measurement.caretTop, measurement.targetY, delta)
-    if (this.suspended || isWithinTypewriterTolerance(delta)) return
+    if (isWithinTypewriterTolerance(delta)) return
 
     this.applyScrollDelta(delta)
     this.verificationFrame = requestAnimationFrame(() => {
@@ -458,7 +481,6 @@ export class TypewriterController {
     return Boolean(
       this.enabled &&
       !this.restoring &&
-      !this.suspended &&
       !this.composing &&
       view &&
       viewport &&
@@ -520,26 +542,31 @@ export class TypewriterController {
     viewport.dataset.typewriterCaretY = caretTop.toFixed(2)
     viewport.dataset.typewriterTargetY = targetY.toFixed(2)
     viewport.dataset.typewriterError = Math.abs(delta).toFixed(2)
-    viewport.dataset.typewriterStatus = this.suspended ? 'suspended' : 'positioned'
+    viewport.dataset.typewriterStatus = 'positioned'
   }
 
-  private suspendForManualScroll(): void {
+  private letGoOfLine(): void {
     if (!this.enabled) return
-    this.suspended = true
+    this.line = 'free'
     this.cancelPositionFrames()
-    if (this.viewport) this.viewport.dataset.typewriterStatus = 'suspended'
+    if (this.viewport) this.viewport.dataset.typewriterStatus = 'free'
   }
 
   private cancelPositionFrames(): void {
     if (this.frame !== undefined) cancelAnimationFrame(this.frame)
-    if (this.verificationFrame !== undefined) cancelAnimationFrame(this.verificationFrame)
     this.frame = undefined
-    this.verificationFrame = undefined
     this.positionRequested = false
+    this.cancelVerification()
+  }
+
+  private cancelVerification(): void {
+    if (this.verificationFrame !== undefined) cancelAnimationFrame(this.verificationFrame)
+    this.verificationFrame = undefined
   }
 
   private cancelFrames(): void {
     this.cancelPositionFrames()
+    this.textChanged = false
   }
 
   private applyActivePresentation(): void {
