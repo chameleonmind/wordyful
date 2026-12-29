@@ -36,6 +36,7 @@ function stubEditor(): EditorPort {
     getSelection: () => selection,
     execute: () => ({ applied: false }),
     onChange: () => () => {},
+    onTyping: () => () => {},
     onSelectionChange: () => () => {},
     onLinkRequest: () => () => {},
     cancelLinkRequest: () => {},
@@ -49,6 +50,9 @@ function stubWindow(): WindowAdapter {
     openWorkspaceWindow: async () => {},
     setTitle: async () => {},
     close: async () => {},
+    startDragging: async () => {},
+    onControlsInTitleBar: () => () => {},
+    setControlsVisible: async () => {},
     onBlur: () => () => {},
     requestClose: () => () => {},
   }
@@ -160,7 +164,7 @@ function launch({
   })
   const metadata = new InMemoryMetadataRepository({
     workspaceId: filesystem.descriptor.id,
-    state: { lastDocumentPath, typewriterEnabled: true },
+    state: { lastDocumentPath, typewriterEnabled: true, titleBarFadeEnabled: true },
     recent,
   })
   return { ...launchOn({ filesystem, metadata }, autoOpen), filesystem, metadata }
@@ -698,7 +702,11 @@ describe('WorkspaceController typewriter mode', () => {
     'keeps a change made during %s',
     async (step) => {
       const metadata = new InMemoryMetadataRepository()
-      metadata.getWorkspaceState = async () => ({ lastDocumentPath: null, typewriterEnabled: true })
+      metadata.getWorkspaceState = async () => ({
+        lastDocumentPath: null,
+        typewriterEnabled: true,
+        titleBarFadeEnabled: true,
+      })
       const run = metadata[step].bind(metadata) as () => Promise<never>
       let finish = () => {}
       metadata[step] = async () => {
@@ -740,6 +748,91 @@ describe('WorkspaceController typewriter mode', () => {
     await controller.setTypewriterMode(false)
     expect(calls).toEqual([])
     expect(controller.current.typewriterEnabled).toBe(true)
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController failed saves', () => {
+  it('keeps saying so while the writer types on, until a save succeeds', async () => {
+    const { controller, filesystem, input } = await openWithInput()
+    const write = filesystem.atomicWrite.bind(filesystem)
+    filesystem.atomicWrite = () => Promise.reject(new Error('disk is full'))
+    input.edit()
+    input.blur()
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('failed'))
+    expect(controller.current.saveFailed).toBe(true)
+
+    input.edit()
+    expect(controller.current.saveState).not.toBe('failed')
+    expect(controller.current.saveFailed).toBe(true)
+
+    filesystem.atomicWrite = write
+    input.blur()
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'))
+    expect(controller.current.saveFailed).toBe(false)
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController fading title bar', () => {
+  it('is on by default, and a change is kept for the next time the workspace opens', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    const { controller } = await openWorkspace({ metadata })
+    expect(controller.current.titleBarFadeEnabled).toBe(true)
+
+    const stored = controller.setTitleBarFade(false)
+    expect(controller.current.titleBarFadeEnabled).toBe(false)
+    await stored
+    controller.dispose()
+
+    const { controller: reopened } = await openWorkspace({ metadata })
+    expect(reopened.current).toMatchObject({ titleBarFadeEnabled: false, typewriterEnabled: true })
+    reopened.dispose()
+  })
+
+  it('counts as unstored until it is stored itself, whatever happens to typewriter mode', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    const { controller } = await openWorkspace({ metadata })
+    const store = metadata.setWorkspaceState.bind(metadata)
+    metadata.setWorkspaceState = () => Promise.reject(new Error('disk is full'))
+    await controller.setTitleBarFade(false)
+    expect(controller.current).toMatchObject({ titleBarFadeEnabled: false, metadataDegraded: true })
+
+    metadata.setWorkspaceState = store
+    await controller.setTypewriterMode(false)
+    expect(controller.current).toMatchObject({ titleBarFadeEnabled: false, metadataDegraded: true })
+    await controller.setTitleBarFade(false)
+    expect(controller.current.metadataDegraded).toBe(false)
+    controller.dispose()
+  })
+
+  it('keeps a change made while the settings are read, and takes the other one as stored', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    let finish = () => {}
+    metadata.getWorkspaceState = async () => {
+      await new Promise<void>((resolve) => (finish = resolve))
+      return { lastDocumentPath: null, typewriterEnabled: false, titleBarFadeEnabled: true }
+    }
+    const controller = new WorkspaceController({
+      filesystem: new InMemoryWorkspaceFilesystem({ documents: {} }),
+      metadata,
+      window: stubWindow(),
+      scheduler: new InMemoryScheduler(),
+      editor: stubEditor(),
+      getScrollTop: () => 0,
+      setScrollTop: () => {},
+    })
+    const opened = controller.openWorkspace()
+    await settle()
+
+    await controller.setTitleBarFade(false)
+    finish()
+    await opened
+
+    expect(controller.current).toMatchObject({
+      titleBarFadeEnabled: false,
+      typewriterEnabled: false,
+    })
     controller.dispose()
   })
 })

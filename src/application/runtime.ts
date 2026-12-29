@@ -6,6 +6,7 @@ import { TauriMetadataRepository } from '../adapters/tauri/metadata'
 import { TauriWindowAdapter } from '../adapters/tauri/window'
 import { TauriWorkspaceFilesystem } from '../adapters/tauri/workspace'
 import { sampleFixtures } from '../adapters/in-memory/fixtures'
+import { defaultWorkspaceSettings } from '../domain/contracts'
 
 import type {
   MetadataRepository,
@@ -56,7 +57,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
       workspaceId: 'memory-workspace',
       state: {
         lastDocumentPath: 'Drafts/A portable chapter.md',
-        typewriterEnabled: true,
+        ...defaultWorkspaceSettings,
       },
       recent: [
         {

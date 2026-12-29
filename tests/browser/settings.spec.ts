@@ -71,47 +71,9 @@ test('a writer turns typewriter mode off from the keyboard and goes on writing',
   await expect(editorOf(page)).toBeFocused()
 })
 
-test('the settings button shows only in the corner, on focus, or while the drawer is open', async ({
-  page,
-}) => {
-  await page.goto('/')
-  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
-  const button = settingsButton(page)
-  await page.mouse.move(600, 400)
-  await expect(button).toHaveCSS('opacity', '0')
-  const browse = (await browseButton(page).boundingBox())!
-
-  // The very corner, the navigator button, and the place of the button itself.
-  const place = (await button.boundingBox())!
-  expect(place.x).toBeGreaterThanOrEqual(browse.x + browse.width)
-  expect(place.x - (browse.x + browse.width)).toBeLessThan(16)
-  for (const [x, y] of [
-    [1, 1],
-    [browse.x + 20, browse.y + 10],
-    [place.x + place.width / 2, place.y + place.height / 2],
-  ] as const) {
-    await page.mouse.move(x, y)
-    await expect(button).toHaveCSS('opacity', '1')
-    expect(await browseButton(page).boundingBox()).toEqual(browse)
-    await page.mouse.move(600, 400)
-    await expect(button).toHaveCSS('opacity', '0')
-  }
-
-  await browseButton(page).focus()
-  await page.keyboard.press('Tab')
-  await expect(button).toBeFocused()
-  await expect(button).toHaveCSS('opacity', '1')
-
-  await page.keyboard.press('Enter')
-  await expect(drawer(page)).toBeVisible()
-  await expect(typewriterSwitch(page)).toBeFocused()
-  await expect(button).toHaveCSS('opacity', '1')
-})
-
 test('the drawer closes like the navigator, and only one of them is open', async ({ page }) => {
   await page.goto('/')
   await editorOf(page).click()
-  await browseButton(page).hover()
   await settingsButton(page).click()
   await expect(drawer(page)).toBeVisible()
   const width = (await drawer(page).boundingBox())!.width
@@ -147,7 +109,6 @@ test('the settings are there for a read-only document', async ({ page }) => {
   // Without a text to return to, focus goes to the button.
   await page.keyboard.press('Escape')
   await expect(settingsButton(page)).toBeFocused()
-  await expect(settingsButton(page)).toHaveCSS('opacity', '1')
 })
 
 test('the settings are there in an empty workspace, but not on the welcome screen', async ({

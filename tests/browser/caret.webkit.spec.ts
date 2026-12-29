@@ -33,7 +33,7 @@ async function openToCompare(page: Page, html: string): Promise<Locator> {
   await page.addStyleTag({
     content: `.ProseMirror { caret-color: #f00 !important }
       .drawn-caret { opacity: 0 !important }
-      .corner-controls { visibility: hidden }`,
+      .title-bar, .save-status { visibility: hidden }`,
   })
   return editor
 }

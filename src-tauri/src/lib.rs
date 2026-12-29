@@ -4,6 +4,7 @@ pub mod filesystem_safety;
 mod frame;
 pub mod metadata;
 mod quit;
+mod window_controls;
 pub mod workspace;
 
 use error::{AppError, ErrorCode};
@@ -95,6 +96,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             metadata::forget_recent_workspace,
             quit::register_quit_handler,
             quit::answer_quit,
+            window_controls::set_window_controls_visible,
         ])
 }
 

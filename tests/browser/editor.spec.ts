@@ -1,6 +1,8 @@
 import { expect, test } from '@playwright/test'
 
 async function openDocument(page: import('@playwright/test').Page, name: string) {
+  // Typing hid the title bar with this button. The pointer brings it back on its way there.
+  await page.mouse.move(600, 60, { steps: 2 })
   await page.getByRole('button', { name: 'Browse files' }).click()
   const parent = new Map([
     ['Imported document.md', 'Research'],
@@ -209,7 +211,7 @@ test('text the editor cannot serialize is reported and blocks switching', async 
   await expect(panel).toContainText('could not turn this document into Markdown')
 
   await openDocument(page, 'Project notes.md')
-  await expect(page.locator('.navigator-trigger')).toContainText('A portable chapter.md')
+  await expect(page.locator('.title-bar-name')).toHaveText('A portable chapter.md')
   await expect(editor).toContainText('LATEST_WORDS')
   await page.keyboard.press('Escape')
 
@@ -253,7 +255,7 @@ test('navigator creates, renames, and moves a document with keyboard-reachable c
   await page.getByRole('button', { name: 'New document' }).click()
   await page.getByLabel('New document').fill('Fresh scene')
   await page.getByRole('button', { name: 'Create' }).click()
-  await expect(page.getByRole('button', { name: 'Browse files' })).toContainText('Fresh scene.md')
+  await expect(page.locator('.title-bar-name')).toHaveText('Fresh scene.md')
   await page.getByRole('button', { name: 'Browse files' }).click()
   await page.getByRole('treeitem', { name: 'Fresh scene.md' }).click()
   await expect(page.locator('.ProseMirror')).toBeVisible()

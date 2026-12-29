@@ -15,6 +15,11 @@
   --warning-soft: oklch(0.94 0.035 38);
   --focus: oklch(0.48 0.13 140);
   --caret-color: oklch(0.606 0.016 231.378);
+  --title-bar-bg: var(--bg);
+
+  --title-bar-height: 44px;
+  // How far the macOS buttons reach into the page from the left, where they are drawn over it.
+  --window-controls-width: 0px;
 }
 
 html,

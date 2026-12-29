@@ -1,23 +1,13 @@
 import { expect, test } from '@playwright/test'
 
+import { serveWith } from './support'
+
 import type { Page } from '@playwright/test'
 
 const editorOf = (page: Page) => page.locator('.ProseMirror')
 const welcome = (page: Page) => page.getByRole('heading', { name: 'Your words, in your folder.' })
 const ready = (page: Page) => page.getByRole('heading', { name: 'This workspace is ready.' })
 const unavailable = (page: Page) => page.getByRole('alert')
-
-/** Changes the source of a module before the page loads it. */
-async function serveWith(page: Page, path: string, change: (source: string) => string) {
-  // The dev server adds a query to a module that changed while it runs.
-  await page.route(new RegExp(`${path.replace(/\./g, '\\.')}(\\?|$)`), async (route) => {
-    const response = await route.fetch()
-    const source = await response.text()
-    const body = change(source)
-    expect(body, `${path} was not changed`).not.toBe(source)
-    await route.fulfill({ response, body })
-  })
-}
 
 /** Replaces the body of a method of the in-memory filesystem, up to its first line. */
 const filesystemMethod = (page: Page, signature: RegExp, statement: string) =>

@@ -20,9 +20,9 @@ use tauri::{
 
 /// What a database holds, and how one from an older version catches up.
 struct Schema {
-    /// Creates the tables of the current version that do not exist yet.
+    /// Creates the tables that do not exist yet, without the columns that `upgrades` add.
     tables: &'static str,
-    /// Changes existing data for each version after the first, in order.
+    /// What each version after the first changes, in order. They run on a new database too.
     upgrades: &'static [&'static str],
 }
 
@@ -39,6 +39,8 @@ const WORKSPACE_SCHEMA: Schema = Schema {
     upgrades: &[
         // Version 1 stored typewriter mode as off before there was a way to choose it.
         "UPDATE workspace_state SET typewriter_enabled = 1",
+        "ALTER TABLE workspace_state ADD COLUMN title_bar_fade_enabled
+           INTEGER NOT NULL DEFAULT 1 CHECK (title_bar_fade_enabled IN (0, 1))",
     ],
 };
 
@@ -99,6 +101,7 @@ CREATE TABLE IF NOT EXISTS recent_workspaces (
 pub struct WorkspaceStateDto {
     pub last_document_path: Option<String>,
     pub typewriter_enabled: bool,
+    pub title_bar_fade_enabled: bool,
 }
 
 impl Default for WorkspaceStateDto {
@@ -106,6 +109,7 @@ impl Default for WorkspaceStateDto {
         Self {
             last_document_path: None,
             typewriter_enabled: true,
+            title_bar_fade_enabled: true,
         }
     }
 }
@@ -118,6 +122,7 @@ pub struct WorkspaceStatePatchDto {
     #[serde(deserialize_with = "present")]
     pub last_document_path: Option<Option<String>>,
     pub typewriter_enabled: Option<bool>,
+    pub title_bar_fade_enabled: Option<bool>,
 }
 
 /// Wraps a field that is in the input, so that `null` is told apart from an absent field.
@@ -729,12 +734,14 @@ fn open_global(app: &AppHandle) -> Result<Connection, AppError> {
 fn read_workspace_state(connection: &Connection) -> Result<WorkspaceStateDto, AppError> {
     connection
         .query_row(
-            "SELECT last_document_path, typewriter_enabled FROM workspace_state WHERE singleton = 1",
+            "SELECT last_document_path, typewriter_enabled, title_bar_fade_enabled
+             FROM workspace_state WHERE singleton = 1",
             [],
             |row| {
                 Ok(WorkspaceStateDto {
                     last_document_path: row.get(0)?,
                     typewriter_enabled: row.get::<_, i64>(1)? != 0,
+                    title_bar_fade_enabled: row.get::<_, i64>(2)? != 0,
                 })
             },
         )
@@ -753,16 +760,20 @@ fn patch_workspace_state(
 ) -> Result<(), AppError> {
     connection
         .execute(
-            "INSERT INTO workspace_state(singleton, last_document_path, typewriter_enabled, created_at, updated_at)
-             VALUES(1, ?2, COALESCE(?3, 1), ?4, ?4)
+            "INSERT INTO workspace_state(
+               singleton, last_document_path, typewriter_enabled, title_bar_fade_enabled,
+               created_at, updated_at
+             ) VALUES(1, ?2, COALESCE(?3, 1), COALESCE(?4, 1), ?5, ?5)
              ON CONFLICT(singleton) DO UPDATE SET
                last_document_path = CASE WHEN ?1 THEN ?2 ELSE last_document_path END,
                typewriter_enabled = COALESCE(?3, typewriter_enabled),
+               title_bar_fade_enabled = COALESCE(?4, title_bar_fade_enabled),
                updated_at = excluded.updated_at",
             params![
                 patch.last_document_path.is_some(),
                 patch.last_document_path.as_ref().and_then(Option::as_ref),
                 patch.typewriter_enabled,
+                patch.title_bar_fade_enabled,
                 now(),
             ],
         )
@@ -1154,6 +1165,12 @@ mod tests {
         (state.last_document_path, state.typewriter_enabled)
     }
 
+    fn title_bar_fades(connection: &Connection) -> bool {
+        read_workspace_state(connection)
+            .unwrap()
+            .title_bar_fade_enabled
+    }
+
     #[test]
     fn a_workspace_state_patch_changes_only_the_fields_it_has() {
         let root = tempfile::tempdir().unwrap();
@@ -1175,21 +1192,27 @@ mod tests {
         assert_eq!(workspace_state(&connection), (None, false));
         apply(serde_json::json!({ "typewriterEnabled": true }));
         assert_eq!(workspace_state(&connection), (None, true));
+        assert!(title_bar_fades(&connection));
+        apply(serde_json::json!({ "titleBarFadeEnabled": false }));
+        apply(serde_json::json!({ "typewriterEnabled": true }));
+        assert_eq!(workspace_state(&connection), (None, true));
+        assert!(!title_bar_fades(&connection));
     }
 
-    /// Creates the workspace database as version 1 did, and runs `rows` in it.
-    fn create_version_1(root: &Path, rows: &str) {
+    /// Creates the workspace database as an earlier version did, and runs `rows` in it.
+    fn create_version(version: i64, root: &Path, rows: &str) {
+        let typewriter_default = i64::from(version > 1);
         let metadata_directory = root.join(".wordyful");
         fs::create_dir(&metadata_directory).unwrap();
         Connection::open(metadata_directory.join("workspace.db"))
             .unwrap()
             .execute_batch(&format!(
                 "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-                 INSERT INTO schema_migrations(version, applied_at) VALUES(1, 'then');
+                 INSERT INTO schema_migrations(version, applied_at) VALUES({version}, 'then');
                  CREATE TABLE workspace_state(
                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                    last_document_path TEXT,
-                   typewriter_enabled INTEGER NOT NULL DEFAULT 0 CHECK (typewriter_enabled IN (0, 1)),
+                   typewriter_enabled INTEGER NOT NULL DEFAULT {typewriter_default} CHECK (typewriter_enabled IN (0, 1)),
                    created_at TEXT NOT NULL,
                    updated_at TEXT NOT NULL
                  );
@@ -1201,7 +1224,8 @@ mod tests {
     #[test]
     fn version_1_typewriter_values_are_reset_once() {
         let root = tempfile::tempdir().unwrap();
-        create_version_1(
+        create_version(
+            1,
             root.path(),
             "INSERT INTO workspace_state VALUES(1, 'Draft.md', 0, 'then', 'then');",
         );
@@ -1226,7 +1250,7 @@ mod tests {
     #[test]
     fn a_version_1_database_without_state_gets_typewriter_mode_on() {
         let root = tempfile::tempdir().unwrap();
-        create_version_1(root.path(), "");
+        create_version(1, root.path(), "");
         let connection = open_workspace(root.path()).unwrap();
         // The table keeps the column default of version 1, which is off.
         let opened = patch(serde_json::json!({ "lastDocumentPath": "Draft.md" }));
@@ -1235,6 +1259,44 @@ mod tests {
             workspace_state(&connection),
             (Some("Draft.md".into()), true)
         );
+    }
+
+    #[test]
+    fn older_databases_get_the_fading_title_bar_and_keep_their_state() {
+        for version in [1, 2] {
+            let root = tempfile::tempdir().unwrap();
+            create_version(
+                version,
+                root.path(),
+                "INSERT INTO workspace_state VALUES(1, 'Draft.md', 0, 'then', 'then');",
+            );
+
+            let connection = open_workspace(root.path()).unwrap();
+            assert!(title_bar_fades(&connection), "version {version}");
+            // Only the values of version 1 were not chosen by anyone.
+            assert_eq!(
+                workspace_state(&connection),
+                (Some("Draft.md".into()), version == 1)
+            );
+
+            let off = patch(serde_json::json!({ "titleBarFadeEnabled": false }));
+            patch_workspace_state(&connection, &off).unwrap();
+            drop(connection);
+            let connection = open_workspace(root.path()).unwrap();
+            assert!(!title_bar_fades(&connection), "version {version}");
+        }
+    }
+
+    #[test]
+    fn older_databases_without_state_get_the_fading_title_bar() {
+        for version in [1, 2] {
+            let root = tempfile::tempdir().unwrap();
+            create_version(version, root.path(), "");
+            let connection = open_workspace(root.path()).unwrap();
+            let opened = patch(serde_json::json!({ "lastDocumentPath": "Draft.md" }));
+            patch_workspace_state(&connection, &opened).unwrap();
+            assert!(title_bar_fades(&connection), "version {version}");
+        }
     }
 
     #[test]
@@ -1540,7 +1602,8 @@ mod tests {
             .execute_batch(
                 "INSERT INTO recovery_drafts(path, base_hash, markdown_bytes, created_at, updated_at)
                  VALUES('Draft.md', 'base', x'00', 'then', 'then');
-                 DELETE FROM schema_migrations;",
+                 ALTER TABLE workspace_state DROP COLUMN title_bar_fade_enabled;
+                 UPDATE schema_migrations SET version = 2;",
             )
             .unwrap();
         // An older database must be written to migrate, which a read-only file refuses as a

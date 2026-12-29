@@ -9,6 +9,15 @@ export class BrowserWindowAdapter implements WindowAdapter {
 
   async close(): Promise<void> {}
 
+  async startDragging(): Promise<void> {}
+
+  onControlsInTitleBar(handler: (inTitleBar: boolean) => void): () => void {
+    handler(false)
+    return () => {}
+  }
+
+  async setControlsVisible(): Promise<void> {}
+
   onBlur(handler: () => void): () => void {
     window.addEventListener('blur', handler)
     return () => window.removeEventListener('blur', handler)

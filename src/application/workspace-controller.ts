@@ -23,10 +23,11 @@ import type {
   WorkspaceDescriptor,
   WorkspaceEvent,
   WorkspaceFilesystem,
+  WorkspaceSettings,
   WorkspaceState,
 } from '../domain/contracts'
 import type { MarkdownDiagnostic, PreparedDocument } from '../domain/markdown'
-import { normalizeAppError } from '../domain/contracts'
+import { defaultWorkspaceSettings, normalizeAppError } from '../domain/contracts'
 
 export type ApplicationScreen =
   | 'welcome'
@@ -39,7 +40,9 @@ export type ApplicationScreen =
   | 'document-conflicted'
   | 'fatal-workspace-error'
 
-export interface ApplicationState {
+const settingNames = Object.keys(defaultWorkspaceSettings) as (keyof WorkspaceSettings)[]
+
+export interface ApplicationState extends WorkspaceSettings {
   screen: ApplicationScreen
   workspace?: WorkspaceDescriptor
   entries: TreeEntry[]
@@ -50,8 +53,6 @@ export interface ApplicationState {
   diagnostics: MarkdownDiagnostic[]
   saveState: SaveState
   metadataDegraded: boolean
-  /** A workspace setting: the line being typed stays at a fixed height in the window. */
-  typewriterEnabled: boolean
   /** The folder watch could not start: changes made outside Wordyful need a manual refresh. */
   liveUpdatesUnavailable: boolean
   error?: AppError
@@ -59,6 +60,11 @@ export interface ApplicationState {
   openFailure?: string
   recoveryDraft?: RecoveryDraft
   closeBlocked: boolean
+  /**
+   * The latest attempt to save failed, so the text is only in this window. Unlike `saveState`, this
+   * does not change while the writer goes on typing, only once a save succeeds.
+   */
+  saveFailed: boolean
   conflictDialogOpen: boolean
   externalReloaded: boolean
 }
@@ -104,9 +110,10 @@ export class WorkspaceController {
     diagnostics: [],
     saveState: 'clean',
     metadataDegraded: false,
-    typewriterEnabled: true,
+    ...defaultWorkspaceSettings,
     liveUpdatesUnavailable: false,
     closeBlocked: false,
+    saveFailed: false,
     conflictDialogOpen: false,
     externalReloaded: false,
   }
@@ -127,9 +134,12 @@ export class WorkspaceController {
   private scansRequested = 0
   private scanApplied = 0
   private mutationInProgress = false
-  /** Settles once the latest change to typewriter mode was stored, or could not be. */
-  private typewriterChange: Promise<void> = Promise.resolve()
-  private typewriterUnstored = false
+  /** Each settles once the latest change to the setting was stored, or could not be. */
+  private readonly settingChanges: Record<keyof WorkspaceSettings, Promise<void>> = {
+    typewriterEnabled: Promise.resolve(),
+    titleBarFadeEnabled: Promise.resolve(),
+  }
+  private readonly unstoredSettings = new Set<keyof WorkspaceSettings>()
 
   constructor(options: ControllerOptions) {
     this.filesystem = options.filesystem
@@ -149,7 +159,10 @@ export class WorkspaceController {
       onStateChange: (persistence) => {
         this.patch({
           saveState: persistence.saveState,
-          metadataDegraded: persistence.metadataDegraded || this.typewriterUnstored,
+          saveFailed:
+            persistence.saveState === 'failed' ||
+            (persistence.saveState !== 'clean' && this.state.saveFailed),
+          metadataDegraded: persistence.metadataDegraded || this.unstoredSettings.size > 0,
           error: persistence.error,
           screen:
             persistence.saveState === 'conflicted'
@@ -243,27 +256,12 @@ export class WorkspaceController {
     await this.loadWorkspace(workspace)
   }
 
-  /**
-   * Turns typewriter mode on or off for the open workspace, now and when it is next opened. If
-   * the change cannot be stored, it lasts until the window closes and metadata shows as degraded.
-   */
   async setTypewriterMode(enabled: boolean): Promise<void> {
-    const workspace = this.state.workspace
-    if (!workspace) return
-    this.applyTypewriterMode(enabled)
-    // Changes are stored one after another, so that the last one made is the one that stays.
-    this.typewriterChange = this.typewriterChange.then(async () => {
-      try {
-        await this.metadata.setWorkspaceState(workspace.id, { typewriterEnabled: enabled })
-        if (!this.typewriterUnstored) return
-        this.typewriterUnstored = false
-        this.patch({ metadataDegraded: this.coordinator.snapshot.metadataDegraded })
-      } catch {
-        this.typewriterUnstored = true
-        this.patch({ metadataDegraded: true })
-      }
-    })
-    await this.typewriterChange
+    await this.changeSetting('typewriterEnabled', enabled)
+  }
+
+  async setTitleBarFade(enabled: boolean): Promise<void> {
+    await this.changeSetting('titleBarFadeEnabled', enabled)
   }
 
   /**
@@ -551,22 +549,24 @@ export class WorkspaceController {
   private async restoreWorkspaceState(
     workspace: WorkspaceDescriptor,
   ): Promise<RelativePath | null> {
-    const lastChange = this.typewriterChange
-    this.patch({ metadataDegraded: this.typewriterUnstored })
+    const lastChanges = { ...this.settingChanges }
+    this.patch({ metadataDegraded: this.unstoredSettings.size > 0 })
     try {
       await this.metadata.migrate(workspace.id)
     } catch {
       this.patch({ metadataDegraded: true })
     }
-    let stored: WorkspaceState = { lastDocumentPath: null, typewriterEnabled: true }
+    let stored: WorkspaceState = { lastDocumentPath: null, ...defaultWorkspaceSettings }
     try {
       stored = await this.metadata.getWorkspaceState(workspace.id)
     } catch {
       this.patch({ metadataDegraded: true })
     }
-    // A change made in the meantime, or never stored, is newer than what was read.
-    if (this.typewriterChange === lastChange && !this.typewriterUnstored)
-      this.applyTypewriterMode(stored.typewriterEnabled)
+    for (const setting of settingNames) {
+      // A change made in the meantime, or never stored, is newer than what was read.
+      if (this.settingChanges[setting] !== lastChanges[setting]) continue
+      if (!this.unstoredSettings.has(setting)) this.applySetting(setting, stored[setting])
+    }
     return stored.lastDocumentPath
   }
 
@@ -796,9 +796,31 @@ export class WorkspaceController {
     }
   }
 
-  private applyTypewriterMode(enabled: boolean): void {
-    this.editor.setTypewriterMode(enabled)
-    this.patch({ typewriterEnabled: enabled })
+  /**
+   * Changes a setting of the open workspace, now and for when it is next opened. If the change
+   * cannot be stored, it lasts until the window closes and metadata shows as degraded.
+   */
+  private async changeSetting(setting: keyof WorkspaceSettings, enabled: boolean): Promise<void> {
+    const workspace = this.state.workspace
+    if (!workspace) return
+    this.applySetting(setting, enabled)
+    // Changes are stored one after another, so that the last one made is the one that stays.
+    this.settingChanges[setting] = this.settingChanges[setting].then(async () => {
+      try {
+        await this.metadata.setWorkspaceState(workspace.id, { [setting]: enabled })
+        if (!this.unstoredSettings.delete(setting) || this.unstoredSettings.size > 0) return
+        this.patch({ metadataDegraded: this.coordinator.snapshot.metadataDegraded })
+      } catch {
+        this.unstoredSettings.add(setting)
+        this.patch({ metadataDegraded: true })
+      }
+    })
+    await this.settingChanges[setting]
+  }
+
+  private applySetting(setting: keyof WorkspaceSettings, enabled: boolean): void {
+    if (setting === 'typewriterEnabled') this.editor.setTypewriterMode(enabled)
+    this.patch({ [setting]: enabled })
   }
 
   private watchWorkspace(workspace: WorkspaceDescriptor): void {

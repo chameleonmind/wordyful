@@ -24,6 +24,7 @@ import { getMarkdown } from '@milkdown/kit/utils'
 import { TextSelection as ProseTextSelection } from '@milkdown/kit/prose/state'
 
 import { DrawnCaret } from './caret'
+import { createCoveredTopPlugin } from './covered-top'
 import { createLinkHighlightPlugin, createLinkKeymap, highlightLink, linkTarget } from './link'
 import {
   createCaretPlugin,
@@ -40,6 +41,7 @@ import {
   supportedSchemaPlugins,
 } from './plugins'
 import { TypewriterController } from './typewriter'
+import { createTypingPlugin } from './typing'
 
 import type { EditorState } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
@@ -163,6 +165,7 @@ export class MilkdownEditorAdapter implements EditorPort {
   private readonly typewriter = new TypewriterController()
   private readonly caret = new DrawnCaret()
   private readonly changeListeners = new Set<(event: { revision: number }) => void>()
+  private readonly typingListeners = new Set<() => void>()
   private readonly selectionListeners = new Set<(selection: SelectionSnapshot) => void>()
   private readonly linkListeners = new Set<(request: LinkRequest | null) => void>()
 
@@ -299,6 +302,11 @@ export class MilkdownEditorAdapter implements EditorPort {
     return () => this.changeListeners.delete(listener)
   }
 
+  onTyping(listener: () => void): Unsubscribe {
+    this.typingListeners.add(listener)
+    return () => this.typingListeners.delete(listener)
+  }
+
   onSelectionChange(listener: (selection: SelectionSnapshot) => void): Unsubscribe {
     this.selectionListeners.add(listener)
     return () => this.selectionListeners.delete(listener)
@@ -332,6 +340,7 @@ export class MilkdownEditorAdapter implements EditorPort {
     await this.destroyEditor()
     this.root?.replaceChildren()
     this.changeListeners.clear()
+    this.typingListeners.clear()
     this.selectionListeners.clear()
     this.linkListeners.clear()
   }
@@ -387,6 +396,12 @@ export class MilkdownEditorAdapter implements EditorPort {
       .use(createSafePastePlugin())
       .use(createTypewriterPlugin(this.typewriter))
       .use(createCaretPlugin(this.caret))
+      .use(createCoveredTopPlugin(root.closest<HTMLElement>('[data-typewriter-scroll-viewport]')))
+      .use(
+        createTypingPlugin(() => {
+          if (!this.suppressEvents) this.typingListeners.forEach((listener) => listener())
+        }),
+      )
       .use(observer)
       .use(editingKeymap)
       .create()

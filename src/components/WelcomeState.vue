@@ -59,7 +59,7 @@ const emit = defineEmits<{
   display: grid;
   min-height: 100%;
   place-items: center;
-  padding: 2rem;
+  padding: calc(var(--title-bar-height) + 1rem) 2rem;
   background: var(--paper);
 }
 
