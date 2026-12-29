@@ -34,7 +34,9 @@ async function expectAligned(stage: Locator) {
   observedAlignmentErrors.push(Number(await stage.getAttribute('data-typewriter-error')))
 }
 
-test('typed text and line insertion align while navigation stays suspended', async ({ page }) => {
+test('typed text and line insertion align, and navigation lets go of the line', async ({
+  page,
+}) => {
   const { stage, paragraphs } = await openTypewriterDocument(page)
   await paragraphs.nth(14).click()
   await page.keyboard.insertText('x'.repeat(120))
@@ -43,7 +45,7 @@ test('typed text and line insertion align while navigation stays suspended', asy
   await page.keyboard.insertText('A newly created visual line.')
   await expectAligned(stage)
   await page.keyboard.press('ArrowDown')
-  await expect(stage).toHaveAttribute('data-typewriter-status', 'suspended')
+  await expect(stage).toHaveAttribute('data-typewriter-status', 'free')
   await page.keyboard.insertText('r')
   await expectAligned(stage)
 })
@@ -123,7 +125,7 @@ test('manual scrolling remains stable until new text is inserted', async ({ page
   await expectAligned(stage)
   await stage.hover()
   await page.mouse.wheel(0, 240)
-  await expect(stage).toHaveAttribute('data-typewriter-status', 'suspended')
+  await expect(stage).toHaveAttribute('data-typewriter-status', 'free')
   const position = await stage.evaluate((element) => element.scrollTop)
   await page.keyboard.press('ArrowDown')
   await page.waitForTimeout(100)
