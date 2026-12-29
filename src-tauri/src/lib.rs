@@ -5,10 +5,12 @@ mod frame;
 pub mod metadata;
 mod quit;
 mod window_controls;
+pub mod window_placement;
+mod windows;
 pub mod workspace;
 
 use error::{AppError, ErrorCode};
-use tauri::{webview::PageLoadEvent, AppHandle, Manager, WindowEvent};
+use tauri::{webview::PageLoadEvent, AppHandle, Manager, RunEvent, WindowEvent};
 
 /// Runs blocking filesystem or SQLite work on Tauri's blocking thread pool.
 ///
@@ -46,9 +48,11 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             quit::macos::intercept(app.handle());
+            windows::start(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| {
+            windows::on_window_event(window, event);
             let manager = window.state::<workspace::WorkspaceManager>();
             match event {
                 WindowEvent::Destroyed => release_window(window.app_handle(), window.label()),
@@ -67,6 +71,16 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             }
         })
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            // A plugin also hears of it in the benchmark, which does not go through `run`.
+            tauri::plugin::Builder::<tauri::Wry>::new("window-placement")
+                .on_event(|app, event| {
+                    if matches!(event, RunEvent::Exit) {
+                        windows::on_exit(app);
+                    }
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             workspace::choose_workspace,
             workspace::reopen_workspace,
@@ -97,6 +111,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             quit::register_quit_handler,
             quit::answer_quit,
             window_controls::set_window_controls_visible,
+            windows::open_workspace_window,
         ])
 }
 

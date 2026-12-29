@@ -37,7 +37,9 @@ unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Tauri has no hook for macOS asking whether the app may quit, and cannot fade the window's buttons.
+# Tauri has no hook for macOS asking whether the app may quit, and cannot fade the window's buttons
+# or zoom a window before it is shown.
+dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
