@@ -15,7 +15,7 @@ const warnings = (page: Page) => page.locator('.workspace-warnings')
 const settingsButton = (page: Page) =>
   page.getByRole('button', { name: 'Workspace settings', exact: true })
 const fadeSwitch = (page: Page) =>
-  page.getByRole('switch', { name: 'Fade the title bar while typing' })
+  page.getByRole('switch', { name: 'Hide the title bar while typing' })
 
 const expectHidden = async (page: Page) => {
   await expect(titleBar(page)).toHaveCSS('opacity', '0')

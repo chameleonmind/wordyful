@@ -70,7 +70,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown))
         <p id="typewriter-mode-description">Keeps the line you are typing at a fixed height.</p>
       </div>
       <div class="setting">
-        <label for="title-bar-fade">Fade the title bar while typing</label>
+        <label for="title-bar-fade">Hide the title bar while typing</label>
         <input
           id="title-bar-fade"
           type="checkbox"
