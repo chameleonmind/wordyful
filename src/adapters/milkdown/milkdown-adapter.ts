@@ -162,8 +162,8 @@ export class MilkdownEditorAdapter implements EditorPort {
   private suppressEvents = true
   /** The text of the open link request. */
   private linkRequest?: LinkTarget
-  private readonly typewriter = new TypewriterController()
   private readonly caret = new DrawnCaret()
+  private readonly typewriter = new TypewriterController(this.caret)
   private readonly changeListeners = new Set<(event: { revision: number }) => void>()
   private readonly typingListeners = new Set<() => void>()
   private readonly selectionListeners = new Set<(selection: SelectionSnapshot) => void>()

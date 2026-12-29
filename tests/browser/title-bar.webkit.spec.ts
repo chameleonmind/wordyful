@@ -15,7 +15,7 @@ const caretBox = (page: Page) =>
     const caret = document.querySelector<HTMLElement>('.drawn-caret')!
     const top =
       caret.parentElement!.getBoundingClientRect().top +
-      Number(caret.style.transform.match(/-?[\d.]+/g)![1])
+      Number(/-?[\d.]+/.exec(caret.style.transform)![0])
     return { top, bottom: top + parseFloat(caret.style.height) }
   })
 

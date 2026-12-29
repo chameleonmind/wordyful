@@ -312,8 +312,8 @@ export interface EditorPort {
   /** Takes a position from `getScrollTop`. */
   restoreScrollTop(value: number): void
   /**
-   * Turning the mode on moves the line with the caret into place at once. Turning it off leaves
-   * the visible text where it is, as far as the ends of the document allow.
+   * Turning the mode on takes the line with the caret to its place, without a keystroke. Turning it
+   * off leaves the visible text where it is, as far as the ends of the document allow.
    */
   setTypewriterMode(enabled: boolean): void
   getSelection(): SelectionSnapshot

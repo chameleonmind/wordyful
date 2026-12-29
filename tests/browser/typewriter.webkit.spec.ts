@@ -1,162 +1,31 @@
 import { expect, test } from '@playwright/test'
 
+import {
+  createDocument,
+  dragTo,
+  drawFrames,
+  expectNoJump,
+  openAnother,
+  openLongDocument,
+  paragraphsOf,
+  paste,
+  pressAndExpectNoJump,
+  recordLine,
+  scrollRange,
+  scrollTop,
+  settle,
+  stageOf,
+  turnModeOff,
+  typeInLongDocument,
+} from './typewriter-support'
+
 import type { Page } from '@playwright/test'
 
 // Runs in the engine of the desktop app, which drops the fraction of a scroll position.
 test.describe.configure({ mode: 'parallel' })
-
-const stageOf = (page: Page) => page.locator('[data-typewriter-scroll-viewport]')
-const paragraphsOf = (page: Page) => page.locator('.ProseMirror p')
-
-const drawFrames = (page: Page, count: number) =>
-  page.evaluate(async (frames) => {
-    for (let frame = 0; frame < frames; frame += 1)
-      await new Promise((resolve) => requestAnimationFrame(resolve))
-  }, count)
-
-/** Waits until layout, scrolling and the frames they schedule are done. */
-async function settle(page: Page) {
-  await page.evaluate(() => document.fonts.ready.then(() => undefined))
-  await drawFrames(page, 4)
-}
-
-async function createDocument(page: Page) {
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Fresh scene')
-  await page.getByRole('button', { name: 'Create' }).click()
-  await expect(page.locator('.title-bar-name')).toHaveText('Fresh scene.md')
-  await expect(page.locator('.ProseMirror')).toBeFocused()
-  await expect(page.locator('.ProseMirror')).toHaveText('')
-  await settle(page)
-}
-
-const scrollRange = (page: Page) =>
-  stageOf(page).evaluate((element) => element.scrollHeight - element.clientHeight)
-
-async function turnModeOff(page: Page) {
-  await page.keyboard.press('Meta+,')
-  await expect(page.getByRole('switch', { name: 'Typewriter mode' })).toBeFocused()
-  await page.keyboard.press('Space')
-  await page.keyboard.press('Escape')
-  await expect(page.locator('.ProseMirror')).toBeFocused()
-}
-
-async function openLongDocument(page: Page) {
-  await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
-  await expect(paragraphsOf(page)).toHaveCount(38)
-  await settle(page)
-}
-
-/** Types in the middle of a long document. The text above the line wraps with the window. */
-async function typeInLongDocument(page: Page) {
-  await page.setViewportSize({ width: 1200, height: 800 })
-  await openLongDocument(page)
-  await paragraphsOf(page).nth(20).click()
-  await settle(page)
-  await page.keyboard.type('x')
-  await settle(page)
-}
-
-const scrollTop = (page: Page) => stageOf(page).evaluate((element) => element.scrollTop)
-
-const paste = (page: Page, html: string) =>
-  page.locator('.ProseMirror').evaluate((element, data) => {
-    const clipboardData = new DataTransfer()
-    clipboardData.setData('text/html', data)
-    element.dispatchEvent(
-      new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }),
-    )
-  }, html)
-
-type Recorder = { errors: number[]; keys: number }
-
-/**
- * Notes in every drawn frame how far the line with the caret is from its place, 42% down the
- * window. It measures the text itself: what the app reports is from before it scrolled.
- */
-async function recordLine(page: Page) {
-  await page.evaluate(() => {
-    const recorder: Recorder = { errors: [], keys: 0 }
-    Reflect.set(globalThis, '__line', recorder)
-    const stage = document.querySelector('[data-typewriter-scroll-viewport]')!
-
-    const lineTop = () => {
-      const { focusNode, focusOffset } = getSelection()!
-      // The caret is in the text, or behind it in the block.
-      const inText = focusNode instanceof Text
-      const text = inText ? focusNode : focusNode!.childNodes[focusOffset - 1]
-      const end = inText ? focusOffset : (text?.textContent?.length ?? 0)
-      if (text instanceof Text && end > 0 && text.data[end - 1] !== '\n') {
-        const range = document.createRange()
-        range.setStart(text, end - 1)
-        range.setEnd(text, end)
-        return [...range.getClientRects()].at(-1)!.top
-      }
-      // A line without text has only the line break that ProseMirror puts in it.
-      const element = inText ? focusNode.parentElement! : (focusNode as Element)
-      const lineBreak = element.closest('p, pre')!.querySelector('.ProseMirror-trailingBreak')!
-      return lineBreak.getBoundingClientRect().top
-    }
-
-    window.addEventListener('keydown', () => (recorder.keys += 1), true)
-    // A message arrives after the frame is drawn, and after the callbacks of the app in it.
-    const drawn = new MessageChannel()
-    // After another key or a resize, the layout is one that no frame has shown yet.
-    const layout = () => `${recorder.keys} ${innerWidth} ${innerHeight}`
-    drawn.port1.onmessage = ({ data }) => {
-      if (data === layout()) {
-        const { top, height } = stage.getBoundingClientRect()
-        recorder.errors.push(lineTop() - (top + height * 0.42))
-      }
-      requestAnimationFrame(frame)
-    }
-    const frame = () => drawn.port2.postMessage(layout())
-    requestAnimationFrame(frame)
-  })
-}
-
-/** The largest distance from its place that the line has from the start of `action` on. */
-async function worstError(page: Page, action: () => Promise<void>): Promise<number> {
-  const errors = () =>
-    page.evaluate(() => (Reflect.get(globalThis, '__line') as Recorder).errors.splice(0))
-  await errors()
-  await action()
-  await page.waitForFunction(
-    () => (Reflect.get(globalThis, '__line') as Recorder).errors.length >= 3,
-  )
-  return (await errors()).reduce((worst, error) =>
-    Math.abs(error) > Math.abs(worst) ? error : worst,
-  )
-}
-
-async function expectNoJump(page: Page, moment: string, action: () => Promise<void>) {
-  const error = await worstError(page, action)
-  expect.soft(Math.abs(error), `${moment}: ${error.toFixed(2)} px off`).toBeLessThanOrEqual(2)
-}
-
-const pressAndExpectNoJump = (page: Page, key: string, moment: string) =>
-  expectNoJump(page, moment, () => page.keyboard.press(key))
-
-type Size = { width: number; height: number }
-
-/** Resizes the window in small steps, like someone who drags its corner. */
-async function dragTo(page: Page, { width, height }: Size) {
-  const from = page.viewportSize()!
-  const steps = Math.ceil(
-    Math.max(Math.abs(width - from.width), Math.abs(height - from.height)) / 20,
-  )
-  for (let step = 1; step <= steps; step += 1) {
-    await page.setViewportSize({
-      width: Math.round(from.width + ((width - from.width) * step) / steps),
-      height: Math.round(from.height + ((height - from.height) * step) / steps),
-    })
-    // Otherwise the next step comes before this one is drawn.
-    await drawFrames(page, 2)
-  }
-}
+// Without a glide, the line is in its place in every drawn frame. The glide has its own tests in
+// `typewriter-glide.webkit.spec.ts`.
+test.use({ contextOptions: { reducedMotion: 'reduce' } })
 
 const linesInLastParagraph = (page: Page) =>
   paragraphsOf(page)
@@ -317,14 +186,6 @@ test.describe('while the window is resized', () => {
     await settle(page)
     expect(await scrollTop(page)).toBe(pasted)
   })
-
-  const openAnother = async (page: Page, name: string) => {
-    // Typing hides the title bar until the pointer is near it.
-    await page.mouse.move(600, 10)
-    await page.getByRole('button', { name: 'Browse files' }).click()
-    await page.getByRole('treeitem', { name }).click()
-    await expect(page.locator('.title-bar-name')).toHaveText(name)
-  }
 
   for (const [moment, letGo] of [
     [

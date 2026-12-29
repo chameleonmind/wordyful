@@ -1,7 +1,7 @@
 import { Plugin, PluginKey } from '@milkdown/kit/prose/state'
 import { $prose } from '@milkdown/kit/utils'
 
-import { isTypedCharacter, isTypewriterInsertion } from './typewriter'
+import { isDeletionKey, isTypedCharacter, isTypewriterInsertion } from './typewriter'
 
 /** Whether an input event is about typing or deleting. Cutting and dragging text are neither. */
 function isTyping(inputType: string): boolean {
@@ -10,11 +10,8 @@ function isTyping(inputType: string): boolean {
 }
 
 /** Whether a key press deletes or breaks a line, so that ProseMirror may handle it itself. */
-function isTypingKey({ key, shiftKey, ctrlKey }: KeyboardEvent): boolean {
-  // Shift+Delete cuts on Windows. Where it deletes, the browser does it.
-  if (key === 'Delete') return !shiftKey
-  // On macOS, Control+H and Control+D are Backspace and Delete.
-  return key === 'Enter' || key === 'Backspace' || (ctrlKey && (key === 'h' || key === 'd'))
+function isTypingKey(event: KeyboardEvent): boolean {
+  return event.key === 'Enter' || isDeletionKey(event)
 }
 
 /** Calls `onTyping` when the writer types or deletes text, by whatever means. */

@@ -43,7 +43,9 @@ function drawnCaret(page: Page) {
   return page.evaluate(() => {
     const caret = document.querySelector<HTMLElement>('.drawn-caret')
     if (!caret || caret.style.display === 'none') return null
-    const [x, y] = caret.style.transform.match(/-?[\d.]+/g)!.map(Number) as [number, number]
+    const shift = (element: Element) =>
+      Number(/-?[\d.]+/.exec((element as HTMLElement).style.transform)![0])
+    const [x, y] = [shift(caret.firstElementChild!), shift(caret)]
     const host = caret.parentElement!.getBoundingClientRect()
     return {
       x: host.left + x + parseFloat(caret.style.width) / 2,
