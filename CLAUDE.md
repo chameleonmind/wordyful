@@ -50,7 +50,7 @@ Rust commands -> filesystem / SQLite / native platform
 - `src/application/` — workflow orchestration against the ports (e.g. `persistence-coordinator.ts` implements the 750ms debounced, conflict-aware, hash-verified autosave state machine; `workspace-controller.ts`, `runtime.ts`).
 - `src/adapters/tauri/` — real implementations backed by `@tauri-apps/*` IPC calls. **Only this layer (plus bootstrap) may import `@tauri-apps/*`.**
 - `src/adapters/in-memory/` — deterministic fakes of the same ports, used so application/domain logic and browser tests run without Tauri, a filesystem, or a real database.
-- `src/adapters/milkdown/` — the Milkdown implementation of `EditorPort` (`milkdown-adapter.ts`, `plugins.ts` for the schema/keymaps/safe paste, `link.ts`, `typewriter.ts`). Milkdown/ProseMirror objects must never leak past `EditorPort` into application or IPC code.
+- `src/adapters/milkdown/` — the Milkdown implementation of `EditorPort` (`milkdown-adapter.ts`, `plugins.ts` for the schema/keymaps/safe paste, `link.ts`, `typewriter.ts`, and `caret.ts`, which draws the caret in place of the system one). Milkdown/ProseMirror objects must never leak past `EditorPort` into application or IPC code.
 - `src/components/` — presentational Vue components (`WorkspaceNavigator`, `WorkspaceSettings`, dialogs, status); `App.vue` wires them to the `WorkspaceController`.
 - `src-tauri/src/` — Rust commands: `workspace.rs`, `metadata.rs` (SQLite), `filesystem_safety.rs`, `file_metadata.rs` (what a save carries over besides content), `error.rs` (`AppError` and the `ErrorCode` enum, tested against the TypeScript `AppErrorCode` union), `frame.rs`, `quit.rs` (has every window save before macOS quits the app), plus `lib.rs`/`main.rs`. Rust owns canonical path resolution, containment checks, atomic writes, SQLite, and trash/watcher integration — the frontend never constructs privileged absolute paths.
 
@@ -65,7 +65,7 @@ Key invariants (see `docs/04-system-architecture.md` for full requirement IDs li
 ## Testing model
 
 - `tests/*.spec.ts` (vitest, jsdom) exercise domain/application logic against in-memory adapters — no Tauri, no real filesystem. The two application specs run in the `node` environment, so a browser global in the workspace controller or the autosave coordinator fails them; timers and frames come from the `Scheduler` port.
-- `tests/browser/*.spec.ts` (Playwright) drive the actual Vite-served app in a browser; same application workflows but through the real editor/DOM. CI runs neither them nor the Rust checks: `.githooks/pre-push` does, on every `git push` from macOS, so don't push with `--no-verify`.
+- `tests/browser/*.spec.ts` (Playwright) drive the actual Vite-served app in a browser; same application workflows but through the real editor/DOM. They run in Chromium, except `*.webkit.spec.ts`, which run in WebKit, the desktop app's engine on macOS. CI runs neither them nor the Rust checks: `.githooks/pre-push` does, on every `git push` from macOS, so don't push with `--no-verify`.
 - `tests/fixtures/markdown/` contains supported vs. unsupported Markdown construct fixtures used to validate the editor's safe-editing subset (unsupported syntax must be detected, not silently mangled).
 - `src-tauri/tests/filesystem_safety.rs` covers Rust-side path containment/atomic-write guarantees directly.
 - `src-tauri/benches/save_path.rs` (`pnpm bench:desktop`) starts the real app and drives its page with `save_path.js`, which relies on the interface's class names and status texts. Neither CI nor the hook runs it.

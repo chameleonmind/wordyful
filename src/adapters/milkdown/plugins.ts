@@ -75,6 +75,7 @@ import type { Ctx } from '@milkdown/kit/ctx'
 import type { Node as ProseNode, Schema } from '@milkdown/kit/prose/model'
 import type { EditorView } from '@milkdown/kit/prose/view'
 import type { $Command } from '@milkdown/kit/utils'
+import type { DrawnCaret } from './caret'
 import type { TypewriterController } from './typewriter'
 
 const allowedHtmlTags = [
@@ -443,6 +444,50 @@ export function createTypewriterPlugin(controller: TypewriterController) {
           return {
             update: (updatedView, previousState) => controller.update(updatedView, previousState),
             destroy: () => controller.detach(),
+          }
+        },
+      }),
+  )
+}
+
+export function createCaretPlugin(caret: DrawnCaret) {
+  return $prose(
+    () =>
+      new Plugin({
+        key: new PluginKey('wordyful-caret'),
+        props: {
+          handleDOMEvents: {
+            keydown: (_view, event) => {
+              caret.onKeyDown(event)
+              return false
+            },
+            mousedown: (_view, event) => {
+              caret.onPointerDown(event)
+              return false
+            },
+            focus: () => {
+              caret.onFocusChange()
+              return false
+            },
+            blur: () => {
+              caret.onFocusChange()
+              return false
+            },
+            compositionstart: () => {
+              caret.onCompositionStart()
+              return false
+            },
+            compositionend: () => {
+              caret.onCompositionEnd()
+              return false
+            },
+          },
+        },
+        view: (view) => {
+          caret.attach(view)
+          return {
+            update: (updatedView, previousState) => caret.update(updatedView, previousState),
+            destroy: () => caret.detach(),
           }
         },
       }),

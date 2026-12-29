@@ -23,8 +23,10 @@ import {
 import { getMarkdown } from '@milkdown/kit/utils'
 import { TextSelection as ProseTextSelection } from '@milkdown/kit/prose/state'
 
+import { DrawnCaret } from './caret'
 import { createLinkHighlightPlugin, createLinkKeymap, highlightLink, linkTarget } from './link'
 import {
+  createCaretPlugin,
   createObserverPlugin,
   createSafeCodeBlockCommand,
   createSafePastePlugin,
@@ -159,6 +161,7 @@ export class MilkdownEditorAdapter implements EditorPort {
   /** The text of the open link request. */
   private linkRequest?: LinkTarget
   private readonly typewriter = new TypewriterController()
+  private readonly caret = new DrawnCaret()
   private readonly changeListeners = new Set<(event: { revision: number }) => void>()
   private readonly selectionListeners = new Set<(selection: SelectionSnapshot) => void>()
   private readonly linkListeners = new Set<(request: LinkRequest | null) => void>()
@@ -383,6 +386,7 @@ export class MilkdownEditorAdapter implements EditorPort {
       .use(createLinkHighlightPlugin())
       .use(createSafePastePlugin())
       .use(createTypewriterPlugin(this.typewriter))
+      .use(createCaretPlugin(this.caret))
       .use(observer)
       .use(editingKeymap)
       .create()
