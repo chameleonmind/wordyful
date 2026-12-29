@@ -48,3 +48,9 @@ _Avoid_: Modified, unsaved
 **Typewriter mode**:
 A way of writing in which the line being typed stays at a fixed height in the window. Only typing moves the text; clicking, moving the caret, selecting, undoing and scrolling leave it where it is.
 _Avoid_: Focus mode (dimming the surrounding text, which Wordyful does not do), typewriter scrolling
+
+### Window
+
+**Title bar**:
+The strip at the top of a window that holds the window's own buttons, the file and settings buttons, the document name and the save status.
+_Avoid_: Strip, top bar, toolbar, header
