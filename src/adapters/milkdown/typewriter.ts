@@ -59,8 +59,8 @@ export function calculateBoundaryPadding(input: {
 
 /**
  * The stored position of a document scrolled to where its text starts without the padding. It is
- * about the padding in a window of the default size, so positions from before the mode could be
- * turned off, which are plain scroll positions, still fit.
+ * about the padding in a window of 800 × 600, the size every window once opened with, so positions
+ * from before the mode could be turned off, which are plain scroll positions, still fit.
  */
 const STORED_TEXT_START = 154
 

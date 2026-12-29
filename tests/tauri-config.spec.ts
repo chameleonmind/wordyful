@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import capability from '../src-tauri/capabilities/default.json'
 import config from '../src-tauri/tauri.conf.json'
 
 const { csp, devCsp } = config.app.security
@@ -14,6 +15,18 @@ describe('Content Security Policy', () => {
   // The two policies are separate strings, so a change to one is easy to miss in the other.
   it('differs in development only by the dev server websocket', () => {
     expect(devCsp.replace(/ ws:\/\/(localhost|127\.0\.0\.1):\d+/g, '')).toBe(csp)
+  })
+})
+
+describe('capabilities', () => {
+  it('lets the page handle its own window and nothing else', () => {
+    expect(capability.permissions).toEqual([
+      'core:default',
+      'core:window:allow-set-title',
+      'core:window:allow-close',
+      'core:window:allow-destroy',
+      'core:window:allow-start-dragging',
+    ])
   })
 })
 

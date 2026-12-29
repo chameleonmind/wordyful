@@ -1,46 +1,26 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
-import { LogicalPosition } from '@tauri-apps/api/dpi'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
+
+import { normalizeAppError } from '../../domain/contracts'
 
 import type { UnlistenFn } from '@tauri-apps/api/event'
-import type { AppError, CloseDecision, WindowAdapter } from '../../domain/contracts'
+import type { CloseDecision, WindowAdapter } from '../../domain/contracts'
 
 /** Also stops a listener that is still being registered. */
 const stop = (listening: Promise<UnlistenFn>) => void listening.then((unlisten) => unlisten())
 
 export class TauriWindowAdapter implements WindowAdapter {
   private readonly window = getCurrentWindow()
-  /** False in a window that `openWorkspaceWindow` made. "main" is the one Tauri starts with. */
+  /** False in a window that `openWorkspaceWindow` made. "main" is the one the app starts with. */
   readonly openedAtLaunch = this.window.label === 'main'
   private allowClose = false
 
   async openWorkspaceWindow(): Promise<void> {
-    const label = `workspace-${crypto.randomUUID()}`
-    // The same as in `tauri.conf.json`, which has the first window.
-    const created = new WebviewWindow(label, {
-      url: '/',
-      title: 'Wordyful',
-      width: 800,
-      height: 600,
-      minWidth: 640,
-      minHeight: 480,
-      titleBarStyle: 'overlay',
-      hiddenTitle: true,
-      trafficLightPosition: new LogicalPosition(16, 24),
-    })
-    // The constructor returns before the window exists; only these events tell how it went.
-    await new Promise<void>((resolve, reject) => {
-      void created.once('tauri://created', () => resolve())
-      void created.once('tauri://error', ({ payload }) => {
-        const error: AppError = {
-          code: 'PLATFORM_UNAVAILABLE',
-          message: 'A new window could not be opened.',
-          detail: String(payload),
-        }
-        reject(error)
-      })
-    })
+    try {
+      await invoke('open_workspace_window')
+    } catch (error) {
+      throw normalizeAppError(error, 'PLATFORM_UNAVAILABLE')
+    }
   }
 
   async setTitle(title: string): Promise<void> {

@@ -20,12 +20,23 @@ use wordyful_lib::{
         conditional_atomic_replace, read_markdown, sha256, AtomicWriteRequest, NoFaults,
     },
     metadata,
+    window_placement::{Placement, Rect},
 };
 
 const WARM_UPS: usize = 1;
 const RUNS: usize = 20;
 const MIB: usize = 1024 * 1024;
 const APP_TIMEOUT: Duration = Duration::from_secs(300);
+const WINDOW: Placement = Placement {
+    rect: Rect {
+        x: 100.0,
+        y: 100.0,
+        width: 800.0,
+        height: 600.0,
+    },
+    zoomed: false,
+    full_screen: false,
+};
 
 /// What `save_path.js` sends once it is done.
 #[derive(Default, Deserialize)]
@@ -84,7 +95,7 @@ fn measure() -> Result<bool, Box<dyn Error>> {
     // The budgets are set in QUAL-008.
     let within_budgets = [
         row("App: open the document", |r| r.load_ms, Some(3_000.0)),
-        row("App: input to frame", |r| r.input_to_frame_ms, None),
+        row("App: input to rect", |r| r.input_to_frame_ms, None),
         row("App: input to paint", |r| r.input_to_paint_ms, Some(50.0)),
         row("App: save after the debounce", |r| r.save_ms, Some(1_000.0)),
         row("— serialize and hash", |r| r.serialize_ms, None),
@@ -174,6 +185,8 @@ fn measure_app() -> Result<Vec<Round>, Box<dyn Error>> {
     remove_folder(&app_data)?;
     // The app starts with the last used workspace, the first in the recent list.
     metadata::record_recent(app.handle(), &root, "Benchmark").map_err(|error| error.message)?;
+    // The same size on every screen, so that results stay comparable.
+    metadata::record_window_placement(app.handle(), WINDOW).map_err(|error| error.message)?;
 
     let report = Arc::new(Mutex::new(None));
     let (received, handle) = (Arc::clone(&report), app.handle().clone());

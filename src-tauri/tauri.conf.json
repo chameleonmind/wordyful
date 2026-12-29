@@ -12,9 +12,8 @@
   "app": {
     "windows": [
       {
+        "create": false,
         "title": "Wordyful - a distraction free writing app",
-        "width": 800,
-        "height": 600,
         "minWidth": 640,
         "minHeight": 480,
         "titleBarStyle": "Overlay",

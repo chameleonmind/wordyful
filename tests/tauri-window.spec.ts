@@ -2,7 +2,6 @@ import { emit } from '@tauri-apps/api/event'
 import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import config from '../src-tauri/tauri.conf.json'
 import { TauriWindowAdapter } from '../src/adapters/tauri/window'
 
 import type { Channel } from '@tauri-apps/api/core'
@@ -14,13 +13,12 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-// Only the IPC call is faked, so these run against the events Tauri's own API emits.
 describe('TauriWindowAdapter openWorkspaceWindow', () => {
-  it('resolves only once the window has been created', async () => {
+  it('resolves only once Rust has created the window', async () => {
     let finish = () => {}
     const create = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)))
     mockIPC((command) => {
-      if (command === 'plugin:webview|create_webview_window') return create()
+      if (command === 'open_workspace_window') return create()
       throw new Error(`Unexpected command ${command}`)
     })
     const opened = vi.fn()
@@ -35,31 +33,33 @@ describe('TauriWindowAdapter openWorkspaceWindow', () => {
     expect(opened).toHaveBeenCalledOnce()
   })
 
-  it('gives the window the same title bar as the first one', async () => {
-    let options: Record<string, unknown> = {}
-    mockIPC((_, args) => {
-      options = (args as { options: Record<string, unknown> }).options
-    })
-    await new TauriWindowAdapter().openWorkspaceWindow()
-
-    // The size, the title bar and the place of the macOS buttons. The title changes at once.
-    const { title, titleBarStyle, ...first } = config.app.windows[0]!
-    expect(options).toMatchObject(first)
-    expect(options.titleBarStyle).toBe(titleBarStyle.toLowerCase())
-    expect(titleBarStyle).toBe('Overlay')
-    expect(title).toBeTruthy()
-  })
-
-  it('rejects with an AppError when the window cannot be created', async () => {
-    const reason = 'webview.create_webview_window not allowed'
-    // Tauri rejects a refused command with a plain string.
+  it.each([
+    {
+      from: 'the AppError of the command',
+      reason: {
+        code: 'PLATFORM_UNAVAILABLE',
+        message: 'A new window could not be opened.',
+        detail: 'failed to create window',
+      },
+      expected: {
+        code: 'PLATFORM_UNAVAILABLE',
+        message: 'A new window could not be opened.',
+        detail: 'failed to create window',
+      },
+    },
+    {
+      // Tauri rejects a refused command with a plain string.
+      from: 'an AppError for a refused command',
+      reason: 'Command open_workspace_window not found',
+      expected: {
+        code: 'PLATFORM_UNAVAILABLE',
+        message: 'The operation could not be completed.',
+        detail: 'Command open_workspace_window not found',
+      },
+    },
+  ])('rejects with $from', async ({ reason, expected }) => {
     mockIPC(() => Promise.reject(reason))
-
-    await expect(new TauriWindowAdapter().openWorkspaceWindow()).rejects.toEqual({
-      code: 'PLATFORM_UNAVAILABLE',
-      message: 'A new window could not be opened.',
-      detail: reason,
-    })
+    await expect(new TauriWindowAdapter().openWorkspaceWindow()).rejects.toEqual(expected)
   })
 })
 
@@ -117,15 +117,10 @@ describe('TauriWindowAdapter window controls', () => {
 })
 
 describe('TauriWindowAdapter openedAtLaunch', () => {
-  it('is true only for the window the app starts with', async () => {
+  it('is true only for the window the app starts with', () => {
     expect(new TauriWindowAdapter().openedAtLaunch).toBe(true)
-
-    let label = ''
-    mockIPC((_, args) => {
-      label = (args as { options: { label: string } }).options.label
-    })
-    await new TauriWindowAdapter().openWorkspaceWindow()
-    mockWindows(label)
+    // Rust gives every other window a label like this one.
+    mockWindows('workspace-6e1c1f0e-3f3d-4b8c-9d58-0f4f2b1f7a55')
     expect(new TauriWindowAdapter().openedAtLaunch).toBe(false)
   })
 })

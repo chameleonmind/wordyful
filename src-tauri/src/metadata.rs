@@ -1,6 +1,7 @@
 use crate::blocking;
 use crate::error::{AppError, ErrorCode};
 use crate::frame;
+use crate::window_placement::{Placement, Rect};
 use crate::workspace::WorkspaceManager;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -83,6 +84,8 @@ CREATE TABLE IF NOT EXISTS recovery_drafts (
 );
 "#;
 
+/// New tables belong here and not in `upgrades`: every open creates the missing ones. A new version
+/// would make older builds refuse the database, and lose the recent workspaces.
 const GLOBAL_TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version       INTEGER PRIMARY KEY,
@@ -93,6 +96,16 @@ CREATE TABLE IF NOT EXISTS recent_workspaces (
   bookmark       BLOB,
   display_name   TEXT NOT NULL,
   last_opened_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS window_placement (
+  singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
+  x           REAL NOT NULL,
+  y           REAL NOT NULL,
+  width       REAL NOT NULL,
+  height      REAL NOT NULL,
+  zoomed      INTEGER NOT NULL CHECK (zoomed IN (0, 1)),
+  full_screen INTEGER NOT NULL CHECK (full_screen IN (0, 1)),
+  updated_at  TEXT NOT NULL
 );
 "#;
 
@@ -481,6 +494,71 @@ fn update_last_use(connection: &Connection, root: &Path, used_at: &str) -> Resul
             "UPDATE recent_workspaces SET last_opened_at = ?2
              WHERE canonical_path = ?1 AND last_opened_at < ?2",
             params![root.to_string_lossy(), used_at],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+/// The placement the next start of the app opens its window with.
+pub(crate) fn window_placement(app: &AppHandle) -> Result<Option<Placement>, AppError> {
+    read_window_placement(&open_global(app)?)
+}
+
+fn read_window_placement(connection: &Connection) -> Result<Option<Placement>, AppError> {
+    connection
+        .query_row(
+            "SELECT x, y, width, height, zoomed, full_screen FROM window_placement",
+            [],
+            |row| {
+                Ok(Placement {
+                    rect: Rect {
+                        x: row.get(0)?,
+                        y: row.get(1)?,
+                        width: row.get(2)?,
+                        height: row.get(3)?,
+                    },
+                    zoomed: row.get(4)?,
+                    full_screen: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(database_error)
+}
+
+pub fn record_window_placement(app: &AppHandle, placement: Placement) -> Result<(), AppError> {
+    write_window_placement(&open_global(app)?, placement)
+}
+
+fn write_window_placement(connection: &Connection, placement: Placement) -> Result<(), AppError> {
+    let Placement {
+        rect,
+        zoomed,
+        full_screen,
+    } = placement;
+    connection
+        .execute(
+            "INSERT INTO window_placement(
+               singleton, x, y, width, height, zoomed, full_screen, updated_at
+             )
+             VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(singleton) DO UPDATE SET
+               x = excluded.x,
+               y = excluded.y,
+               width = excluded.width,
+               height = excluded.height,
+               zoomed = excluded.zoomed,
+               full_screen = excluded.full_screen,
+               updated_at = excluded.updated_at",
+            params![
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                zoomed,
+                full_screen,
+                now()
+            ],
         )
         .map(|_| ())
         .map_err(database_error)
@@ -1309,6 +1387,64 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn an_existing_global_database_gets_the_window_placement_and_keeps_the_rest() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.db");
+        // As version 1 created it, before window placements were stored.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                   version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
+                 );
+                 CREATE TABLE recent_workspaces (
+                   canonical_path TEXT PRIMARY KEY, bookmark BLOB,
+                   display_name TEXT NOT NULL, last_opened_at TEXT NOT NULL
+                 );
+                 INSERT INTO schema_migrations VALUES(1, '2026-01-01T00:00:00Z');
+                 INSERT INTO recent_workspaces
+                   VALUES('/writing/novel', NULL, 'novel', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+
+        let connection = open_database(&path, &GLOBAL_SCHEMA).unwrap();
+        assert_eq!(read_window_placement(&connection).unwrap(), None);
+        let placement = Placement {
+            rect: Rect {
+                x: -1200.5,
+                y: 40.0,
+                width: 900.0,
+                height: 700.0,
+            },
+            zoomed: true,
+            full_screen: false,
+        };
+        write_window_placement(&connection, placement).unwrap();
+        assert_eq!(read_window_placement(&connection).unwrap(), Some(placement));
+
+        // There is only one, and the last one counts.
+        let moved = Placement {
+            zoomed: false,
+            full_screen: true,
+            ..placement
+        };
+        write_window_placement(&connection, moved).unwrap();
+        assert_eq!(read_window_placement(&connection).unwrap(), Some(moved));
+
+        let recent = read_recent(&connection).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].canonical_path, "/writing/novel");
+        let versions: (i64, i64) = connection
+            .query_row(
+                "SELECT COUNT(*), MAX(version) FROM schema_migrations",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(versions, (1, 1));
     }
 
     #[test]
