@@ -20,13 +20,16 @@ import {
 } from './typewriter-support'
 
 import type { Page } from '@playwright/test'
+import type { Frame } from './typewriter-support'
 
 // How the text moves to its place in typewriter mode, in the engine of the desktop app. Where it
 // comes to rest is tested in `typewriter.webkit.spec.ts`, without a glide.
 test.describe.configure({ mode: 'parallel' })
-test.use({ viewport: { width: 800, height: 568 } })
 
-type Frames = Awaited<ReturnType<typeof framesOf>>
+const windowHeight = 568
+/** How far down the window the line being typed belongs. */
+const placeOfLine = windowHeight * 0.42
+test.use({ viewport: { width: 800, height: windowHeight } })
 
 /** What was drawn while `keys` were pressed, and until the text was still. */
 const framesAfter = (page: Page, ...keys: string[]) =>
@@ -36,7 +39,7 @@ const framesAfter = (page: Page, ...keys: string[]) =>
   })
 
 /** The text went `down` or up in several steps, and the line ended up in its place. */
-function expectGlide(frames: Frames, direction: 'up' | 'down', moment: string) {
+function expectGlide(frames: Frame[], direction: 'up' | 'down', moment: string) {
   const steps = frames.slice(1).map(({ scrollTop }, index) => scrollTop - frames[index]!.scrollTop)
   const moves = steps.filter((step) => step !== 0)
   expect.soft(moves.length, `${moment}: frames in which the text moved`).toBeGreaterThan(3)
@@ -46,14 +49,14 @@ function expectGlide(frames: Frames, direction: 'up' | 'down', moment: string) {
 }
 
 /** The drawn caret did not move up or down in the window. */
-function expectCaretStill(frames: Frames, moment: string) {
+function expectCaretStill(frames: Frame[], moment: string) {
   const heights = frames.map(({ caret }) => caret!)
   const spread = Math.max(...heights) - Math.min(...heights)
   expect.soft(spread, `${moment}: how far the caret moved`).toBeLessThanOrEqual(2)
 }
 
 /** The drawn caret stayed next to its line. */
-function expectCaretInLine(frames: Frames, moment: string) {
+function expectCaretInLine(frames: Frame[], moment: string) {
   const distances = frames.map(({ caret, error }) => caret! - error)
   const spread = Math.max(...distances) - Math.min(...distances)
   expect.soft(spread, `${moment}: how far the caret moved in its line`).toBeLessThanOrEqual(2)
@@ -75,16 +78,18 @@ for (const key of ['Enter', 'Shift+Enter'])
     expectCaretStill(frames, key)
   })
 
-/** Opens the long document, scrolled so that a paragraph is at a height in the window. */
-async function placeParagraph(page: Page, index: number, height: number) {
+/** Clicks a paragraph of the long document, scrolled so that it is at a height in the window. */
+async function clickParagraphAt(page: Page, height: number) {
   await openLongDocument(page)
-  const paragraph = paragraphsOf(page).nth(index)
+  const paragraph = paragraphsOf(page).nth(20)
   await paragraph.evaluate((element, top) => {
     const stage = element.closest('[data-typewriter-scroll-viewport]')!
     stage.scrollTop += element.getBoundingClientRect().top - top
   }, height)
   await settle(page)
-  return paragraph
+  // In its first line.
+  await paragraph.click({ position: { x: 60, y: 10 } })
+  await settle(page)
 }
 
 for (const [place, height, direction] of [
@@ -94,9 +99,7 @@ for (const [place, height, direction] of [
   test(`typing in a line ${place} its place glides it there together with the caret`, async ({
     page,
   }) => {
-    const paragraph = await placeParagraph(page, 20, height)
-    await paragraph.click({ position: { x: 60, y: 10 } })
-    await settle(page)
+    await clickParagraphAt(page, height)
     await recordLine(page)
 
     const frames = await framesAfter(page, 'x')
@@ -105,9 +108,7 @@ for (const [place, height, direction] of [
   })
 
 test('typing in a line out of view shows it at once and glides the rest', async ({ page }) => {
-  const paragraph = await placeParagraph(page, 20, 200)
-  await paragraph.click({ position: { x: 60, y: 10 } })
-  await settle(page)
+  await clickParagraphAt(page, 200)
   await recordLine(page)
   for (const [direction, distance] of [
     ['up', -2000],
@@ -120,8 +121,8 @@ test('typing in a line out of view shows it at once and glides the rest', async 
     const frames = await framesAfter(page, 'x')
     const typed = frames.slice(frames.findIndex((frame) => frame.scrollTop !== before))
     // The line is somewhere between the title bar and the bottom of the window.
-    expect.soft(typed[0]!.error).toBeGreaterThan(-568 * 0.42 + 40)
-    expect.soft(typed[0]!.error).toBeLessThan(568 * 0.58 - 40)
+    expect.soft(typed[0]!.error).toBeGreaterThan(-placeOfLine + 40)
+    expect.soft(typed[0]!.error).toBeLessThan(windowHeight - placeOfLine - 40)
     expectGlide(typed, direction, 'typing')
     expectCaretInLine(typed, 'typing')
   }
@@ -185,7 +186,7 @@ test('holding Enter neither queues up glides nor moves the caret', async ({ page
   const frames = await framesOf(page, async () => {
     await page.keyboard.down('Enter')
     for (let repeat = 0; repeat < 20; repeat += 1) {
-      await page.waitForTimeout(30)
+      await drawFrames(page, 2)
       await page.keyboard.down('Enter')
     }
     const from = await scrollTop(page)
@@ -205,7 +206,7 @@ test('holding Backspace at the end of a document glides down under the caret', a
   const frames = await framesOf(page, async () => {
     for (let repeat = 0; repeat < 12; repeat += 1) {
       await page.keyboard.down('Backspace')
-      await page.waitForTimeout(30)
+      await drawFrames(page, 2)
     }
     await page.keyboard.up('Backspace')
     await settle(page)
@@ -215,6 +216,25 @@ test('holding Backspace at the end of a document glides down under the caret', a
   await expect(paragraphsOf(page)).toHaveCount(1)
   expect(await scrollRange(page)).toBe(0)
 })
+
+for (const [action, key] of [
+  ['typing over', 'x'],
+  ['cutting', 'Meta+x'],
+] as const)
+  test(`${action} the last paragraphs glides the text down`, async ({ page }) => {
+    await startWriting(page)
+    for (let line = 0; line < 5; line += 1) {
+      await page.keyboard.press('Enter')
+      await page.keyboard.type('more')
+    }
+    for (let line = 0; line < 2; line += 1) await page.keyboard.press('Shift+ArrowUp')
+    // WebKit may have scrolled to the other end of the selection.
+    await stageOf(page).evaluate((element) => (element.scrollTop = element.scrollHeight))
+    await settle(page)
+    const frames = await framesAfter(page, key)
+    await expect(paragraphsOf(page)).toHaveCount(4)
+    expectGlide(frames, 'down', action)
+  })
 
 test.describe('during a glide', () => {
   // Long enough to do something in the middle of it.
@@ -226,11 +246,13 @@ test.describe('during a glide', () => {
     )
   })
 
+  /** Typewriter mode has the caret for as long as the text glides. */
+  const glideEnds = (page: Page) =>
+    expect(page.locator('.drawn-caret[data-pinned]')).toHaveCount(0, { timeout: 2 * duration })
+
   /** Types in a line below its place, and returns while the text still glides up. */
   async function startGlide(page: Page) {
-    const paragraph = await placeParagraph(page, 20, 450)
-    await paragraph.click({ position: { x: 60, y: 10 } })
-    await settle(page)
+    await clickParagraphAt(page, 450)
     const before = await scrollTop(page)
     await page.keyboard.press('x')
     await expect.poll(() => scrollTop(page)).toBeGreaterThan(before + 20)
@@ -240,7 +262,7 @@ test.describe('during a glide', () => {
     const stopped = await scrollTop(page)
     await drawFrames(page, 20)
     expect(await scrollTop(page)).toBe(stopped)
-    // On its way, and the caret is back in its line.
+    // The line has not reached its place, and the caret is back in it.
     const [caret, line] = await Promise.all([
       page.locator('.drawn-caret').boundingBox(),
       page.evaluate(() => {
@@ -251,7 +273,7 @@ test.describe('during a glide', () => {
         return range.getBoundingClientRect().toJSON() as DOMRect
       }),
     ])
-    expect(Math.abs(line.y - 568 * 0.42)).toBeGreaterThan(5)
+    expect(Math.abs(line.y - placeOfLine)).toBeGreaterThan(5)
     expect(Math.abs(caret!.y + caret!.height / 2 - line.y - line.height / 2)).toBeLessThan(8)
     return stopped
   }
@@ -295,17 +317,13 @@ test.describe('during a glide', () => {
     await recordLine(page)
     const frames = await framesOf(page, async () => {
       await page.keyboard.press('Enter')
-      await page.waitForTimeout(duration)
+      await glideEnds(page)
     })
     expectGlide(frames, 'up', 'Enter')
   })
 
   test('taking back the new line stops the text where it is', async ({ page }) => {
-    await placeParagraph(page, 20, 238)
-    await paragraphsOf(page)
-      .nth(20)
-      .click({ position: { x: 60, y: 10 } })
-    await settle(page)
+    await clickParagraphAt(page, 238)
     const before = await scrollTop(page)
     await page.keyboard.press('Shift+Enter')
     await expect.poll(() => scrollTop(page)).toBeGreaterThan(before + 5)
@@ -313,10 +331,25 @@ test.describe('during a glide', () => {
     await expectStopped(page)
   })
 
+  test('undoing a deletion at the end of a document stops the text', async ({ page }) => {
+    await startWriting(page)
+    await page.keyboard.press('Enter')
+    await glideEnds(page)
+    await paragraphsOf(page).last().click()
+    const before = await scrollTop(page)
+    await page.keyboard.press('Backspace')
+    await expect.poll(() => scrollTop(page)).toBeLessThan(before - 5)
+    await page.keyboard.press('Meta+z')
+    await expect(paragraphsOf(page)).toHaveCount(2)
+    const stopped = await scrollTop(page)
+    await drawFrames(page, 20)
+    expect(await scrollTop(page)).toBe(stopped)
+  })
+
   test('deleting a letter does not stop the text', async ({ page }) => {
     await startGlide(page)
     await page.keyboard.press('Backspace')
-    await page.waitForTimeout(duration)
+    await glideEnds(page)
     await recordLine(page)
     await expectNoJump(page, 'after the glide', () => drawFrames(page, 5))
   })
@@ -347,7 +380,7 @@ test.describe('during a glide', () => {
     await paragraphsOf(page).last().click()
     await page.keyboard.press('Meta+ArrowDown')
     await page.keyboard.press('Enter')
-    await page.waitForTimeout(duration)
+    await glideEnds(page)
     const before = await scrollTop(page)
     await page.keyboard.press('Backspace')
     await expect.poll(() => scrollTop(page)).toBeLessThan(before - 5)
@@ -370,7 +403,7 @@ test.describe('during a glide', () => {
     await expect(paragraphsOf(page)).toHaveCount(38)
     await settle(page)
     const { y } = (await paragraphsOf(page).nth(20).boundingBox())!
-    expect(Math.abs(y - 568 * 0.42)).toBeLessThanOrEqual(6)
+    expect(Math.abs(y - placeOfLine)).toBeLessThanOrEqual(6)
   })
 
   test('turning the mode off leaves the text where it is', async ({ page }) => {
@@ -397,7 +430,7 @@ test.describe('during a glide', () => {
 
   test('resizing the window brings the line to its place at once', async ({ page }) => {
     await startGlide(page)
-    await page.setViewportSize({ width: 700, height: 568 })
+    await page.setViewportSize({ width: 700, height: windowHeight })
     await drawFrames(page, 3)
     await recordLine(page)
     await expectNoJump(page, 'after a resize', () => drawFrames(page, 10))
@@ -409,8 +442,7 @@ for (const [place, distance] of [
   ['far out of view', -3000],
 ] as const)
   test(`turning the mode on glides a line ${place} to its place`, async ({ page }) => {
-    const paragraph = await placeParagraph(page, 20, 450)
-    await paragraph.click({ position: { x: 60, y: 10 } })
+    await clickParagraphAt(page, 450)
     await turnModeOff(page)
     await stageOf(page).evaluate((element, pixels) => (element.scrollTop += pixels), distance)
     await settle(page)
@@ -423,7 +455,7 @@ for (const [place, distance] of [
     // The mode adds room above the text first, which does not move it in the window.
     const moved = frames.slice(frames.findIndex((frame) => frame.scrollTop !== before))
     expectGlide(moved, 'up', 'the switch')
-    expect(Math.abs(moved[0]!.error)).toBeLessThan(568 * 0.58)
+    expect(Math.abs(moved[0]!.error)).toBeLessThan(windowHeight - placeOfLine)
   })
 
 test('the line does not glide while the window is resized', async ({ page }) => {
@@ -437,11 +469,7 @@ test('the line does not glide while the window is resized', async ({ page }) => 
 })
 
 test('the text does not glide with reduced motion or with the mode off', async ({ page }) => {
-  await placeParagraph(page, 20, 450)
-  await paragraphsOf(page)
-    .nth(20)
-    .click({ position: { x: 60, y: 10 } })
-  await settle(page)
+  await clickParagraphAt(page, 450)
   await recordLine(page)
   const moves = async (key: string) => {
     const frames = await framesAfter(page, key)

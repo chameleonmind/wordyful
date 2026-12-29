@@ -429,6 +429,10 @@ export function createTypewriterPlugin(controller: TypewriterController) {
               controller.onPointerStart()
               return false
             },
+            cut: () => {
+              controller.onCut()
+              return false
+            },
             keydown: (_view, event) => {
               controller.onKeyDown(event)
               return false

@@ -1,9 +1,9 @@
-// How long the text takes to its place (WRITE-003), chosen by feel.
+// How long the text takes to its place (WRITE-003), to be tuned by feel.
 const SHORTEST_MS = 150
 const LONGEST_MS = 300
 /** Up to a new paragraph of body text, which has some space above it, a glide is the shortest. */
 const SHORT_PX = 75
-/** From about half a window on, it is the longest. */
+/** From here on, about half of a window 800 px high, it is the longest. */
 const LONG_PX = 400
 
 /** The first frame already shows some of the movement, so that it starts without a delay. */
@@ -19,6 +19,9 @@ export function glideDuration(distance: number): number {
  * the same clock. All values are in pixels.
  */
 export class Glide {
+  /** Where the text is now: exactly, and as the browser applied it, in whole pixels. */
+  position: { exact: number; applied: number }
+
   private readonly startedAt: number
   private readonly duration: number
 
@@ -30,6 +33,7 @@ export class Glide {
     private readonly caretFrom: number,
     now: number,
   ) {
+    this.position = { exact: from, applied: from }
     this.startedAt = now - HEAD_START_MS
     this.duration = glideDuration(to - from)
   }

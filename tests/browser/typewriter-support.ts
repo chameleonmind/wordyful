@@ -74,7 +74,7 @@ export const paste = (page: Page, html: string) =>
   }, html)
 
 /** What one drawn frame showed. */
-type Frame = {
+export type Frame = {
   /** How far the line with the caret is below its place, 42% down the window. */
   error: number
   /** Where the drawn caret is in the window, or nothing while it is hidden. */

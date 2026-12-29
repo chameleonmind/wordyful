@@ -137,7 +137,7 @@ export class DrawnCaret {
   private spot = { x: 0, y: 0 }
   /** While typewriter mode moves it up and down, how far it is below where it comes to rest. */
   private belowLine = 0
-  private held = false
+  private pinned = false
   private readonly fonts = new Map<string, FontMetrics>()
   private resizeObservers: ResizeObserver[] = []
 
@@ -189,44 +189,43 @@ export class DrawnCaret {
     this.composing = false
     this.lastMove = { by: 'other' }
     this.wrap = { position: -1, atLineEnd: false }
-    this.held = false
+    this.pinned = false
     this.belowLine = 0
   }
 
   /**
-   * Keeps the caret at its height in the text, also when its line changes, until `release`. It
-   * still moves sideways on its own.
+   * Keeps the caret at its height in the text, also when it gets into another line, until `unpin`.
+   * It still moves sideways on its own.
    */
-  hold(): void {
+  pin(): void {
     const { element } = this
-    if (this.held || !element) return
+    if (this.pinned || !element) return
     // It may still be on its way.
     this.belowLine = this.isShown(element) ? drawnTop(element) - this.spot.y : 0
-    this.held = true
-    element.toggleAttribute('data-held', true)
+    this.pinned = true
+    element.toggleAttribute('data-pinned', true)
     this.drawHeight(element)
   }
 
-  /** How far the held caret is below its line. */
+  /** How far the pinned caret is below its line. */
   get distanceFromLine(): number {
     return this.belowLine
   }
 
-  /** Moves the held caret up or down. */
-  moveFromLine(distance: number): void {
+  set distanceFromLine(distance: number) {
     const { element } = this
-    if (!this.held || !element) return
+    if (!this.pinned || !element) return
     this.belowLine = this.isShown(element) ? distance : 0
     this.drawHeight(element)
   }
 
-  /** Lets the held caret go to its line, unless it is there. */
-  release(): void {
+  /** Lets the caret go to its line, unless it is there. */
+  unpin(): void {
     const { element } = this
-    if (!this.held || !element) return
-    this.held = false
+    if (!this.pinned || !element) return
+    this.pinned = false
     this.belowLine = 0
-    element.toggleAttribute('data-held', false)
+    element.toggleAttribute('data-pinned', false)
     this.drawHeight(element)
   }
 
@@ -298,7 +297,7 @@ export class DrawnCaret {
 
     const wasHidden = !this.isShown(element)
     if (wasHidden) this.belowLine = 0
-    else if (this.held && change === 'move') this.belowLine += this.spot.y - spot.y
+    else if (this.pinned && change === 'move') this.belowLine += this.spot.y - spot.y
     if (wasHidden || this.spot.x !== spot.x || this.spot.y !== spot.y) {
       element.toggleAttribute('data-jumps', wasHidden || change === 'layout')
       this.spot = { x: spot.x, y: spot.y }
@@ -326,7 +325,10 @@ export class DrawnCaret {
 
   /** The caret is solid while it moves. */
   private restartBlink(): void {
-    const blink = this.element?.firstElementChild?.getAnimations?.()[0]
+    // The bar also has the transition that moves it sideways.
+    const blink = this.element?.firstElementChild
+      ?.getAnimations?.()
+      .find((animation) => animation instanceof CSSAnimation)
     if (blink) blink.currentTime = 0
   }
 

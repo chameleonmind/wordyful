@@ -100,7 +100,7 @@
 .drawn-caret[data-jumps],
 .drawn-caret[data-jumps] > div,
 // Typewriter mode moves it on the clock of the text.
-.drawn-caret[data-held] {
+.drawn-caret[data-pinned] {
   transition: none;
 }
 
@@ -112,7 +112,7 @@
 }
 
 // Solid while the text moves.
-.drawn-caret[data-held] > div {
+.drawn-caret[data-pinned] > div {
   animation: none;
 }
 

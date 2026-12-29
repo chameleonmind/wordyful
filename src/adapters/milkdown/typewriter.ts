@@ -128,7 +128,7 @@ type CaretMeasurement = {
 /**
  * What the next frame has to look at:
  * - `typed`: text was entered, which takes the line to its place.
- * - `changed`: the document changed otherwise, which leaves the text where it is.
+ * - `changed`: the document changed otherwise, which leaves the text where it is if it can.
  * - `composed`: text was composed, or the composition ended.
  * - `layout`: the text may wrap differently, without a change to the document.
  */
@@ -160,11 +160,6 @@ export class TypewriterController {
   private frame?: number
   private readonly frameReasons = new Set<FrameReason>()
   private glide?: Glide
-  /**
-   * Where the glide has the text: exactly, and after the browser rounded it. Without a glide,
-   * nothing uses it.
-   */
-  private glidePosition = { exact: 0, applied: 0 }
   /** The place of a held line is checked once more in the frame after the text reached it. */
   private checkRequested = false
   private programmaticScrollUntil = 0
@@ -188,8 +183,10 @@ export class TypewriterController {
   }
   private readonly onFontLayout = () => this.invalidateLayout()
 
-  /** Moves the drawn caret along with the text. */
-  constructor(private readonly caret: DrawnCaret) {}
+  constructor(
+    /** Moves along with the text. */
+    private readonly caret: DrawnCaret,
+  ) {}
 
   /**
    * Turning the mode on moves the caret line to the target, if there is a caret. Otherwise, and
@@ -219,13 +216,12 @@ export class TypewriterController {
 
   /** The scroll position to store, or 0 without an editor. During a glide, the one it ends at. */
   getScrollTop(): number {
-    if (!this.viewport) return 0
-    return storedScrollTop(this.glide?.to ?? this.viewport.scrollTop, this.topPadding)
+    return this.viewport ? storedScrollTop(this.destination(this.viewport), this.topPadding) : 0
   }
 
   /** Takes a position from `getScrollTop`. */
   restoreScrollTop(stored: number): void {
-    this.stopGlide()
+    this.comeToRest()
     if (this.viewport) this.viewport.scrollTop = restoredScrollTop(stored, this.topPadding)
   }
 
@@ -313,7 +309,7 @@ export class TypewriterController {
       const typed = this.pendingTextInsertion
       this.pendingTextInsertion = false
       // Until the next frame knows whether the text moves, and the caret with it.
-      if (typed && !motionIsReduced()) this.caret.hold()
+      if (typed && !motionIsReduced()) this.caret.pin()
       this.schedule(typed ? 'typed' : 'changed')
       return
     }
@@ -332,7 +328,8 @@ export class TypewriterController {
     this.pendingTextInsertion = isTypewriterInsertion(event.inputType)
     if (event.isComposing) return
     if (this.pendingTextInsertion) this.clearPendingInsertionAfterEvent()
-    else if (event.inputType.startsWith('delete')) this.rememberScrollTopForEvent()
+    if (this.replacesSelection() || event.inputType.startsWith('delete'))
+      this.rememberScrollTopForEvent()
   }
 
   /**
@@ -343,6 +340,12 @@ export class TypewriterController {
     if (!isTypedCharacter(event)) return
     this.pendingTextInsertion = true
     this.clearPendingInsertionAfterEvent()
+    if (this.replacesSelection()) this.rememberScrollTopForEvent()
+  }
+
+  /** ProseMirror cuts the text itself. */
+  onCut(): void {
+    this.rememberScrollTopForEvent()
   }
 
   /** The text must be still while it is composed, so it goes to its place at once. */
@@ -373,6 +376,7 @@ export class TypewriterController {
     if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       this.pendingTextInsertion = true
       this.clearPendingInsertionAfterEvent()
+      if (this.replacesSelection()) this.rememberScrollTopForEvent()
       return
     }
     // ProseMirror handles some deletions itself, and the browser then sends no `beforeinput`.
@@ -401,6 +405,11 @@ export class TypewriterController {
     }, 0)
   }
 
+  /** Whether text that is entered now also deletes some. */
+  private replacesSelection(): boolean {
+    return this.view?.state.selection.empty === false
+  }
+
   private rememberScrollTopForEvent(): void {
     this.scrollTopBeforeDeletion = this.viewport?.scrollTop
     window.setTimeout(() => (this.scrollTopBeforeDeletion = undefined), 0)
@@ -422,7 +431,7 @@ export class TypewriterController {
     const missing = before - viewport.scrollTop
     if (missing < 1 || !this.enabled || this.restoring || this.composing || motionIsReduced())
       return
-    this.caret.hold()
+    this.caret.pin()
     this.setRoomAtEnd(this.roomAtEnd + missing)
     viewport.scrollTop = before
   }
@@ -445,7 +454,7 @@ export class TypewriterController {
       this.frame = undefined
       this.handleFrameReasons({ glides: !motionIsReduced() })
       if (this.glide) this.advanceGlide(now)
-      else this.stopGlide()
+      else this.comeToRest()
     })
   }
 
@@ -455,7 +464,7 @@ export class TypewriterController {
     if (this.paddingDirty) this.recalculatePadding()
 
     if (reasons.has('typed')) this.positionCaret({ focusRequired: true, glides })
-    else if (reasons.has('changed')) this.leaveText()
+    else if (reasons.has('changed')) this.handleOtherChange()
     else if (reasons.size) {
       // The focus can be in a drawer or a popover while the window is resized. The line must not
       // leave its place then, not even for a moment.
@@ -522,22 +531,28 @@ export class TypewriterController {
    * After a change that is not typing, the text stays where it is, or goes on to where it was
    * going if that is still the place of the line. It cannot stay below the end of the document.
    */
-  private leaveText(): void {
+  private handleOtherChange(): void {
     const viewport = this.viewport
     if (!viewport) return
     const end = this.endOfDocument(viewport)
-    if ((this.glide?.to ?? viewport.scrollTop) - end >= 1) this.startGlide(end)
-    if (this.line === 'free') return
+    if (this.destination(viewport) - end >= 1) this.startGlide(end)
 
+    if (this.line !== 'free') this.line = this.endsInPlace(viewport) ? 'held' : 'away'
+    if (this.line !== 'held' && viewport.scrollTop - end < 1) this.comeToRest()
+  }
+
+  /** Whether the line with the caret is in its place now, or will be after the glide. */
+  private endsInPlace(viewport: HTMLElement): boolean {
     const measurement = this.measureCaret()
-    const toCome = (this.glide?.to ?? viewport.scrollTop) - viewport.scrollTop
-    const isInPlace =
-      measurement &&
-      isWithinTypewriterTolerance(
-        measurement.caretTop - toCome * measurement.scale - measurement.targetY,
-      )
-    this.line = isInPlace ? 'held' : 'away'
-    if (!isInPlace && viewport.scrollTop - end < 1) this.stopGlide()
+    if (!measurement) return false
+    const { caretTop, targetY, scale } = measurement
+    const toCome = this.destination(viewport) - viewport.scrollTop
+    return isWithinTypewriterTolerance(caretTop - toCome * scale - targetY)
+  }
+
+  /** Where the text is, or where the glide takes it. */
+  private destination(viewport: HTMLElement): number {
+    return this.glide?.to ?? viewport.scrollTop
   }
 
   private positionCaret({
@@ -561,7 +576,7 @@ export class TypewriterController {
     if (glides) {
       this.startGlide(to, measurement.outOfViewBy)
     } else {
-      this.stopGlide()
+      this.comeToRest()
       this.scrollTo(to)
       this.requestCheck()
     }
@@ -594,14 +609,13 @@ export class TypewriterController {
     if (!viewport) return
     if (outOfViewBy) this.scrollTo(this.scrollTopAfter(outOfViewBy))
     const { scrollTop } = viewport
-    const last = this.glide ? this.glidePosition : { exact: scrollTop, applied: scrollTop }
+    const last = this.glide?.position ?? { exact: scrollTop, applied: scrollTop }
     const from = scrollTop - (last.applied - last.exact)
-    this.caret.hold()
+    this.caret.pin()
     // During a glide, ProseMirror may have scrolled since the last frame to show the line. The
     // caret stays where it is in the window then.
     const caretFrom = this.caret.distanceFromLine + from - last.applied
     this.glide = new Glide(from, to, caretFrom, performance.now())
-    this.glidePosition = { exact: from, applied: scrollTop }
     this.countAdjustment()
     this.requestFrame()
   }
@@ -613,19 +627,19 @@ export class TypewriterController {
     this.programmaticScrollUntil = performance.now() + 100
     viewport.scrollTop = Math.round(scrollTop)
     const applied = viewport.scrollTop
-    this.glidePosition = { exact: scrollTop, applied }
+    glide.position = { exact: scrollTop, applied }
     // On a new line it stays exactly where it is, although the text moves by whole pixels.
-    this.caret.moveFromLine(caretBelowLine + applied - scrollTop)
+    this.caret.distanceFromLine = caretBelowLine + applied - scrollTop
     if (!done) return this.requestFrame()
-    this.stopGlide()
+    this.comeToRest()
     if (this.line === 'held') this.requestCheck()
   }
 
-  /** Leaves the text where it is, and lets the caret go to its line, also without a glide. */
-  private stopGlide(): void {
+  /** Ends a glide if there is one, leaves the text where it is, and lets the caret go to its line. */
+  private comeToRest(): void {
     this.glide = undefined
     this.trimRoomAtEnd()
-    this.caret.release()
+    this.caret.unpin()
   }
 
   private setRoomAtEnd(height: number): void {
@@ -740,7 +754,7 @@ export class TypewriterController {
     this.frame = undefined
     this.frameReasons.clear()
     this.checkRequested = false
-    this.stopGlide()
+    this.comeToRest()
   }
 
   private applyActivePresentation(): void {
