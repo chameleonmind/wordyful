@@ -73,6 +73,11 @@ function elementOf(node: Node): Element {
   return node instanceof Element ? node : node.parentElement!
 }
 
+/** How far down an element is drawn by its `transform`, also while that changes. */
+function drawnTop(element: Element): number {
+  return new DOMMatrixReadOnly(getComputedStyle(element).transform).m42
+}
+
 function placeAt(view: EditorView, position: number, side: -1 | 1): Place {
   const { left, top, bottom } = view.coordsAtPos(position, side)
   return { left, top, bottom, node: view.domAtPos(position, side).node }
@@ -128,6 +133,11 @@ export class DrawnCaret {
   private wrap = { position: -1, atLineEnd: false }
   /** The top of the line with the caret, from the top of the host. */
   private lineTop = 0
+  /** Where the caret comes to rest in the host. */
+  private spot = { x: 0, y: 0 }
+  /** While typewriter mode moves it up and down, how far it is below where it comes to rest. */
+  private belowLine = 0
+  private pinned = false
   private readonly fonts = new Map<string, FontMetrics>()
   private resizeObservers: ResizeObserver[] = []
 
@@ -179,6 +189,44 @@ export class DrawnCaret {
     this.composing = false
     this.lastMove = { by: 'other' }
     this.wrap = { position: -1, atLineEnd: false }
+    this.pinned = false
+    this.belowLine = 0
+  }
+
+  /**
+   * Keeps the caret at its height in the text, also when it gets into another line, until `unpin`.
+   * It still moves sideways on its own.
+   */
+  pin(): void {
+    const { element } = this
+    if (this.pinned || !element) return
+    // It may still be on its way.
+    this.belowLine = this.isShown(element) ? drawnTop(element) - this.spot.y : 0
+    this.pinned = true
+    element.toggleAttribute('data-pinned', true)
+    this.drawHeight(element)
+  }
+
+  /** How far the pinned caret is below its line. */
+  get distanceFromLine(): number {
+    return this.belowLine
+  }
+
+  set distanceFromLine(distance: number) {
+    const { element } = this
+    if (!this.pinned || !element) return
+    this.belowLine = this.isShown(element) ? distance : 0
+    this.drawHeight(element)
+  }
+
+  /** Lets the caret go to its line, unless it is there. */
+  unpin(): void {
+    const { element } = this
+    if (!this.pinned || !element) return
+    this.pinned = false
+    this.belowLine = 0
+    element.toggleAttribute('data-pinned', false)
+    this.drawHeight(element)
   }
 
   update(view: EditorView, previousState: EditorState): void {
@@ -247,16 +295,28 @@ export class DrawnCaret {
       return
     }
 
-    const transform = `translate(${spot.x}px, ${spot.y}px)`
-    const wasHidden = element.style.display === 'none'
-    if (wasHidden || element.style.transform !== transform) {
+    const wasHidden = !this.isShown(element)
+    if (wasHidden) this.belowLine = 0
+    else if (this.pinned && change === 'move') this.belowLine += this.spot.y - spot.y
+    if (wasHidden || this.spot.x !== spot.x || this.spot.y !== spot.y) {
       element.toggleAttribute('data-jumps', wasHidden || change === 'layout')
-      element.style.transform = transform
+      this.spot = { x: spot.x, y: spot.y }
+      this.drawHeight(element)
+      const bar = element.firstElementChild as HTMLElement
+      bar.style.transform = `translateX(${spot.x}px)`
       this.restartBlink()
     }
     element.style.display = ''
     element.style.height = `${spot.height}px`
     element.toggleAttribute('data-in-code', spot.inCodeBlock)
+  }
+
+  private isShown(element: HTMLElement): boolean {
+    return element.style.display !== 'none'
+  }
+
+  private drawHeight(element: HTMLElement): void {
+    element.style.transform = `translateY(${this.spot.y + this.belowLine}px)`
   }
 
   private hasCaret(view: EditorView): boolean {
@@ -265,7 +325,10 @@ export class DrawnCaret {
 
   /** The caret is solid while it moves. */
   private restartBlink(): void {
-    const blink = this.element?.firstElementChild?.getAnimations?.()[0]
+    // The bar also has the transition that moves it sideways.
+    const blink = this.element?.firstElementChild
+      ?.getAnimations?.()
+      .find((animation) => animation instanceof CSSAnimation)
     if (blink) blink.currentTime = 0
   }
 

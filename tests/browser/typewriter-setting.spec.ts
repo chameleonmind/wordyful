@@ -1,11 +1,10 @@
 import { expect, test } from '@playwright/test'
 
+import { paragraphsOf, settle, stageOf } from './typewriter-support'
+
 import type { Locator, Page } from '@playwright/test'
 
 test.describe.configure({ mode: 'parallel' })
-
-const stageOf = (page: Page) => page.locator('[data-typewriter-scroll-viewport]')
-const paragraphsOf = (page: Page) => page.locator('.ProseMirror p')
 
 async function openDocument(page: Page, name: string, paragraphs: number) {
   await page.getByRole('button', { name: 'Browse files' }).click()
@@ -17,15 +16,6 @@ async function openDocument(page: Page, name: string, paragraphs: number) {
 async function openLongDocument(page: Page) {
   await page.goto('/')
   await openDocument(page, 'Long-form notes.md', 38)
-}
-
-/** Waits until layout, scrolling and the frames they schedule are done. */
-async function settle(page: Page) {
-  await page.evaluate(async () => {
-    await document.fonts.ready
-    for (let frame = 0; frame < 4; frame += 1)
-      await new Promise((resolve) => requestAnimationFrame(resolve))
-  })
 }
 
 /** Clicks a block and waits for the editor to take over the browser's selection. */

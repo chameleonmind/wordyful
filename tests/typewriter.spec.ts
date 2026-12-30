@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { Glide, glideDuration } from '../src/adapters/milkdown/glide'
 import {
   calculateBoundaryPadding,
   calculateTypewriterTarget,
@@ -111,5 +112,39 @@ describe('stored scroll positions', () => {
   it('still fit when they were stored as plain positions in a window of the default size', () => {
     expect(restoredScrollTop(900, 154)).toBe(900)
     expect(restoredScrollTop(60, 154)).toBe(60)
+  })
+})
+
+describe('the glide', () => {
+  it('takes longer over a longer distance, up to a limit', () => {
+    // A wrapped line and a new paragraph of body text both count as one line.
+    expect(glideDuration(45)).toBe(150)
+    expect(glideDuration(-74)).toBe(150)
+    expect(glideDuration(237)).toBeGreaterThan(200)
+    expect(glideDuration(237)).toBeLessThan(250)
+    expect(glideDuration(400)).toBe(300)
+    expect(glideDuration(5000)).toBe(300)
+  })
+
+  it('starts in its first frame, slows down, and ends exactly in its place', () => {
+    const glide = new Glide(100, 145, -45, 1000)
+    const frames = [1000, 1050, 1100, 1150].map((now) => glide.at(now))
+    const positions = frames.map(({ scrollTop }) => scrollTop)
+    expect(positions[0]).toBeGreaterThan(100)
+    const steps = positions.slice(1).map((position, index) => position - positions[index]!)
+    expect(steps[0]!).toBeGreaterThan(steps[1]!)
+    expect(steps[1]!).toBeGreaterThan(steps[2]!)
+    expect(frames.map(({ done }) => done)).toEqual([false, false, false, true])
+    expect(frames[3]).toMatchObject({ scrollTop: 145 })
+    expect(frames[3]!.caretBelowLine).toBeCloseTo(0)
+  })
+
+  it('leaves the caret at its height while the text moves up by one line', () => {
+    const glide = new Glide(100, 145, -45, 1000)
+    for (const now of [1000, 1040, 1080, 1120, 1160]) {
+      const { scrollTop, caretBelowLine } = glide.at(now)
+      // The new line is 45 px further down in the text than the caret was.
+      expect(145 - scrollTop + caretBelowLine).toBeCloseTo(0)
+    }
   })
 })

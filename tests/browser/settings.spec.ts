@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import { settle } from './typewriter-support'
+
 import type { Page } from '@playwright/test'
 
 const editorOf = (page: Page) => page.locator('.ProseMirror')
@@ -42,6 +44,7 @@ test('a writer turns typewriter mode off from the keyboard and goes on writing',
   await page.keyboard.type('BEFORE')
   const scrollTop = () => stageOf(page).evaluate((element) => element.scrollTop)
   await expect(stageOf(page)).toHaveAttribute('data-typewriter-status', 'positioned')
+  await settle(page)
   const before = await scrollTop()
 
   await page.keyboard.press('Meta+,')

@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import { settle } from './typewriter-support'
+
 import type { Locator, Page } from '@playwright/test'
 
 const stageSelector = '[data-typewriter-scroll-viewport]'
@@ -27,6 +29,7 @@ async function openTypewriterDocument(page: Page) {
 }
 
 async function expectAligned(stage: Locator) {
+  await settle(stage.page())
   await expect
     .poll(async () => Number((await stage.getAttribute('data-typewriter-error')) ?? 'Infinity'))
     .toBeLessThanOrEqual(2)
@@ -50,7 +53,7 @@ test('typed text and line insertion align, and navigation lets go of the line', 
   await expectAligned(stage)
 })
 
-test('Enter and Shift+Enter center each newly inserted row immediately', async ({ page }) => {
+test('Enter and Shift+Enter bring each new line to its place', async ({ page }) => {
   const { stage, editor, paragraphs } = await openTypewriterDocument(page)
   await paragraphs.nth(14).click()
   await page.keyboard.insertText('x')

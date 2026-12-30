@@ -53,6 +53,10 @@ _Avoid_: Focus mode (dimming the surrounding text, which Wordyful does not do), 
 What typewriter mode does once text is typed or the mode is turned on: it keeps the line with the caret at its height, also while the window is resized. It lets go of the line when the writer clicks, moves the caret or scrolls, until text is typed again.
 _Avoid_: Centering, locking, suspended
 
+**Glide**:
+A short movement that slows down at the end, in place of a jump. In typewriter mode the text glides to its place and takes the caret with it. The caret also glides on its own when it moves in the text.
+_Avoid_: Animation, smooth scrolling
+
 ### Window
 
 **Title bar**:

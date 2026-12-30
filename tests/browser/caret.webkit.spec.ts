@@ -43,7 +43,9 @@ function drawnCaret(page: Page) {
   return page.evaluate(() => {
     const caret = document.querySelector<HTMLElement>('.drawn-caret')
     if (!caret || caret.style.display === 'none') return null
-    const [x, y] = caret.style.transform.match(/-?[\d.]+/g)!.map(Number) as [number, number]
+    const shift = (element: Element) =>
+      Number(/-?[\d.]+/.exec((element as HTMLElement).style.transform)![0])
+    const [x, y] = [shift(caret.firstElementChild!), shift(caret)]
     const host = caret.parentElement!.getBoundingClientRect()
     return {
       x: host.left + x + parseFloat(caret.style.width) / 2,
@@ -183,6 +185,30 @@ test('clicks and keys move the caret to the same line as the system caret', asyn
     await click(lineNumber, left)
     expect.soft(await difference(page), `after a click in line ${lineNumber}`).toBe('')
   }
+})
+
+test('the caret is solid again whenever it moves', async ({ page }) => {
+  const editor = await open(page, `<p>${wrappedText}</p>`)
+  await placeCaret(editor.locator('p').first(), 10)
+  /** How long ago the blink started, after it was set to a moment at which the caret is faded. */
+  const blinkAfter = async (key: string) => {
+    const blink = (time?: number) =>
+      page.locator('.drawn-caret > div').evaluate((bar, set) => {
+        const animation = bar
+          .getAnimations()
+          .find((each) => (each as CSSAnimation).animationName === 'caret-blink')!
+        if (set) animation.currentTime = set
+        return Number(animation.currentTime)
+      }, time)
+    // Until it no longer moves from before.
+    await page.waitForTimeout(150)
+    await blink(1300)
+    await page.keyboard.press(key)
+    return blink()
+  }
+  // It starts to fade after half a second.
+  for (const key of ['ArrowRight', 'ArrowDown', 'ArrowLeft'])
+    expect.soft(await blinkAfter(key), key).toBeLessThan(500)
 })
 
 test('a typed letter appears at the caret wherever the formatting changes', async ({ page }) => {
