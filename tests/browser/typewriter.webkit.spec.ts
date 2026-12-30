@@ -44,6 +44,38 @@ async function typeUntilWrapped(page: Page) {
   throw new Error('The text did not wrap.')
 }
 
+/** Acts like an input method that starts to compose. Playwright has none for WebKit. */
+const startComposition = (page: Page, composed: string) =>
+  page.locator('.ProseMirror').evaluate((editor, text) => {
+    editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    document.execCommand('insertText', false, text)
+  }, composed)
+
+/** Replaces the composed text before the caret with `text`, or cancels it if that is empty. */
+const endComposition = (page: Page, composed: string, text: string) =>
+  page.locator('.ProseMirror').evaluate(
+    (editor, { length, text }) => {
+      const input = (inputType: string) =>
+        editor.dispatchEvent(
+          new InputEvent('beforeinput', { inputType, isComposing: true, bubbles: true }),
+        )
+      const { focusNode, focusOffset } = getSelection()!
+      const node = focusNode as Text
+      const start = focusOffset - length
+      // As WebKit does it. In between, a line without other text is empty and has no height.
+      input('deleteCompositionText')
+      node.deleteData(start, length)
+      void editor.clientHeight
+      if (text) {
+        input('insertFromComposition')
+        node.insertData(start, text)
+      }
+      getSelection()!.collapse(node, start + text.length)
+      editor.dispatchEvent(new CompositionEvent('compositionend', { data: text, bubbles: true }))
+    },
+    { length: composed.length, text },
+  )
+
 for (const height of [480, 568, 900])
   test.describe(`in a window ${height} px high`, () => {
     test.use({ viewport: { width: 800, height } })
@@ -138,10 +170,7 @@ test('composing an accented letter in a new line leaves the line in its place', 
   await recordLine(page)
 
   await expectNoJump(page, 'Option+E', async () => {
-    await page.locator('.ProseMirror').evaluate((editor) => {
-      editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
-      document.execCommand('insertText', false, '´')
-    })
+    await startComposition(page, '´')
     await settle(page)
     // The input method also moves the selection within the text it composes.
     for (const offset of [0, 1]) {
@@ -155,24 +184,50 @@ test('composing an accented letter in a new line leaves the line in its place', 
   await expect(stageOf(page)).toHaveAttribute('data-typewriter-status', 'positioned')
 
   await expectNoJump(page, 'E', async () => {
-    await page.locator('.ProseMirror').evaluate((editor) => {
-      const input = (inputType: string) =>
-        editor.dispatchEvent(
-          new InputEvent('beforeinput', { inputType, isComposing: true, bubbles: true }),
-        )
-      const text = getSelection()!.focusNode as Text
-      // As WebKit does it. In between, the line is empty and has no height.
-      input('deleteCompositionText')
-      text.data = ''
-      void editor.clientHeight
-      input('insertFromComposition')
-      text.data = 'é'
-      getSelection()!.collapse(text, 1)
-      editor.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
-    })
+    await endComposition(page, '´', 'é')
     await settle(page)
   })
   await expect(paragraphsOf(page).last()).toHaveText('é')
+})
+
+for (const [composed, text] of [
+  ['にほん', '日本'],
+  ['´', 'é'],
+] as const)
+  test(`composing ${text} brings the line back to its place after scrolling`, async ({ page }) => {
+    await typeInLongDocument(page)
+    await stageOf(page).hover()
+    await page.mouse.wheel(0, 200)
+    await settle(page)
+    await expect(stageOf(page)).toHaveAttribute('data-typewriter-status', 'free')
+    const scrolled = await scrollTop(page)
+
+    await startComposition(page, composed)
+    await settle(page)
+    expect(await scrollTop(page)).toBe(scrolled)
+
+    await endComposition(page, composed, text)
+    await expect(paragraphsOf(page).nth(20)).toContainText(`x${text}`)
+    await settle(page)
+    await recordLine(page)
+    await expectNoJump(page, 'after composing', () => settle(page))
+  })
+
+test('cancelling a composition leaves the text where it was scrolled to', async ({ page }) => {
+  await typeInLongDocument(page)
+  const before = await paragraphsOf(page).nth(20).textContent()
+  await stageOf(page).hover()
+  await page.mouse.wheel(0, 200)
+  await settle(page)
+  const scrolled = await scrollTop(page)
+
+  await startComposition(page, 'にほん')
+  await expect(paragraphsOf(page).nth(20)).toContainText('xにほん')
+  await endComposition(page, 'にほん', '')
+  await settle(page)
+  expect(await paragraphsOf(page).nth(20).textContent()).toBe(before)
+  expect(await scrollTop(page)).toBe(scrolled)
+  await expect(stageOf(page)).toHaveAttribute('data-typewriter-status', 'free')
 })
 
 test.describe('while the window is resized', () => {

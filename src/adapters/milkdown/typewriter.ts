@@ -37,6 +37,8 @@ export function isTypewriterInsertion(inputType: string): boolean {
   return [
     'insertText',
     'insertCompositionText',
+    // How WebKit enters the final text of a composition. A cancelled one ends without it.
+    'insertFromComposition',
     'insertReplacementText',
     'insertParagraph',
     'insertLineBreak',

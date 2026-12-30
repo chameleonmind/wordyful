@@ -26,6 +26,7 @@ describe('typewriter positioning math', () => {
     for (const inputType of [
       'insertText',
       'insertCompositionText',
+      'insertFromComposition',
       'insertReplacementText',
       'insertParagraph',
       'insertLineBreak',
@@ -36,6 +37,7 @@ describe('typewriter positioning math', () => {
     for (const inputType of [
       'deleteContentBackward',
       'deleteContentForward',
+      'deleteCompositionText',
       'insertFromPaste',
       'insertFromDrop',
       'historyUndo',
