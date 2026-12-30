@@ -127,6 +127,54 @@ test('with the mode off, Backspace at the end of a document leaves the text wher
   expect(await scrollTop(page)).toBe(before)
 })
 
+test('composing an accented letter in a new line leaves the line in its place', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await createDocument(page)
+  await page.keyboard.type('a')
+  await page.keyboard.press('Enter')
+  await settle(page)
+  await recordLine(page)
+
+  await expectNoJump(page, 'Option+E', async () => {
+    await page.locator('.ProseMirror').evaluate((editor) => {
+      editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+      document.execCommand('insertText', false, '´')
+    })
+    await settle(page)
+    // The input method also moves the selection within the text it composes.
+    for (const offset of [0, 1]) {
+      await page.evaluate((to) => {
+        const { focusNode } = getSelection()!
+        getSelection()!.collapse(focusNode, to)
+      }, offset)
+      await drawFrames(page, 3)
+    }
+  })
+  await expect(stageOf(page)).toHaveAttribute('data-typewriter-status', 'positioned')
+
+  await expectNoJump(page, 'E', async () => {
+    await page.locator('.ProseMirror').evaluate((editor) => {
+      const input = (inputType: string) =>
+        editor.dispatchEvent(
+          new InputEvent('beforeinput', { inputType, isComposing: true, bubbles: true }),
+        )
+      const text = getSelection()!.focusNode as Text
+      // As WebKit does it. In between, the line is empty and has no height.
+      input('deleteCompositionText')
+      text.data = ''
+      void editor.clientHeight
+      input('insertFromComposition')
+      text.data = 'é'
+      getSelection()!.collapse(text, 1)
+      editor.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
+    })
+    await settle(page)
+  })
+  await expect(paragraphsOf(page).last()).toHaveText('é')
+})
+
 test.describe('while the window is resized', () => {
   test('the line being typed stays in its place, in every direction', async ({ page }) => {
     await typeInLongDocument(page)

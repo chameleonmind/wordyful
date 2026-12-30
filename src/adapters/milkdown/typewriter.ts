@@ -314,8 +314,8 @@ export class TypewriterController {
       return
     }
 
-    if (!selectionChanged) return
-    this.letGoOfLine()
+    // While composing, it is the input method that moves the selection, and not the writer.
+    if (selectionChanged && !this.composing) this.letGoOfLine()
   }
 
   /** Runs before ProseMirror scrolls a selection into view. It still does so afterwards. */
@@ -326,10 +326,10 @@ export class TypewriterController {
 
   onBeforeInput(event: InputEvent): void {
     this.pendingTextInsertion = isTypewriterInsertion(event.inputType)
-    if (event.isComposing) return
-    if (this.pendingTextInsertion) this.clearPendingInsertionAfterEvent()
+    // Also while composing: WebKit takes the ´ out of the text before it puts in the é.
     if (this.replacesSelection() || event.inputType.startsWith('delete'))
       this.rememberScrollTopForEvent()
+    if (this.pendingTextInsertion && !event.isComposing) this.clearPendingInsertionAfterEvent()
   }
 
   /**
