@@ -213,6 +213,26 @@ for (const [composed, text] of [
     await expectNoJump(page, 'after composing', () => settle(page))
   })
 
+test('composing out of view takes the line to its place at once, and then not further', async ({
+  page,
+}) => {
+  await openLongDocument(page)
+  await paragraphsOf(page).last().click()
+  await page.keyboard.press('End')
+  await stageOf(page).hover()
+  await page.mouse.wheel(0, -20_000)
+  await expect.poll(() => scrollTop(page)).toBe(0)
+  await settle(page)
+
+  await startComposition(page, '´')
+  await recordLine(page)
+  await expectNoJump(page, 'Option+E', () => settle(page))
+  await expectNoJump(page, 'E', async () => {
+    await endComposition(page, '´', 'é')
+    await settle(page)
+  })
+})
+
 test('cancelling a composition leaves the text where it was scrolled to', async ({ page }) => {
   await typeInLongDocument(page)
   const before = await paragraphsOf(page).nth(20).textContent()

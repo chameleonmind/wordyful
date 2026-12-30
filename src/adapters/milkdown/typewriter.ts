@@ -1,6 +1,7 @@
 import { TextSelection } from '@milkdown/kit/prose/state'
 
 import { Glide } from './glide'
+import { WheelScrolling } from './wheel'
 
 import type { EditorState } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
@@ -139,6 +140,7 @@ type FrameReason = 'typed' | 'changed' | 'composed' | 'layout'
 export class TypewriterController {
   private view?: EditorView
   private viewport?: HTMLElement
+  private wheel?: WheelScrolling
   private enabled = false
   private restoring = true
   /**
@@ -168,7 +170,6 @@ export class TypewriterController {
   private adjustmentCount = 0
   private resizeObserver?: ResizeObserver
 
-  private readonly onWheel = () => this.letGoOfLine()
   private readonly onTouchMove = () => this.letGoOfLine()
   private readonly onScroll = () => {
     if (!this.enabled || this.restoring) return
@@ -247,7 +248,7 @@ export class TypewriterController {
     const viewport = this.viewport
     if (!viewport) return
 
-    viewport.addEventListener('wheel', this.onWheel, { passive: true })
+    this.wheel = new WheelScrolling(viewport, () => this.letGoOfLine())
     viewport.addEventListener('touchmove', this.onTouchMove, { passive: true })
     viewport.addEventListener('scroll', this.onScroll, { passive: true })
     viewport.addEventListener('pointerdown', this.onViewportPointerDown, true)
@@ -274,11 +275,12 @@ export class TypewriterController {
     this.cancelMovement()
     const viewport = this.viewport
     if (viewport) {
-      viewport.removeEventListener('wheel', this.onWheel)
       viewport.removeEventListener('touchmove', this.onTouchMove)
       viewport.removeEventListener('scroll', this.onScroll)
       viewport.removeEventListener('pointerdown', this.onViewportPointerDown, true)
     }
+    this.wheel?.detach()
+    this.wheel = undefined
     this.resizeObserver?.disconnect()
     this.resizeObserver = undefined
     window.removeEventListener('resize', this.onFontLayout)
@@ -295,7 +297,11 @@ export class TypewriterController {
   update(view: EditorView, previousState: EditorState): void {
     if (view !== this.view) return
     const documentChanged = !view.state.doc.eq(previousState.doc)
-    if (documentChanged) this.undoScrollOfDeletion()
+    if (documentChanged) {
+      // Otherwise a fling would take the text away from the change.
+      if (!this.restoring) this.wheel?.stop()
+      this.undoScrollOfDeletion()
+    }
     if (!this.enabled) return
     const selectionChanged = !view.state.selection.eq(previousState.selection)
 
@@ -350,10 +356,15 @@ export class TypewriterController {
     this.rememberScrollTopForEvent()
   }
 
-  /** The text must be still while it is composed, so it goes to its place at once. */
+  /**
+   * The text must be still while it is composed, so it goes to its place at once. So does a line
+   * out of view: the browser would show it as soon as there is text, but at the edge.
+   */
   onCompositionStart(): void {
+    this.wheel?.stop()
     if (this.frame !== undefined) this.handleFrameReasons({ glides: false })
     if (this.glide) this.advanceGlide(Infinity)
+    if (this.measureCaret()?.outOfViewBy) this.positionCaret({ focusRequired: true, glides: false })
     this.composing = true
     this.cancelMovement()
   }
