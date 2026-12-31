@@ -57,6 +57,22 @@ _Avoid_: Centering, locking, suspended
 A short movement that slows down at the end, in place of a jump. In typewriter mode the text glides to its place and takes the caret with it. The caret also glides on its own when it moves in the text.
 _Avoid_: Animation, smooth scrolling
 
+**Style**:
+What a block of text is: a paragraph, a heading, a quote, a bullet list, a numbered list or a code block. Styles can be nested, like a heading in a quote. Bold, italic, inline code and links are not styles.
+_Avoid_: Block type, format
+
+**Quote**:
+The style of text quoted from somewhere else.
+_Avoid_: Blockquote
+
+**Numbered list**:
+A list whose items have numbers.
+_Avoid_: Ordered list
+
+**Horizontal rule**:
+A line across the page between two parts of a document.
+_Avoid_: Thematic break, divider, separator
+
 ### Window
 
 **Title bar**:
