@@ -237,8 +237,8 @@ export interface FormatMenu {
 }
 
 /**
- * Undo and redo in the text fields of the page, such as the one for a link. They keep the history of
- * the system. The document is not one of them: `EditorPort` has its own history.
+ * Undo and redo in the text fields of the page, such as the one for a link. Only the field that was
+ * used last has a history. The document is not one of them: `EditorPort` has its own history.
  */
 export interface FieldHistory {
   /** Whether there is something to undo or redo. Never without the focus in a text field. */

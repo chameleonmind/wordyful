@@ -34,6 +34,8 @@ const entryActionsOpen = ref(false)
 const activeOperation = ref<FileOperation>()
 const entryMenuStyle = ref({ top: '0px', left: '0px' })
 const operationName = ref('')
+/** Changes with each operation, so that its field does not undo or redo a name from another one. */
+const operationKey = ref(0)
 const operationDestination = ref('root')
 const operationError = ref('')
 const newWindowError = ref('')
@@ -156,6 +158,7 @@ function selectedParentPath(): string | null {
 function beginOperation(operation: FileOperation) {
   closeEntryMenu()
   activeOperation.value = operation
+  operationKey.value += 1
   operationError.value = ''
   operationName.value = operation === 'rename' ? (selectedEntry.value?.name ?? '') : ''
   operationDestination.value = selectedEntry.value?.parentPath ?? 'root'
@@ -483,6 +486,7 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
       }}</label>
       <input
         id="entry-name"
+        :key="operationKey"
         v-model="operationName"
         data-operation-focus
         type="text"
