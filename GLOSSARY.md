@@ -73,6 +73,10 @@ _Avoid_: Ordered list
 A line across the page between two parts of a document.
 _Avoid_: Thematic break, divider, separator
 
+**Formatting bar**:
+The small bar next to selected text or the caret with the controls for styles, bold, italic, inline code and links. It is only there when the writer asks for it, by selecting text with the pointer or with a shortcut.
+_Avoid_: Toolbar, formatting strip, bubble menu
+
 ### Window
 
 **Title bar**:
