@@ -4,6 +4,7 @@ import { MilkdownEditorAdapter } from '../src/adapters/milkdown/milkdown-adapter
 import { parseNormalizedAst, prepareDocument } from '../src/domain/markdown'
 
 import type { Node } from '@milkdown/kit/prose/model'
+import type { EditorCommand } from '../src/domain/contracts'
 
 /** Makes Milkdown's serializer throw on every paragraph until the returned function runs. */
 function breakParagraphs(root: HTMLElement): () => void {
@@ -218,5 +219,211 @@ describe('MilkdownEditorAdapter links', () => {
     adapter.onLinkRequest(requested)
     pressLinkShortcut()
     expect(requested).toHaveBeenCalledExactlyOnceWith({ href: 'old.md' })
+  })
+})
+
+describe('MilkdownEditorAdapter block commands', () => {
+  const adapter = new MilkdownEditorAdapter()
+  const root = document.createElement('div')
+  afterEach(() => adapter.destroy())
+
+  const bullet: EditorCommand = { type: 'toggle-bullet-list' }
+  const ordered: EditorCommand = { type: 'toggle-ordered-list' }
+  const paragraph: EditorCommand = { type: 'set-block', block: 'paragraph' }
+  const heading: EditorCommand = { type: 'set-block', block: 'heading', level: 2 }
+  const quote: EditorCommand = { type: 'set-block', block: 'blockquote' }
+  const code: EditorCommand = { type: 'set-block', block: 'code' }
+  const rule: EditorCommand = { type: 'insert-thematic-break' }
+  const undo: EditorCommand = { type: 'undo' }
+
+  /**
+   * Loads text in which `|` stands for the caret, or for both ends of the selection. Returns how it
+   * would be saved.
+   */
+  async function load(marked: string) {
+    const markdown = marked.replace(/\|/g, '')
+    await adapter.mount(root)
+    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown: marked })
+    const editor = root.querySelector('.ProseMirror') as HTMLElement & {
+      pmViewDesc: { node: Node }
+    }
+    const ends: number[] = []
+    editor.pmViewDesc.node.descendants((node, position) => {
+      if (!node.isText) return
+      for (const { index } of node.text!.matchAll(/\|/g)) ends.push(position + index - ends.length)
+    })
+    const [anchor, head = anchor] = ends as [number, number?]
+    const selection = { anchor, head }
+    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown, selection })
+    return markdownNow()
+  }
+
+  function markdownNow() {
+    const saved = adapter.serialize()
+    if (!saved.ok) throw new Error(saved.reason)
+    return saved.markdown
+  }
+
+  function press(key: string, modifiers: { shiftKey?: boolean; altKey?: boolean }) {
+    const mac = /Mac/.test(navigator.platform)
+    const event = new KeyboardEvent('keydown', {
+      key,
+      metaKey: mac,
+      ctrlKey: !mac,
+      bubbles: true,
+      cancelable: true,
+      ...modifiers,
+    })
+    root.querySelector('.ProseMirror')!.dispatchEvent(event)
+    return event
+  }
+
+  it.each<[string, string, EditorCommand, string]>([
+    // Lists
+    ['makes a bullet list', 'a|\n', bullet, '- a\n'],
+    ['makes an ordered list', 'a|\n', ordered, '1. a\n'],
+    ['turns a bullet list off', '- a|\n', bullet, 'a\n'],
+    ['turns an ordered list off', '3. a|\n', ordered, 'a\n'],
+    ['turns off the item with the caret only', '- a\n- b|\n- c\n', bullet, '- a\n\nb\n\n- c\n'],
+    ['turns off several items', '- |a\n- b|\n- c\n', bullet, 'a\n\nb\n\n- c\n'],
+    ['turns off several lists', '- |a\n\nb\n\n1. c|\n', paragraph, 'a\n\nb\n\nc\n'],
+    ['switches a list to ordered', '- a\n- b|\n- c\n', ordered, '1. a\n2. b\n3. c\n'],
+    ['switches a list to bullets', '4. a|\n5. b\n', bullet, '- a\n- b\n'],
+    ['switches the inner list only', '- a\n  - b|\n- c\n', ordered, '- a\n  1. b\n- c\n'],
+    ['switches selected lists', '1. |a\n   1. b|\n', bullet, '- a\n  - b\n'],
+    ['makes an item of each paragraph', '|a\n\nb|\n', bullet, '- a\n- b\n'],
+    ['makes an item of a heading', '# a|\n', bullet, '- a\n'],
+    ['adds a paragraph to a selected list', '|a\n\n1. b|\n', bullet, '- a\n- b\n'],
+    [
+      'makes a turned off item part of its list again',
+      '- a\n\nb|\n\n- c\n',
+      bullet,
+      '- a\n- b\n- c\n',
+    ],
+    ['goes on with the numbers of a list', '3. a\n\nb|\n', ordered, '3. a\n4. b\n'],
+    ['keeps the start of the next list', 'a|\n\n5. b\n', ordered, '1. a\n\n5) b\n'],
+    ['makes a list in a quote', '> a|\n', bullet, '> - a\n'],
+    ['turns off a list in a quote', '> - a|\n', bullet, '> a\n'],
+    ['takes a nested item one level out', '- a\n  - b|\n', bullet, '- a\n- b\n'],
+    // An item cannot start with the list that follows, so the text stays in the outer item.
+    [
+      'turns off a nested list before another',
+      '- a\n  - b|\n\n  1. c\n',
+      bullet,
+      '- a\n\n  b\n\n  1. c\n',
+    ],
+    ['turns off a list that starts with a heading', '- # a|\n', bullet, '# a\n'],
+    // Quotes
+    ['makes a quote', 'a|\n', quote, '> a\n'],
+    ['turns a quote off', '> a|\n', quote, 'a\n'],
+    ['turns off the inner quote', '> > a|\n', quote, '> a\n'],
+    ['takes one paragraph out of a quote', '> a\n>\n> b|\n', quote, '> a\n\nb\n'],
+    ['makes one quote with a rule in it', '|a\n\n---\n\nb|\n', quote, '> a\n>\n> ---\n>\n> b\n'],
+    ['adds text to a selected quote', '> |a\n\nb|\n', quote, '> a\n>\n> b\n'],
+    ['turns off a quote in a list', '- > a|\n', quote, '- a\n'],
+    // Paragraphs, headings and code
+    ['turns a heading into a paragraph', '# a|\n', paragraph, 'a\n'],
+    ['turns a list into paragraphs', '- |a\n- b|\n', paragraph, 'a\n\nb\n'],
+    ['turns a quote into a paragraph', '> a|\n', paragraph, 'a\n'],
+    ['takes a heading in a quote away first', '> # a|\n', paragraph, '> a\n'],
+    ['takes a heading in a list away first', '- # a|\n', paragraph, '- a\n'],
+    ['makes several headings', '|a\n\n# b|\n', heading, '## a\n\n## b\n'],
+    ['makes a heading in a quote', '> a|\n', heading, '> ## a\n'],
+    ['makes code of a paragraph', 'a|\n', code, '```\na\n```\n'],
+    ['leaves out a block without selected text', '|a\n\n|b\n', heading, '## a\n\nb\n'],
+    // Thematic breaks
+    ['puts a rule before a paragraph', '|a\n', rule, '---\n\na\n'],
+    ['puts a rule in a paragraph', 'a|b\n', rule, 'a\n\n---\n\nb\n'],
+    ['puts a rule after a paragraph', 'a|\n\nb\n', rule, 'a\n\n---\n\nb\n'],
+  ])('%s, in one step to undo', async (_, marked, command, expected) => {
+    const before = await load(marked)
+    expect(adapter.unavailableReason(command)).toBeUndefined()
+    expect(adapter.execute(command)).toEqual({ applied: true })
+    expect(markdownNow()).toBe(expected)
+
+    adapter.execute(undo)
+    expect(markdownNow()).toBe(before)
+    expect(adapter.unavailableReason(undo)).toBeDefined()
+  })
+
+  it.each<[string, string, EditorCommand, string]>([
+    ['a heading on a list item', '- a|\n', heading, 'Turn the list off first'],
+    ['a quote on a list item', '- a|\n', quote, 'Turn the list off first'],
+    ['a code block on a list item', '1. a|\n', code, 'Turn the list off first'],
+    ['a heading on a paragraph and a list', '|a\n\n- b|\n', heading, 'Turn the list off first'],
+    ['a quote on a list in a quote', '> - a|\n', quote, 'Turn the list off first'],
+    ['a list of a paragraph and code', '|a\n\n```\nb|\n```\n', bullet, 'Turn it into a paragraph'],
+  ])('refuses %s with a reason', async (_, marked, command, reason) => {
+    const before = await load(marked)
+    expect(adapter.unavailableReason(command)).toContain(reason)
+    expect(adapter.execute(command)).toMatchObject({
+      applied: false,
+      reason: expect.stringContaining(reason),
+    })
+    expect(markdownNow()).toBe(before)
+    expect(adapter.unavailableReason(undo)).toBeDefined()
+  })
+
+  it.each<[string, string, EditorCommand]>([
+    ['a paragraph', 'a|\n', paragraph],
+    ['a heading of the same level', '## a|\n', heading],
+    ['code, which keeps its language', '```ts\na|\n```\n', code],
+  ])('accepts but does not change %s', async (_, marked, command) => {
+    const before = await load(marked)
+    const changed = vi.fn()
+    adapter.onChange(changed)
+    expect(adapter.execute(command)).toEqual({ applied: true })
+    expect(markdownNow()).toBe(before)
+    expect(changed).not.toHaveBeenCalled()
+    expect(adapter.unavailableReason(undo)).toBeDefined()
+  })
+
+  it('takes nested styles away one at a time', async () => {
+    await load('> - a\n>   - ## b|\n')
+    const steps = ['> - a\n>   - b\n', '> - a\n> - b\n', '> - a\n>\n> b\n', '> - a\n\nb\n']
+    for (const step of steps) {
+      adapter.execute(paragraph)
+      expect(markdownNow()).toBe(step)
+    }
+  })
+
+  it('undoes commands that follow each other quickly one by one', async () => {
+    await load('4. a|\n')
+    adapter.execute(bullet)
+    adapter.execute(bullet)
+    expect(markdownNow()).toBe('a\n')
+    adapter.execute(undo)
+    expect(markdownNow()).toBe('- a\n')
+    adapter.execute(undo)
+    expect(markdownNow()).toBe('4. a\n')
+  })
+
+  it('keeps the caret in the text, and moves it past a new rule', async () => {
+    await load('a|b\n')
+    adapter.execute(bullet)
+    // The start of the list, of the item and of the paragraph come before the "a".
+    expect(adapter.getSelection()).toMatchObject({ anchor: 4, head: 4, collapsed: true })
+    await load('ab|\n')
+    adapter.execute(rule)
+    // There is a paragraph after the rule to go on in, which is not saved while it is empty.
+    expect(adapter.getSelection()).toMatchObject({ anchor: 6, block: { type: 'paragraph' } })
+    expect(markdownNow()).toBe('ab\n\n---\n')
+  })
+
+  it.each([
+    ['7', { shiftKey: true }, ordered],
+    ['8', { shiftKey: true }, bullet],
+    ['0', { altKey: true }, paragraph],
+    ['2', { altKey: true }, heading],
+  ])('does the same with the shortcut %s %o', async (key, modifiers, command) => {
+    for (const marked of ['a|\n', '# a|\n', '- a|\n', '1. a|\n', '> a|\n', '|a\n\n- b|\n']) {
+      const before = await load(marked)
+      const { applied } = adapter.execute(command)
+      const expected = markdownNow()
+      await load(marked)
+      expect(press(key, modifiers).defaultPrevented).toBe(applied)
+      expect(markdownNow()).toBe(expected)
+      if (!applied) expect(expected).toBe(before)
+    }
   })
 })

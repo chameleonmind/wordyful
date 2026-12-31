@@ -239,6 +239,23 @@ export type EditorLoad =
       diagnostics: MarkdownDiagnostic[]
     }
 
+/** Changes the style of every block with selected text, or nothing if one of them does not allow it. */
+export type BlockCommand =
+  /**
+   * `paragraph` takes away one style at a time, from the innermost. `blockquote` turns a quote off
+   * again, and joins text to a quote right next to it.
+   */
+  | {
+      type: 'set-block'
+      block: 'paragraph' | 'heading' | 'blockquote' | 'code'
+      level?: 1 | 2 | 3
+    }
+  /**
+   * Turns the list off if all selected text is in this kind of list. Otherwise the lists of the
+   * other kind are switched, and each block outside a list becomes an item.
+   */
+  | { type: 'toggle-bullet-list' | 'toggle-ordered-list' }
+
 export type EditorCommand =
   | { type: 'toggle-strong' | 'toggle-emphasis' | 'toggle-inline-code' }
   /**
@@ -246,14 +263,8 @@ export type EditorCommand =
    * link. Without `title`, an existing link keeps the one it has.
    */
   | { type: 'set-link'; href: string; title?: string }
-  | {
-      type: 'set-block'
-      block: 'paragraph' | 'heading' | 'blockquote' | 'code'
-      level?: 1 | 2 | 3
-    }
-  | {
-      type: 'toggle-bullet-list' | 'toggle-ordered-list' | 'insert-thematic-break' | 'undo' | 'redo'
-    }
+  | BlockCommand
+  | { type: 'insert-thematic-break' | 'undo' | 'redo' }
 
 export type MarkState = 'active' | 'inactive' | 'mixed'
 
@@ -317,6 +328,11 @@ export interface EditorPort {
    */
   setTypewriterMode(enabled: boolean): void
   getSelection(): SelectionSnapshot
+  /**
+   * Why `execute` would refuse this command now, in words for the writer, or undefined if it would
+   * not. A command that has nothing to change, like a heading that is one already, is not refused.
+   */
+  unavailableReason(command: EditorCommand): string | undefined
   execute(command: EditorCommand): { applied: boolean; reason?: string }
   onChange(listener: (event: { revision: number }) => void): Unsubscribe
   /**
