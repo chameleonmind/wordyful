@@ -182,7 +182,6 @@ test('each use of the name field in the navigator starts a history of its own', 
   await byShortcut.redo(page)
   await expect(documentName).toHaveValue('Chapter')
 
-  // This is the same field, emptied by the page.
   await page.getByRole('button', { name: 'New folder' }).click()
   const folderName = page.getByRole('textbox', { name: 'New folder' })
   await expect(folderName).toBeFocused()
@@ -192,3 +191,51 @@ test('each use of the name field in the navigator starts a history of its own', 
   await expect(folderName).toHaveValue('')
   await expect(firstParagraph(page)).toContainText('Typed This')
 })
+
+test('redo does not bring a name from another use of the name field', async ({ page }) => {
+  await start(page)
+  await page.keyboard.press('Meta+Shift+o')
+  await page.getByRole('button', { name: 'New document' }).click()
+  const documentName = page.getByRole('textbox', { name: 'New document' })
+  await expect(documentName).toBeFocused()
+  await page.keyboard.type('Chapter')
+  await byShortcut.undo(page)
+  await expect(documentName).toHaveValue('')
+  await expectHistory(page, false, true)
+
+  await page.getByRole('button', { name: 'New folder' }).click()
+  const folderName = page.getByRole('textbox', { name: 'New folder' })
+  await expect(folderName).toBeFocused()
+  await expectHistory(page, false, false)
+  await byShortcut.redo(page)
+  await expect(folderName).toHaveValue('')
+})
+
+for (const undoneBefore of [false, true]) {
+  const when = undoneBefore ? ', after an undo in the document' : ''
+  // A context menu can ask for this, for example.
+  test(`undo that the browser asks for stays in the field${when}`, async ({ page }) => {
+    await start(page)
+    if (undoneBefore) {
+      await page.keyboard.press('Meta+z')
+      await page.keyboard.type('Typed ')
+    }
+    await openLinkPopover(page)
+    const field = linkField(page)
+    const ask = (id: 'undo' | 'redo') =>
+      page.evaluate((command) => document.execCommand(command), id)
+    await page.keyboard.type('abc')
+    await page.keyboard.press('ArrowLeft')
+    await page.keyboard.type('x')
+    await expect(field).toHaveValue('abxc')
+
+    // WebKit asks for all of its steps at once here, but the writer only asked for one.
+    await ask('undo')
+    await expect(field).toHaveValue('abc')
+    await expectHistory(page, true, true)
+    await ask('redo')
+    await expect(field).toHaveValue('abxc')
+    await expectHistory(page, true, false)
+    await expect(firstParagraph(page)).toContainText('Typed This')
+  })
+}

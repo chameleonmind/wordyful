@@ -31,6 +31,12 @@ function kindOf(inputType: string): 'typing' | 'deleting' | undefined {
   return /^deleteContent(Backward|Forward)$/.test(inputType) ? 'deleting' : undefined
 }
 
+/** What the browser is about to do with its own history, if anything. */
+function historyRequest(inputType: string): HistoryId | undefined {
+  if (inputType === 'historyUndo') return 'undo'
+  return inputType === 'historyRedo' ? 'redo' : undefined
+}
+
 function historyShortcut(event: KeyboardEvent): HistoryId | undefined {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return undefined
   if (event.key.toLowerCase() !== 'z') return undefined
@@ -51,6 +57,8 @@ export class BrowserFieldHistory implements FieldHistory {
   /** What the last step can still grow by. */
   private open: ReturnType<typeof kindOf>
   private composing = false
+  /** Whether this request of the browser to undo or redo was answered already. */
+  private answered = false
 
   constructor() {
     document.addEventListener('focusin', ({ target }) => this.follow(textField(target)))
@@ -119,9 +127,18 @@ export class BrowserFieldHistory implements FieldHistory {
 
   private onBeforeInput(event: InputEvent) {
     const field = textField(event.target)
-    // The browser's own history, for example from its context menu, does not know these steps.
-    if (field && event.inputType.startsWith('history')) event.preventDefault()
-    else this.prepare(field)
+    const id = historyRequest(event.inputType)
+    if (!field || !id) {
+      this.prepare(field)
+      return
+    }
+    // For example from a context menu. The steps that the browser knows are not the ones here.
+    event.preventDefault()
+    // WebKit can send several of these at once, although the writer only asked for one step.
+    if (this.answered) return
+    this.answered = true
+    window.setTimeout(() => (this.answered = false), 0)
+    this.run(id)
   }
 
   /** Remembers the field right before a change. */
