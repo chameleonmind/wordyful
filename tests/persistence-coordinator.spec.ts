@@ -8,16 +8,10 @@ import { PersistenceCoordinator } from '../src/application/persistence-coordinat
 import { prepareDocument } from '../src/domain/markdown'
 
 import type { AtomicWriteRequest, FileSnapshot, SerializeResult } from '../src/domain/contracts'
-import type { SelectionSnapshot } from '../src/domain/contracts'
+import type { TextSelection } from '../src/domain/contracts'
 
 const encoder = new TextEncoder()
-const selection: SelectionSnapshot = {
-  anchor: 1,
-  head: 1,
-  collapsed: true,
-  marks: { strong: 'inactive', emphasis: 'inactive', link: 'inactive', inlineCode: 'inactive' },
-  block: { type: 'paragraph' },
-}
+const selection: TextSelection = { anchor: 1, head: 1 }
 
 async function harness(source = '# Draft\n') {
   const filesystem = new InMemoryWorkspaceFilesystem({

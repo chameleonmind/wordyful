@@ -4,9 +4,14 @@ import { InMemoryFormatMenu } from '../src/adapters/in-memory/format-menu'
 import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
 import { MilkdownEditorAdapter } from '../src/adapters/milkdown/milkdown-adapter'
 import { connectFormatMenu } from '../src/application/format-menu'
-import { formattingItems } from '../src/domain/formatting'
+import { formattingItems, styleOf } from '../src/domain/formatting'
 
-import type { FieldHistory, FormatMenuItemId, FormattingId } from '../src/domain/contracts'
+import type {
+  FieldHistory,
+  FormatMenuItemId,
+  FormatMenuState,
+  FormattingId,
+} from '../src/domain/contracts'
 
 // With the focus the editor scrolls to the selection and draws the caret. jsdom has no layout.
 Object.assign(Range.prototype, {
@@ -23,6 +28,7 @@ describe('connectFormatMenu', () => {
     run: vi.fn<FieldHistory['run']>(),
     onChange: () => () => undefined,
   }
+  const onShow = vi.fn<(state: FormatMenuState) => void>()
   let readOnly = false
   let editor: MilkdownEditorAdapter
   let menu: InMemoryFormatMenu
@@ -43,6 +49,7 @@ describe('connectFormatMenu', () => {
       menu,
       scheduler,
       readOnly: () => readOnly,
+      onShow,
     })
     await editor.mount(root)
   })
@@ -185,6 +192,52 @@ describe('connectFormatMenu', () => {
     menu.choose('redo')
     expect(fieldHistory.run.mock.calls).toEqual([['undo'], ['redo']])
     expect(markdownNow()).toBe('# one two\n')
+  })
+
+  it('shows the formatting bar, unless there is no text to edit', async () => {
+    const requested = vi.fn()
+    editor.onFormattingBarRequest(requested)
+    await open('one two\n', 1)
+    expect(item('formatting-bar')).toEqual({ enabled: true, state: 'inactive', tooltip: null })
+    menu.choose('formatting-bar')
+    expect(requested).toHaveBeenCalledOnce()
+
+    field.focus()
+    await settle()
+    expect(item('formatting-bar')).toMatchObject({ enabled: false, tooltip: null })
+    menu.choose('formatting-bar')
+    await editor.load({ mode: 'read-only-unsupported', source: 'a', diagnostics: [] })
+    readOnly = true
+    connection.update()
+    await settle()
+    expect(item('formatting-bar')).toMatchObject({
+      enabled: false,
+      tooltip: 'Document is read-only.',
+    })
+    expect(requested).toHaveBeenCalledOnce()
+  })
+
+  it('stays as it is while the controls for the text have the focus', async () => {
+    await open('one **two**\n', 5, 8)
+    const before = menu.shown.at(-1)
+    editor.setControlsFocused(true)
+    field.focus()
+    await settle()
+    expect(menu.shown.at(-1)).toEqual(before)
+    menu.choose('bold')
+    expect(markdownNow()).toBe('one two\n')
+  })
+
+  it('hands the same state to other controls, and runs what is chosen there', async () => {
+    await open('> ## one\n', 3)
+    expect(onShow).toHaveBeenLastCalledWith(menu.shown.at(-1))
+    expect(styleOf(onShow.mock.lastCall![0])?.name).toBe('Heading 2')
+
+    connection.choose('bullet-list')
+    // Without waiting for the next frame.
+    connection.refresh()
+    expect(styleOf(onShow.mock.lastCall![0])?.name).toBe('Bullet List')
+    expect(onShow).toHaveBeenLastCalledWith(menu.shown.at(-1))
   })
 
   it('ignores a choice that comes after the text lost the focus', async () => {

@@ -1,6 +1,6 @@
 import { Plugin, PluginKey } from '@milkdown/kit/prose/state'
 import { Decoration, DecorationSet } from '@milkdown/kit/prose/view'
-import { $prose, $useKeymap } from '@milkdown/kit/utils'
+import { $prose } from '@milkdown/kit/utils'
 
 import { markState, withoutOuterSpaces } from './marks'
 
@@ -60,13 +60,6 @@ export function linkTarget(state: EditorState): LinkTarget | undefined {
 export function linkState(state: EditorState): FormattingState {
   if (!state.selection.empty) return markState(state, state.schema.marks.link!)
   return linkTarget(state) ? 'active' : 'inactive'
-}
-
-/** `requestLink` returns whether there is anything to link. */
-export function createLinkKeymap(requestLink: () => boolean) {
-  return $useKeymap('wordyfulLink', {
-    Link: { shortcuts: 'Mod-k', command: () => requestLink },
-  })
 }
 
 const highlightKey = new PluginKey<LinkTarget | null>('wordyful-link-highlight')

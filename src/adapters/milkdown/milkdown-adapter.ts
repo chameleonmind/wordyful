@@ -8,8 +8,9 @@ import {
   rootCtx,
 } from '@milkdown/kit/core'
 import { history, redoCommand, undoCommand } from '@milkdown/kit/plugin/history'
-import { getMarkdown } from '@milkdown/kit/utils'
-import { TextSelection as ProseTextSelection } from '@milkdown/kit/prose/state'
+import { keydownHandler } from '@milkdown/kit/prose/keymap'
+import { Plugin, PluginKey, TextSelection as ProseTextSelection } from '@milkdown/kit/prose/state'
+import { $prose, getMarkdown } from '@milkdown/kit/utils'
 
 import {
   blockCommandRefusal,
@@ -21,36 +22,30 @@ import {
 } from './blocks'
 import { DrawnCaret } from './caret'
 import { createCoveredTopPlugin } from './covered-top'
-import {
-  createLinkHighlightPlugin,
-  createLinkKeymap,
-  highlightLink,
-  linkState,
-  linkTarget,
-} from './link'
-import {
-  markCommandRefusal,
-  markCommandState,
-  markRefusal,
-  markState,
-  runMarkCommand,
-} from './marks'
+import { createLinkHighlightPlugin, highlightLink, linkState, linkTarget } from './link'
+import { markCommandRefusal, markCommandState, markRefusal, runMarkCommand } from './marks'
 import {
   createCaretPlugin,
   createObserverPlugin,
   createSafePastePlugin,
   createTypewriterPlugin,
   editingKeymap,
-  formattingKeymap,
-  historyGuard,
   isSafeLinkDestination,
   supportedBehaviorPlugins,
   supportedCommandPlugins,
   supportedInputRulePlugins,
   supportedSchemaPlugins,
+  unfocusedGuard,
 } from './plugins'
+import {
+  createSelectingPlugin,
+  createSelectionHighlightPlugin,
+  highlightSelection,
+  selectionLines,
+} from './selecting'
 import { TypewriterController } from './typewriter'
 import { createTypingPlugin } from './typing'
+import { formattingBarItem, formattingItems } from '../../domain/formatting'
 
 import type { EditorState } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
@@ -61,10 +56,10 @@ import type {
   EditorPort,
   LinkRequest,
   FormattingState,
-  SelectionSnapshot,
+  SelectionLines,
   SerializeResult,
-  SupportedBlock,
   TextCoordinates,
+  TextSelection,
   Unsubscribe,
 } from '../../domain/contracts'
 
@@ -74,74 +69,8 @@ const milkdownCommands = {
   redo: redoCommand,
 }
 
-const emptySelection: SelectionSnapshot = {
-  anchor: 0,
-  head: 0,
-  collapsed: true,
-  marks: {
-    strong: 'inactive',
-    emphasis: 'inactive',
-    link: 'inactive',
-    inlineCode: 'inactive',
-  },
-  block: { type: 'paragraph' },
-}
-
-function blockAt(state: EditorState, position: number): SupportedBlock {
-  const resolved = state.doc.resolve(Math.max(0, Math.min(position, state.doc.content.size)))
-  let paragraph: SupportedBlock = { type: 'paragraph' }
-  for (let depth = resolved.depth; depth >= 0; depth -= 1) {
-    const node = resolved.node(depth)
-    if (node.type.name === 'heading')
-      return { type: 'heading', level: node.attrs.level as 1 | 2 | 3 }
-    if (node.type.name === 'code_block') {
-      const info = [node.attrs.language, node.attrs.meta].filter(Boolean).join(' ')
-      return { type: 'code', info }
-    }
-    if (node.type.name === 'bullet_list') return { type: 'bullet-list' }
-    if (node.type.name === 'ordered_list')
-      return { type: 'ordered-list', start: Number(node.attrs.order ?? 1) }
-    if (node.type.name === 'blockquote') return { type: 'blockquote' }
-    if (node.type.name === 'paragraph') paragraph = { type: 'paragraph' }
-  }
-  return paragraph
-}
-
-function sameBlock(left: SupportedBlock, right: SupportedBlock): boolean {
-  return JSON.stringify(left) === JSON.stringify(right)
-}
-
-function selectionSnapshot(view: EditorView): SelectionSnapshot {
-  const { state } = view
-  const { anchor, head, empty, from, to } = state.selection
-  const { strong, emphasis, link, inlineCode } = state.schema.marks
-  const startBlock = blockAt(state, from)
-  const endBlock = blockAt(state, Math.max(from, to - 1))
-  const snapshot: SelectionSnapshot = {
-    anchor,
-    head,
-    collapsed: empty,
-    marks: {
-      strong: markState(state, strong!),
-      emphasis: markState(state, emphasis!),
-      link: markState(state, link!),
-      inlineCode: markState(state, inlineCode!),
-    },
-    block: sameBlock(startBlock, endBlock) ? startBlock : 'mixed',
-  }
-
-  try {
-    const coordinates = view.coordsAtPos(head)
-    snapshot.coordinates = {
-      left: coordinates.left,
-      top: coordinates.top,
-      bottom: coordinates.bottom,
-    }
-  } catch {
-    // Coordinates are optional before layout or in a headless DOM.
-  }
-  return snapshot
-}
+/** The keys that the editor has for these itself, which only work with the focus in the text. */
+const historyShortcuts = { 'Mod-z': 'undo', 'Shift-Mod-z': 'redo', 'Mod-y': 'redo' } as const
 
 function linkRefusal(state: EditorState, destination: string): string | undefined {
   const target = linkTarget(state)
@@ -163,13 +92,32 @@ export class MilkdownEditorAdapter implements EditorPort {
   private suppressEvents = true
   /** The text of the open link request. */
   private linkRequest?: LinkTarget
+  private controlsFocused = false
   private readonly caret = new DrawnCaret()
   private readonly typewriter = new TypewriterController(this.caret)
   private readonly changeListeners = new Set<(event: { revision: number }) => void>()
   private readonly typingListeners = new Set<() => void>()
-  private readonly selectionListeners = new Set<(selection: SelectionSnapshot) => void>()
+  private readonly pointerSelectionListeners = new Set<() => void>()
+  private readonly selectionLeftListeners = new Set<() => void>()
   private readonly commandStateListeners = new Set<() => void>()
+  private readonly formattingBarListeners = new Set<() => void>()
   private readonly linkListeners = new Set<(request: LinkRequest | null) => void>()
+  private readonly handleShortcut = keydownHandler({
+    ...Object.fromEntries(
+      formattingItems.flatMap(({ shortcut, command }) => {
+        if (!shortcut) return []
+        const asksFirst = command.type === 'set-link'
+        return [[shortcut, () => (asksFirst ? this.requestLink() : this.execute(command).applied)]]
+      }),
+    ),
+    ...Object.fromEntries(
+      Object.entries(historyShortcuts).map(([shortcut, type]) => [
+        shortcut,
+        () => this.execute({ type }).applied,
+      ]),
+    ),
+    [formattingBarItem.shortcut]: () => this.requestFormattingBar(),
+  })
 
   async mount(root: HTMLElement): Promise<void> {
     this.root = root
@@ -247,13 +195,31 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.typewriter.setEnabled(enabled)
   }
 
-  getSelection(): SelectionSnapshot {
-    return this.view ? selectionSnapshot(this.view) : structuredClone(emptySelection)
+  getSelection(): TextSelection {
+    const { anchor, head } = this.view?.state.selection ?? { anchor: 0, head: 0 }
+    return { anchor, head }
+  }
+
+  getSelectionLines(): SelectionLines | undefined {
+    const { view } = this
+    return view && selectionLines(view, this.caret.sideAt(view.state.selection.head))
   }
 
   acceptsCommands(): boolean {
     const { view } = this
-    return this.mode === 'editable' && Boolean(view?.hasFocus()) && !view!.composing
+    if (this.mode !== 'editable' || !view || view.composing) return false
+    return this.controlsFocused || view.hasFocus()
+  }
+
+  setControlsFocused(focused: boolean): void {
+    if (focused === this.controlsFocused) return
+    this.controlsFocused = focused
+    if (this.view) highlightSelection(this.view, focused)
+    this.emitCommandState()
+  }
+
+  runShortcut(event: KeyboardEvent): boolean {
+    return this.view !== undefined && this.handleShortcut(this.view, event)
   }
 
   commandState(command: EditorCommand): FormattingState {
@@ -337,9 +303,14 @@ export class MilkdownEditorAdapter implements EditorPort {
     return () => this.typingListeners.delete(listener)
   }
 
-  onSelectionChange(listener: (selection: SelectionSnapshot) => void): Unsubscribe {
-    this.selectionListeners.add(listener)
-    return () => this.selectionListeners.delete(listener)
+  onPointerSelection(listener: () => void): Unsubscribe {
+    this.pointerSelectionListeners.add(listener)
+    return () => this.pointerSelectionListeners.delete(listener)
+  }
+
+  onSelectionLeft(listener: () => void): Unsubscribe {
+    this.selectionLeftListeners.add(listener)
+    return () => this.selectionLeftListeners.delete(listener)
   }
 
   onCommandStateChange(listener: () => void): Unsubscribe {
@@ -350,6 +321,17 @@ export class MilkdownEditorAdapter implements EditorPort {
   onLinkRequest(listener: (request: LinkRequest | null) => void): Unsubscribe {
     this.linkListeners.add(listener)
     return () => this.linkListeners.delete(listener)
+  }
+
+  onFormattingBarRequest(listener: () => void): Unsubscribe {
+    this.formattingBarListeners.add(listener)
+    return () => this.formattingBarListeners.delete(listener)
+  }
+
+  requestFormattingBar(): boolean {
+    if (!this.view || this.view.composing || this.mode !== 'editable') return false
+    this.formattingBarListeners.forEach((listener) => listener())
+    return true
   }
 
   requestLink(): boolean {
@@ -388,8 +370,10 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.root?.replaceChildren()
     this.changeListeners.clear()
     this.typingListeners.clear()
-    this.selectionListeners.clear()
+    this.pointerSelectionListeners.clear()
+    this.selectionLeftListeners.clear()
     this.commandStateListeners.clear()
+    this.formattingBarListeners.clear()
     this.linkListeners.clear()
   }
 
@@ -403,9 +387,6 @@ export class MilkdownEditorAdapter implements EditorPort {
         this.revision += 1
         const event = { revision: this.revision }
         this.changeListeners.forEach((listener) => listener(event))
-      },
-      onSelectionChange: (view) => {
-        if (!this.suppressEvents) this.emitSelection(view)
       },
       onCommandStateChange: () => this.emitCommandState(),
     })
@@ -438,11 +419,18 @@ export class MilkdownEditorAdapter implements EditorPort {
       .use(supportedCommandPlugins)
       .use(supportedInputRulePlugins)
       .use(supportedBehaviorPlugins)
-      .use(historyGuard)
+      .use(unfocusedGuard)
       .use(history)
-      .use(formattingKeymap)
-      .use(createLinkKeymap(() => this.requestLink()))
+      .use(this.createShortcutsPlugin())
       .use(createLinkHighlightPlugin())
+      .use(createSelectionHighlightPlugin())
+      .use(
+        createSelectingPlugin({
+          onPointerSelection: () =>
+            this.pointerSelectionListeners.forEach((listener) => listener()),
+          onSelectionLeft: () => this.emitSelectionLeft(),
+        }),
+      )
       .use(createSafePastePlugin())
       .use(createTypewriterPlugin(this.typewriter))
       .use(createCaretPlugin(this.caret))
@@ -479,9 +467,18 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.commandStateListeners.forEach((listener) => listener())
   }
 
-  private emitSelection(view: EditorView) {
-    const snapshot = selectionSnapshot(view)
-    this.selectionListeners.forEach((listener) => listener(snapshot))
+  private emitSelectionLeft() {
+    this.selectionLeftListeners.forEach((listener) => listener())
+  }
+
+  private createShortcutsPlugin() {
+    return $prose(
+      () =>
+        new Plugin({
+          key: new PluginKey('wordyful-shortcuts'),
+          props: { handleKeyDown: this.handleShortcut },
+        }),
+    )
   }
 
   private setLink(view: EditorView, command: Extract<EditorCommand, { type: 'set-link' }>) {
@@ -502,6 +499,8 @@ export class MilkdownEditorAdapter implements EditorPort {
 
   private async destroyEditor() {
     this.cancelLinkRequest()
+    this.emitSelectionLeft()
+    this.controlsFocused = false
     this.view = undefined
     this.emitCommandState()
     if (this.editor) await this.editor.destroy(true)

@@ -17,7 +17,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 | 3. Workspace and file lifecycle              | In code                                                          |
 | 4. Safe Markdown editor                      | In code                                                          |
 | 5. Autosave, metadata, and external changes  | In code                                                          |
-| 6. Typewriter mode and formatting controls   | Partial: typewriter mode and shortcuts; no formatting toolbar    |
+| 6. Typewriter mode and formatting controls   | In code                                                          |
 | 7. macOS hardening and MVP release           | Not started                                                      |
 | 8. Clipboard, export, and broader platforms  | Not started                                                      |
 
@@ -30,6 +30,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 - **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why and offers to open the file in your default editor, so Wordyful never rewrites syntax it does not understand.
 - **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, the window closes, or you quit the app. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten. On macOS, a file keeps its Finder tags, other extended attributes, access control list, creation date and hidden flag.
 - **Conflict handling and recovery.** Clean files reload automatically when they change on disk. If you have unsaved edits when that happens, autosave pauses and you choose to keep editing, save a copy, or reload. A recovery draft is kept until each write succeeds, and Wordyful offers it back if it differs from the file on disk.
+- **Formatting next to the text.** Select text with the pointer and a small bar appears next to it, with paragraph styles, bold, italic, inline code and links. It is gone as soon as you go on writing. A shortcut opens it from the keyboard, also without selected text. On macOS, the Format menu has the same commands.
 - **Typewriter mode.** Keeps the line you are typing at a fixed height in the window. It is on by default, and you can turn it off for a workspace in the workspace settings.
 - **A title bar that steps aside.** It holds the document name, the save status and the buttons, and fades out while you type. Move the pointer near the top of the window to bring it back, or turn the fading off for a workspace in the workspace settings.
 - **Picks up where you left off.** Starts with the workspace you used last and its last open document, with the cursor where it was. The cursor and scroll position are remembered for each document.
@@ -65,6 +66,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 | ⌘⇧7 / ⌘⇧8 | Numbered list / bullet list                    |
 | ⌘⌥0       | Paragraph                                      |
 | ⌘⌥1–3     | Heading 1–3                                    |
+| ⌃⇧P       | Open or close the formatting bar (Esc closes)  |
 
 Markdown input rules also work as you type: `# `–`### `, `> `, `- `, `1. `, ` ``` `, `---`, `*italic*`, `**bold**`, and `` `code` ``.
 

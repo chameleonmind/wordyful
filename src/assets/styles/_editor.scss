@@ -239,7 +239,7 @@
   text-underline-offset: 0.16em;
 }
 
-.editor-root .ProseMirror .link-target {
+.editor-root .ProseMirror :is(.link-target, .selection-highlight) {
   border-radius: 3px;
   background: var(--primary-soft);
 }

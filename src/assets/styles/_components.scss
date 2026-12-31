@@ -639,6 +639,107 @@
   background: oklch(0.41 0.14 38);
 }
 
+.formatting-bar {
+  position: fixed;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+  border-radius: 9px;
+  padding: 0.25rem;
+  background: var(--paper);
+  box-shadow: 0 4px 8px oklch(0.16 0.015 140 / 0.14);
+  user-select: none;
+  animation: reveal-entry-menu 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.formatting-control {
+  position: relative;
+  display: grid;
+  width: 2rem;
+  height: 2rem;
+  flex: none;
+  place-items: center;
+  border-radius: 6px;
+}
+
+.formatting-bar button:focus-visible {
+  outline-offset: -2px;
+}
+
+// As wide as the longest name, so that the other controls keep their place.
+.formatting-style {
+  display: flex;
+  width: 8rem;
+  align-items: center;
+  justify-content: space-between;
+  margin-right: 0.15rem;
+  padding: 0 0.35rem 0 0.6rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+:is(.formatting-control, .formatting-styles button):is(:hover, [aria-expanded='true']) {
+  background: var(--surface);
+}
+
+.formatting-control[aria-pressed='true'] {
+  color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: inset 0 0 0 1px oklch(0.72 0.06 140);
+}
+
+.formatting-control[aria-pressed='mixed']::after {
+  position: absolute;
+  bottom: 0.2rem;
+  width: 0.6rem;
+  border-top: 1.5px solid currentcolor;
+  content: '';
+}
+
+:is(.formatting-control, .formatting-styles button)[aria-disabled='true'] {
+  color: oklch(0.7 0.01 140);
+  background: none;
+  cursor: default;
+}
+
+.formatting-styles {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 11rem;
+  overflow: auto;
+  border-radius: 9px;
+  padding: 0.25rem;
+  background: var(--paper);
+  box-shadow: 0 4px 8px oklch(0.16 0.015 140 / 0.14);
+}
+
+.formatting-styles.opens-above {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.formatting-styles button {
+  display: flex;
+  width: 100%;
+  min-height: 1.9rem;
+  align-items: center;
+  gap: 0.45rem;
+  border-radius: 6px;
+  padding: 0.3rem 0.5rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-align: left;
+}
+
+.formatting-styles svg {
+  width: 0.95rem;
+  height: 0.95rem;
+  flex: none;
+}
+
 .link-popover {
   position: fixed;
   z-index: 6;

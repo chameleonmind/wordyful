@@ -209,7 +209,7 @@ export interface WindowAdapter {
   requestClose(handler: () => Promise<CloseDecision>): Unsubscribe
 }
 
-/** How an item of the menu looks. */
+/** How an item of the menu looks, or the control for the same command in the formatting bar. */
 export interface FormatMenuItem {
   enabled: boolean
   /** A check mark for `active`, a dash for `mixed`. */
@@ -221,7 +221,8 @@ export interface FormatMenuItem {
 /** Undo and Redo. The system lists them in the Edit menu, so `formattingItems` has neither. */
 export type HistoryId = 'undo' | 'redo'
 
-export type FormatMenuItemId = FormattingId | HistoryId
+/** `formatting-bar` shows the formatting bar. It is not a command for the text. */
+export type FormatMenuItemId = FormattingId | HistoryId | 'formatting-bar'
 
 export type FormatMenuState = Record<FormatMenuItemId, FormatMenuItem>
 
@@ -333,28 +334,20 @@ export type FormattingId =
   | 'link'
   | 'horizontal-rule'
 
-export type SupportedBlock =
-  | { type: 'paragraph' }
-  | { type: 'heading'; level: 1 | 2 | 3 }
-  | { type: 'blockquote' }
-  | { type: 'bullet-list' }
-  | { type: 'ordered-list'; start: number }
-  | { type: 'code'; info: string }
-
-export interface SelectionSnapshot {
-  anchor: number
-  head: number
-  collapsed: boolean
-  marks: Record<'strong' | 'emphasis' | 'link' | 'inlineCode', FormattingState>
-  block: SupportedBlock | 'mixed'
-  coordinates?: TextCoordinates
-}
-
 /** Where a piece of text is in the window, in CSS pixels. */
 export interface TextCoordinates {
   left: number
   top: number
   bottom: number
+}
+
+/** The lines at both ends of the selected text. Without any, both are the line with the caret. */
+export interface SelectionLines {
+  /** `left` is where the selected text begins in the line. */
+  first: TextCoordinates
+  last: TextCoordinates
+  /** The one in which the writer stopped selecting. */
+  stoppedIn: 'first' | 'last'
 }
 
 /** The writer wants to link text and has to be asked where the link should point. */
@@ -392,12 +385,25 @@ export interface EditorPort {
    * off leaves the visible text where it is, as far as the ends of the document allow.
    */
   setTypewriterMode(enabled: boolean): void
-  getSelection(): SelectionSnapshot
+  getSelection(): TextSelection
+  /** Where the selection is in the window now, or undefined if it cannot be measured. */
+  getSelectionLines(): SelectionLines | undefined
   /**
-   * Whether commands from outside the editor act on the text now: it can be changed, has the focus
-   * in its window, which may be in the background, and no text is being composed.
+   * Whether commands from outside the editor act on the text now: it can be changed, it or its
+   * controls have the focus in the window, which may be in the background, and no text is being
+   * composed.
    */
   acceptsCommands(): boolean
+  /**
+   * Says whether controls outside the editor have the focus on behalf of the text. They count as
+   * part of it then, and the selected text is highlighted, because the selection is not drawn.
+   */
+  setControlsFocused(focused: boolean): void
+  /**
+   * Runs the shortcut for formatting, undo or redo that this key press is, as if it were pressed in
+   * the text. Returns false for any other key, and for a command that is unavailable.
+   */
+  runShortcut(event: KeyboardEvent): boolean
   /**
    * Whether the selected text has the style or format of this command, or is in a link. `active`
    * means that the command turns bold, italic or inline code off, and takes the text one level out
@@ -417,12 +423,26 @@ export interface EditorPort {
    * count.
    */
   onTyping(listener: () => void): Unsubscribe
-  onSelectionChange(listener: (selection: SelectionSnapshot) => void): Unsubscribe
+  /**
+   * The writer selected text with the pointer, and released the button. After a double-click this
+   * takes a moment longer, because a third click may follow.
+   */
+  onPointerSelection(listener: () => void): Unsubscribe
+  /**
+   * The writer went on from the selection: typed, pressed a mouse button in the text, or changed the
+   * text or the selection otherwise. Commands, undo and redo do not count, apart from a horizontal
+   * rule, which takes the caret to other text. This also happens when another document or version is
+   * loaded.
+   */
+  onSelectionLeft(listener: () => void): Unsubscribe
   /**
    * What `acceptsCommands`, `commandState` and `unavailableReason` return may have changed. This
    * happens on almost every keystroke, so ask for them once a frame at most.
    */
   onCommandStateChange(listener: () => void): Unsubscribe
+  /** Asks for the formatting bar, as its shortcut does. Returns false if there is no text to edit. */
+  requestFormattingBar(): boolean
+  onFormattingBarRequest(listener: () => void): Unsubscribe
   /**
    * Asks where a link should point, as the link shortcut does. Returns false if there is nothing to
    * link.

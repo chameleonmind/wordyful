@@ -282,11 +282,7 @@ describe('MilkdownEditorAdapter mark commands', () => {
   const bold: EditorCommand = { type: 'toggle-strong' }
   const italic: EditorCommand = { type: 'toggle-emphasis' }
   const code: EditorCommand = { type: 'toggle-inline-code' }
-  const markOf = { [bold.type]: 'strong', [italic.type]: 'emphasis', [code.type]: 'inlineCode' }
-
-  /** What the controls would show for this command. */
-  const stateOf = (command: EditorCommand) =>
-    adapter.getSelection().marks[markOf[command.type] as 'strong' | 'emphasis' | 'inlineCode']
+  const stateOf = (command: EditorCommand) => adapter.commandState(command)
 
   it.each<[string, string, EditorCommand, string]>([
     ['makes plain text bold', 'one |two| three\n', bold, 'one **two** three\n'],
@@ -416,7 +412,7 @@ describe('MilkdownEditorAdapter command states', () => {
 })
 
 describe('MilkdownEditorAdapter commands from outside', () => {
-  const { adapter, root, load } = createTestEditor()
+  const { adapter, root, load, markdownNow } = createTestEditor()
   const field = document.createElement('input')
   beforeEach(() => document.body.append(root, field))
   afterEach(async () => {
@@ -448,8 +444,103 @@ describe('MilkdownEditorAdapter commands from outside', () => {
     expect(adapter.acceptsCommands()).toBe(false)
   })
 
+  it('accepts them while the controls for the text have the focus', async () => {
+    await load('a |b| c\n')
+    field.focus()
+    expect(adapter.acceptsCommands()).toBe(false)
+    const highlighted = () => root.querySelector('.selection-highlight')?.textContent
+
+    adapter.setControlsFocused(true)
+    expect(adapter.acceptsCommands()).toBe(true)
+    // The browser does not draw the selection then.
+    expect(highlighted()).toBe('b')
+    adapter.execute({ type: 'toggle-strong' })
+    expect(highlighted()).toBe('b')
+    expect(markdownNow()).toBe('a **b** c\n')
+    editor().dispatchEvent(new CompositionEvent('compositionstart'))
+    expect(adapter.acceptsCommands()).toBe(false)
+    editor().dispatchEvent(new CompositionEvent('compositionend'))
+
+    adapter.setControlsFocused(false)
+    expect(adapter.acceptsCommands()).toBe(false)
+    expect(highlighted()).toBeUndefined()
+
+    adapter.setControlsFocused(true)
+    await adapter.load({ mode: 'read-only-unsupported', source: 'a', diagnostics: [] })
+    expect(adapter.acceptsCommands()).toBe(false)
+  })
+
+  it('runs the shortcuts for the text from the controls', async () => {
+    await load('|a|\n')
+    const mac = /Mac/.test(navigator.platform)
+    const run = (key: string, init: KeyboardEventInit = {}) =>
+      adapter.runShortcut(
+        new KeyboardEvent('keydown', { key, metaKey: mac, ctrlKey: !mac, ...init }),
+      )
+    const requested = vi.fn()
+    adapter.onLinkRequest(requested)
+
+    expect(run('b')).toBe(true)
+    expect(run('@', { altKey: true, keyCode: 50 })).toBe(true)
+    expect(markdownNow()).toBe('## **a**\n')
+    expect(run('z')).toBe(true)
+    expect(markdownNow()).toBe('**a**\n')
+    expect(run('Z', { shiftKey: true, keyCode: 90 })).toBe(true)
+    expect(markdownNow()).toBe('## **a**\n')
+    expect(run('k')).toBe(true)
+    expect(requested).toHaveBeenLastCalledWith({ href: null })
+
+    // Keys that would do something to the text are not for the controls.
+    for (const key of ['Backspace', 'Enter', 'a', ']']) expect(run(key)).toBe(false)
+    expect(markdownNow()).toBe('## **a**\n')
+  })
+
+  it('says when the writer goes on from the selection', async () => {
+    await load('a |b| c\n')
+    const left = vi.fn()
+    adapter.onSelectionLeft(left)
+    adapter.execute({ type: 'toggle-strong' })
+    adapter.execute({ type: 'set-block', block: 'blockquote' })
+    adapter.execute({ type: 'undo' })
+    adapter.execute({ type: 'redo' })
+    expect(left).not.toHaveBeenCalled()
+
+    await load('a caret|\n')
+    left.mockClear()
+    adapter.execute({ type: 'insert-thematic-break' })
+    expect(left).toHaveBeenCalledTimes(1)
+    left.mockClear()
+    await load('another document|\n')
+    expect(left).toHaveBeenCalled()
+  })
+
+  it('asks for the formatting bar with its shortcut, on any keyboard layout', async () => {
+    const requested = vi.fn()
+    adapter.onFormattingBarRequest(requested)
+    const press = (key: string) => {
+      const init = { key, keyCode: 80, ctrlKey: true, shiftKey: true }
+      const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true })
+      editor().dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    await load('a|\n')
+    expect(press('P')).toBe(true)
+    expect(press('З')).toBe(true)
+    expect(requested).toHaveBeenCalledTimes(2)
+
+    editor().dispatchEvent(new CompositionEvent('compositionstart'))
+    expect(adapter.requestFormattingBar()).toBe(false)
+    await adapter.load({ mode: 'read-only-unsupported', source: 'a', diagnostics: [] })
+    expect(adapter.requestFormattingBar()).toBe(false)
+    expect(requested).toHaveBeenCalledTimes(2)
+  })
+
   it.each<[string, () => unknown, () => unknown]>([
-    ['the caret moves into a style', () => adapter.getSelection().block, () => load('# a|\n')],
+    [
+      'the caret moves into a style',
+      () => adapter.commandState({ type: 'set-block', block: 'heading', level: 1 }),
+      () => load('# a|\n'),
+    ],
     [
       'bold is turned on for the text typed next',
       () => adapter.commandState({ type: 'toggle-strong' }),
@@ -670,11 +761,11 @@ describe('MilkdownEditorAdapter block commands', () => {
     await load('a|b\n')
     adapter.execute(bullet)
     // The start of the list, of the item and of the paragraph come before the "a".
-    expect(adapter.getSelection()).toMatchObject({ anchor: 4, head: 4, collapsed: true })
+    expect(adapter.getSelection()).toEqual({ anchor: 4, head: 4 })
     await load('ab|\n')
     adapter.execute(rule)
     // There is a paragraph after the rule to go on in, which is not saved while it is empty.
-    expect(adapter.getSelection()).toMatchObject({ anchor: 6, block: { type: 'paragraph' } })
+    expect(adapter.getSelection()).toEqual({ anchor: 6, head: 6 })
     expect(markdownNow()).toBe('ab\n\n---\n')
   })
 

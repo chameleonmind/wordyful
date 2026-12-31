@@ -4,6 +4,8 @@ import { liftListItem, wrapRangeInList } from '@milkdown/kit/prose/schema-list'
 import { EditorState, Selection, TextSelection } from '@milkdown/kit/prose/state'
 import { findWrapping, liftTarget } from '@milkdown/kit/prose/transform'
 
+import { asFormatting } from './selecting'
+
 import type { Node as ProseNode, NodeType, ResolvedPos } from '@milkdown/kit/prose/model'
 import type { Transaction } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
@@ -360,7 +362,7 @@ export function runBlockCommand(view: EditorView, command: BlockCommand): boolea
   plan.change(tr)
   removePlaceholders(tr, placeholdersOf(blocks))
   labelItems(tr, tr.mapping.map(from), tr.mapping.map(to))
-  if (tr.docChanged) view.dispatch(closeHistory(tr).scrollIntoView())
+  if (tr.docChanged) view.dispatch(asFormatting(closeHistory(tr)).scrollIntoView())
   return true
 }
 
