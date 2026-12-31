@@ -66,12 +66,13 @@ export function useFollowText(place: () => void): () => void {
     place()
     document.addEventListener('scroll', placeInNextFrame, true)
     window.addEventListener('resize', placeInNextFrame)
-    document.fonts.addEventListener('loadingdone', placeInNextFrame)
+    // WebKit does not always send `loadingdone`. A font that never loads moves nothing.
+    for (const font of document.fonts)
+      if (font.status !== 'loaded') font.loaded.then(placeInNextFrame, () => {})
   })
   onBeforeUnmount(() => {
     document.removeEventListener('scroll', placeInNextFrame, true)
     window.removeEventListener('resize', placeInNextFrame)
-    document.fonts.removeEventListener('loadingdone', placeInNextFrame)
   })
   return placeInNextFrame
 }

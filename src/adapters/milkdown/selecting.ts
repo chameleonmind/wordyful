@@ -18,7 +18,7 @@ export function asFormatting(transaction: Transaction): Transaction {
 }
 
 /** Whether a transaction means that the writer went on from the selection there was. */
-function leavesSelection(transaction: Transaction, { selection }: EditorState): boolean {
+function endsSelection(transaction: Transaction, { selection }: EditorState): boolean {
   // The last kind only follows from another transaction, which says more.
   if (
     transaction.getMeta(formattingKey) ||
@@ -39,7 +39,7 @@ class PointerSelecting {
   constructor(
     private readonly view: EditorView,
     /** How often the writer went on. */
-    private readonly timesLeft: () => number,
+    private readonly timesDone: () => number,
     private readonly onSelect: () => void,
   ) {
     const options = { capture: true, signal: this.listeners.signal }
@@ -76,12 +76,12 @@ class PointerSelecting {
       release.abort()
       // The browser and the editor only agree on the selection after this event.
       frame = requestAnimationFrame(() => {
-        const left = this.timesLeft()
+        const doneBefore = this.timesDone()
         const report = () => {
           const { selection } = view.state
           if (!(selection instanceof TextSelection) || selection.empty) return
           if (!inText && selection.eq(before)) return
-          if (this.timesLeft() === left) this.onSelect()
+          if (this.timesDone() === doneBefore) this.onSelect()
         }
         timer = window.setTimeout(report, clicks === 2 ? TRIPLE_CLICK_MS : 0)
       })
@@ -102,12 +102,12 @@ class PointerSelecting {
 /** Tells when the writer selects text with the pointer, and when they go on from the selection. */
 export function createSelectingPlugin(callbacks: {
   onPointerSelection: () => void
-  onSelectionLeft: () => void
+  onSelectionDone: () => void
 }) {
   /** How often the writer went on. */
   const key = new PluginKey<number>('wordyful-selecting')
-  const onLeft = () => {
-    callbacks.onSelectionLeft()
+  const onDone = () => {
+    callbacks.onSelectionDone()
     return false
   }
   return $prose(
@@ -117,22 +117,22 @@ export function createSelectingPlugin(callbacks: {
         state: {
           init: () => 0,
           apply: (transaction, count, previousState) =>
-            count + Number(leavesSelection(transaction, previousState)),
+            count + Number(endsSelection(transaction, previousState)),
         },
         props: {
           handleDOMEvents: {
             // Before `mousedown`, so that the text no longer changes when the browser looks for the
             // place that was clicked.
-            pointerdown: onLeft,
-            compositionstart: onLeft,
+            pointerdown: onDone,
+            compositionstart: onDone,
           },
         },
         view: (view) => {
-          const timesLeft = () => key.getState(view.state) ?? 0
-          const selecting = new PointerSelecting(view, timesLeft, callbacks.onPointerSelection)
+          const timesDone = () => key.getState(view.state) ?? 0
+          const selecting = new PointerSelecting(view, timesDone, callbacks.onPointerSelection)
           return {
             update(_view, previousState) {
-              if (timesLeft() !== key.getState(previousState)) onLeft()
+              if (timesDone() !== key.getState(previousState)) onDone()
             },
             destroy: () => selecting.destroy(),
           }

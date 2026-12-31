@@ -16,7 +16,7 @@ import {
   styleButton,
   waitForNothing,
 } from './formatting-bar-support'
-import { drawFrames, settle } from './typewriter-support'
+import { drawFrames, scrollTop, settle } from './typewriter-support'
 
 import type { Page } from '@playwright/test'
 
@@ -122,6 +122,7 @@ test('stays in the window and out of the title bar', async ({ page }) => {
   // Near the right edge, it moves to the left as far as it has to.
   await moveOn(page)
   await page.setViewportSize({ width: 320, height: 600 })
+  await settle(page)
   await drag(page, '5q')
   place = await placeOf(page)
   expect(place.right).toBeLessThanOrEqual(320 - 8)
@@ -145,8 +146,10 @@ test('follows its line, hides without it, and waits at the edge with the focus',
 
   // The window makes the text narrower or wider.
   await page.setViewportSize({ width: 700, height: 500 })
-  const text = await boxOf(page, '3q')
-  await expect.poll(async () => Math.abs((await placeOf(page)).left - text.left)).toBeLessThan(1.5)
+  await settle(page)
+  await expect
+    .poll(async () => Math.abs((await placeOf(page)).left - (await boxOf(page, '3q')).left))
+    .toBeLessThan(1.5)
 
   await page.keyboard.press('Control+Shift+P')
   await expect(styleButton(page)).toBeFocused()
@@ -155,6 +158,27 @@ test('follows its line, hides without it, and waits at the edge with the focus',
   await expect(barOf(page)).toBeVisible()
   expect((await placeOf(page)).top).toBe(TITLE_BAR)
   await expect(styleButton(page)).toBeFocused()
+})
+
+test('follows the text when its font arrives late', async ({ page }) => {
+  let sendFonts = () => {}
+  const fontsMayCome = new Promise<void>((resolve) => (sendFonts = resolve))
+  await page.route(/\.ttf/, async (route) => {
+    await fontsMayCome
+    await route.continue()
+  })
+  // The page only counts as loaded with its fonts.
+  await serveDocument(page, 'Alpha bravo charlie delta.\n', { waitUntil: 'commit' })
+  await expect(editorOf(page)).toBeFocused()
+  await drag(page, 'charlie')
+  await expect(barOf(page)).toBeVisible()
+  const before = await boxOf(page, 'charlie')
+
+  sendFonts()
+  await expect.poll(async () => (await boxOf(page, 'charlie')).bottom).not.toBe(before.bottom)
+  const [place, text] = [await placeOf(page), await boxOf(page, 'charlie')]
+  expectAt(place.left, text.left, 'left')
+  expectAt(place.top, text.bottom + GAP, 'top')
 })
 
 test('is next to the caret, also at the end of a wrapped line', async ({ page }) => {
@@ -184,6 +208,7 @@ test('the list opens on the side away from the selected text', async ({ page }) 
   // Without room there, it opens over the text.
   await moveOn(page)
   await page.setViewportSize({ width: 800, height: 420 })
+  await settle(page)
   await openAtCaret(page, 'Listed')
   await scrollBy(page, (await boxOf(page, 'Listed')).bottom - 340)
   await drawFrames(page, 3)
@@ -251,7 +276,9 @@ test('Tab goes around the controls and never leaves them', async ({ page }) => {
 test('keys do not change the text while the focus is in the bar', async ({ page }) => {
   await openDocument(page)
   const text = await editorOf(page).innerText()
-  await openAtCaret(page, 'bravo')
+  await drag(page, 'bravo')
+  await page.keyboard.press('Control+Shift+P')
+  await expect(styleButton(page)).toBeFocused()
   // WebKit edits where the selection is, although a button has the focus.
   for (const key of ['Backspace', 'Alt+Backspace', 'Meta+Backspace', 'Delete', 'Control+k', 'x']) {
     await page.keyboard.press(key)
@@ -259,6 +286,68 @@ test('keys do not change the text while the focus is in the bar', async ({ page 
     expect(await editorOf(page).innerText(), key).toBe(text)
     await expect(styleButton(page)).toBeFocused()
   }
+  // It also sends these to the text. The keys would use the clipboard of the system.
+  for (const type of ['cut', 'paste']) {
+    await editorOf(page).evaluate((editor, name) => {
+      const clipboardData = new DataTransfer()
+      clipboardData.setData('text/plain', 'pasted')
+      editor.dispatchEvent(
+        new ClipboardEvent(name, { bubbles: true, cancelable: true, clipboardData }),
+      )
+    }, type)
+    await drawFrames(page, 2)
+    expect(await editorOf(page).innerText(), type).toBe(text)
+    await expect(styleButton(page)).toBeFocused()
+  }
+})
+
+test('its shortcut opens it at the edge while the line is out of view', async ({ page }) => {
+  await openLines(page)
+  await drag(page, '3q')
+  await expect(barOf(page)).toBeVisible()
+  await scrollBy(page, 900)
+  await expect(barOf(page)).toBeHidden()
+  await page.keyboard.press('Control+Shift+P')
+  await expect(styleButton(page)).toBeFocused()
+  expect((await placeOf(page)).top).toBe(TITLE_BAR)
+
+  // Closing it leaves the text where the writer scrolled it.
+  const before = await scrollTop(page)
+  await page.keyboard.press('Escape')
+  await expect(barOf(page)).toHaveCount(0)
+  await expect(editorOf(page)).toBeFocused()
+  await settle(page)
+  expect(await scrollTop(page)).toBe(before)
+  expect(await selectedText(page)).toBe('3q')
+})
+
+test('a click beside the text closes it, and gives the focus back to the text', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1200, height: 700 })
+  await openDocument(page)
+  await drag(page, 'bravo')
+  await page.keyboard.press('Control+Shift+P')
+  await expect(styleButton(page)).toBeFocused()
+  await page.mouse.click((await editorOf(page).boundingBox())!.x - 60, 300)
+  await expect(barOf(page)).toHaveCount(0)
+  await expect(editorOf(page)).toBeFocused()
+  expect(await selectedText(page)).toBe('bravo')
+})
+
+test('a control that is on looks so under the pointer too', async ({ page }) => {
+  await openDocument(page)
+  await drag(page, 'bravo')
+  const bold = controlOf(page, 'Bold')
+  const background = () => bold.evaluate((control) => getComputedStyle(control).backgroundColor)
+  await bold.hover()
+  const off = await background()
+  await bold.click()
+  await expect(bold).toHaveAttribute('aria-pressed', 'true')
+  const on = await background()
+  expect(on).not.toBe(off)
+  await page.mouse.move(700, 550)
+  expect(await background()).toBe(on)
 })
 
 test('its shortcut does nothing while the focus is outside the text', async ({ page }) => {

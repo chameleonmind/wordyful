@@ -68,26 +68,28 @@ test('waits after a double-click, so that a triple-click does not make it jump',
   await openDocument(page)
   await page.evaluate(() => {
     const seen: string[] = []
+    let released = 0
     Reflect.set(globalThis, 'seen', seen)
+    window.addEventListener('mouseup', () => (released = performance.now()), true)
     new MutationObserver(() => {
       const bar = document.querySelector<HTMLElement>('.formatting-bar')
-      if (bar) seen.push(getSelection()!.toString())
+      if (!bar) return
+      const waited = performance.now() - released >= 300 ? ' after a wait' : ''
+      seen.push(getSelection()!.toString() + waited)
     }).observe(document.body, { childList: true })
   })
   const seen = () => page.evaluate(() => Reflect.get(globalThis, 'seen') as string[])
 
   await clickIn(page, 'bravo', { clickCount: 2 })
   expect(await selectedText(page)).toBe('bravo')
-  await page.waitForTimeout(150)
-  expect(await seen()).toEqual([])
   await expect(barOf(page)).toBeVisible()
-  expect(await seen()).toEqual(['bravo'])
+  expect(await seen()).toEqual(['bravo after a wait'])
   await moveOn(page)
 
   await clickIn(page, 'golf', { clickCount: 3 })
   await expect(barOf(page)).toBeVisible()
   await waitForNothing(page)
-  expect(await seen()).toEqual(['bravo', 'Echo foxtrot golf hotel.'])
+  expect(await seen()).toEqual(['bravo after a wait', 'Echo foxtrot golf hotel.'])
 })
 
 test('appears after a click with Shift, and when the button is released outside the window', async ({

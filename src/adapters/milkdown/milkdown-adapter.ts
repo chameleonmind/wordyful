@@ -98,7 +98,7 @@ export class MilkdownEditorAdapter implements EditorPort {
   private readonly changeListeners = new Set<(event: { revision: number }) => void>()
   private readonly typingListeners = new Set<() => void>()
   private readonly pointerSelectionListeners = new Set<() => void>()
-  private readonly selectionLeftListeners = new Set<() => void>()
+  private readonly selectionDoneListeners = new Set<() => void>()
   private readonly commandStateListeners = new Set<() => void>()
   private readonly formattingBarListeners = new Set<() => void>()
   private readonly linkListeners = new Set<(request: LinkRequest | null) => void>()
@@ -180,7 +180,8 @@ export class MilkdownEditorAdapter implements EditorPort {
   }
 
   focus(): void {
-    this.view?.focus()
+    // ProseMirror asks the browser not to scroll to the caret, but WebKit does.
+    this.typewriter.withoutScrolling(() => this.view?.focus())
   }
 
   getScrollTop(): number {
@@ -308,9 +309,9 @@ export class MilkdownEditorAdapter implements EditorPort {
     return () => this.pointerSelectionListeners.delete(listener)
   }
 
-  onSelectionLeft(listener: () => void): Unsubscribe {
-    this.selectionLeftListeners.add(listener)
-    return () => this.selectionLeftListeners.delete(listener)
+  onSelectionDone(listener: () => void): Unsubscribe {
+    this.selectionDoneListeners.add(listener)
+    return () => this.selectionDoneListeners.delete(listener)
   }
 
   onCommandStateChange(listener: () => void): Unsubscribe {
@@ -371,7 +372,7 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.changeListeners.clear()
     this.typingListeners.clear()
     this.pointerSelectionListeners.clear()
-    this.selectionLeftListeners.clear()
+    this.selectionDoneListeners.clear()
     this.commandStateListeners.clear()
     this.formattingBarListeners.clear()
     this.linkListeners.clear()
@@ -428,7 +429,7 @@ export class MilkdownEditorAdapter implements EditorPort {
         createSelectingPlugin({
           onPointerSelection: () =>
             this.pointerSelectionListeners.forEach((listener) => listener()),
-          onSelectionLeft: () => this.emitSelectionLeft(),
+          onSelectionDone: () => this.emitSelectionDone(),
         }),
       )
       .use(createSafePastePlugin())
@@ -467,8 +468,8 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.commandStateListeners.forEach((listener) => listener())
   }
 
-  private emitSelectionLeft() {
-    this.selectionLeftListeners.forEach((listener) => listener())
+  private emitSelectionDone() {
+    this.selectionDoneListeners.forEach((listener) => listener())
   }
 
   private createShortcutsPlugin() {
@@ -499,7 +500,7 @@ export class MilkdownEditorAdapter implements EditorPort {
 
   private async destroyEditor() {
     this.cancelLinkRequest()
-    this.emitSelectionLeft()
+    this.emitSelectionDone()
     this.controlsFocused = false
     this.view = undefined
     this.emitCommandState()

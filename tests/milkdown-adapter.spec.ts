@@ -497,21 +497,21 @@ describe('MilkdownEditorAdapter commands from outside', () => {
 
   it('says when the writer goes on from the selection', async () => {
     await load('a |b| c\n')
-    const left = vi.fn()
-    adapter.onSelectionLeft(left)
+    const done = vi.fn()
+    adapter.onSelectionDone(done)
     adapter.execute({ type: 'toggle-strong' })
     adapter.execute({ type: 'set-block', block: 'blockquote' })
     adapter.execute({ type: 'undo' })
     adapter.execute({ type: 'redo' })
-    expect(left).not.toHaveBeenCalled()
+    expect(done).not.toHaveBeenCalled()
 
     await load('a caret|\n')
-    left.mockClear()
+    done.mockClear()
     adapter.execute({ type: 'insert-thematic-break' })
-    expect(left).toHaveBeenCalledTimes(1)
-    left.mockClear()
+    expect(done).toHaveBeenCalledTimes(1)
+    done.mockClear()
     await load('another document|\n')
-    expect(left).toHaveBeenCalled()
+    expect(done).toHaveBeenCalled()
   })
 
   it('asks for the formatting bar with its shortcut, on any keyboard layout', async () => {

@@ -434,7 +434,7 @@ export interface EditorPort {
    * rule, which takes the caret to other text. This also happens when another document or version is
    * loaded.
    */
-  onSelectionLeft(listener: () => void): Unsubscribe
+  onSelectionDone(listener: () => void): Unsubscribe
   /**
    * What `acceptsCommands`, `commandState` and `unavailableReason` return may have changed. This
    * happens on almost every keystroke, so ask for them once a frame at most.

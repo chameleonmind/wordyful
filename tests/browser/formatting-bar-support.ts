@@ -37,12 +37,19 @@ export const selectedText = (page: Page) => page.evaluate(() => window.getSelect
 /** Longer than the bar waits for a third click, for when nothing should happen. */
 export const waitForNothing = (page: Page) => page.waitForTimeout(450)
 
-export const serveDocument = (page: Page, text: string) =>
-  openWithMenu(page, (runtime) =>
-    runtime.replace(
-      /fixtureBytes\(["']supported["']\)/,
-      `new TextEncoder().encode(${JSON.stringify(text)})`,
-    ),
+export const serveDocument = (
+  page: Page,
+  text: string,
+  options?: Parameters<typeof openWithMenu>[2],
+) =>
+  openWithMenu(
+    page,
+    (runtime) =>
+      runtime.replace(
+        /fixtureBytes\(["']supported["']\)/,
+        `new TextEncoder().encode(${JSON.stringify(text)})`,
+      ),
+    options,
   )
 
 export async function openDocument(page: Page) {

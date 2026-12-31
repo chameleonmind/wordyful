@@ -1,11 +1,13 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import { isFormattingBarShortcut } from '../domain/formatting'
+
 import type { Ref } from 'vue'
 import type { EditorPort, Unsubscribe } from '../domain/contracts'
 
 /** What the shortcut needs of the bar on the page. */
 interface Bar {
-  focus: () => void
+  focus: () => Promise<void>
   hasFocus: () => boolean
 }
 
@@ -44,7 +46,7 @@ export function useFormattingBar(options: {
     }
     show()
     await nextTick()
-    bar.value?.focus()
+    await bar.value?.focus()
   }
 
   /**
@@ -52,9 +54,7 @@ export function useFormattingBar(options: {
    * also when something else has the focus, and then takes the focus there.
    */
   function onKeyDown(event: KeyboardEvent) {
-    const { ctrlKey, shiftKey, altKey, metaKey, keyCode } = event
-    // The code is that of P for every layout.
-    if (ctrlKey && shiftKey && !altKey && !metaKey && keyCode === 80) event.preventDefault()
+    if (isFormattingBarShortcut(event)) event.preventDefault()
   }
 
   watch(allowed, (isAllowed) => {
@@ -66,7 +66,7 @@ export function useFormattingBar(options: {
     subscriptions = [
       editor.onPointerSelection(show),
       editor.onFormattingBarRequest(() => void onRequest()),
-      editor.onSelectionLeft(close),
+      editor.onSelectionDone(close),
       editor.onLinkRequest((request) => {
         if (request) close()
       }),

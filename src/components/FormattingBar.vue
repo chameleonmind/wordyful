@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { formattingItems, shortcutLabel, styleOf } from '../domain/formatting'
 import { GAP, placeBeside, useFollowText, WINDOW_MARGIN } from './beside-text'
+import { focusVisibly, moveFocus } from './move-focus'
 
 import type { EditorPort, FormatMenuState, FormattingId, Unsubscribe } from '../domain/contracts'
 import type { FormattingItem } from '../domain/formatting'
@@ -32,7 +33,7 @@ const marks = { active: 'm5.25 12.75 4.5 4.5 9-10.5', mixed: 'M6.75 12h10.5', in
 const pressed = { active: 'true', mixed: 'mixed', inactive: 'false' } as const
 
 const onMac = /Mac/.test(navigator.platform)
-const formats = formattingItems.filter(({ id }) => icons[id])
+const formats = formattingItems.filter(({ kind }) => kind === 'format')
 
 const bar = ref<HTMLElement>()
 const list = ref<HTMLElement>()
@@ -44,8 +45,9 @@ const listPlace = ref<{ maxHeight?: string; opensAbove: boolean }>({ opensAbove:
 const atCaret = ref(false)
 
 const style = computed(() => styleOf(props.items))
+/** What the list has. A caret also has a place for something new. */
 const styles = computed(() =>
-  formattingItems.filter(({ id }) => !icons[id] && (id !== 'horizontal-rule' || atCaret.value)),
+  formattingItems.filter(({ kind }) => kind === 'style' || (kind === 'insertion' && atCaret.value)),
 )
 
 function tooltip({ id, name, shortcut }: FormattingItem): string {
@@ -81,10 +83,6 @@ function update() {
 }
 const updateInNextFrame = useFollowText(update)
 
-const focusOn = (control: HTMLElement | null | undefined) =>
-  // WebKit would leave out the focus ring after `Option+Tab`.
-  control?.focus({ focusVisible: true } as FocusOptions)
-
 async function openList() {
   listOpen.value = true
   await nextTick()
@@ -95,11 +93,11 @@ async function openList() {
   if (!hasFocus()) return
   const shown =
     style.value && list.value?.querySelector<HTMLElement>(`[data-id="${style.value.id}"]`)
-  focusOn(shown ?? list.value?.querySelector('button'))
+  focusVisibly(shown ?? list.value?.querySelector('button'))
 }
 
 function closeList() {
-  if (list.value?.contains(document.activeElement)) focusOn(styleButton.value)
+  if (list.value?.contains(document.activeElement)) focusVisibly(styleButton.value)
   listOpen.value = false
 }
 
@@ -109,20 +107,13 @@ function choose(id: FormattingId) {
   emit('choose', id)
 }
 
-/** Moves the focus by some places among controls, and around at the ends. */
-function moveFocus(controls: HTMLElement[], from: number, by: number) {
-  focusOn(controls[(from + by + controls.length) % controls.length])
-}
-
-function moveInBar(by: number) {
+function moveInBar(by: 1 | -1) {
   closeList()
-  const controls = [...bar.value!.querySelectorAll<HTMLElement>('.formatting-control')]
-  moveFocus(controls, controls.indexOf(document.activeElement as HTMLElement), by)
+  moveFocus([...bar.value!.querySelectorAll<HTMLElement>('.formatting-control')], by)
 }
 
-function moveInList(by: number) {
-  const controls = [...list.value!.querySelectorAll<HTMLElement>('button')]
-  moveFocus(controls, controls.indexOf(document.activeElement as HTMLElement), by)
+function moveInList(by: 1 | -1) {
+  moveFocus([...list.value!.querySelectorAll<HTMLElement>('button')], by)
 }
 
 /** What a key does with the focus in the bar. Returns false for one that it does not know. */
@@ -161,8 +152,20 @@ function onFocusIn() {
 /** The focus also seems to leave when it moves on in the bar, or the window goes to the back. */
 function onFocusOut() {
   window.setTimeout(() => {
-    if (bar.value && !hasFocus()) props.editor.setControlsFocused(false)
+    if (!bar.value || hasFocus()) return
+    // Nothing else took it, for example after a click beside the text.
+    const isLost = document.activeElement === document.body
+    props.editor.setControlsFocused(false)
+    if (isLost) props.editor.focus()
   }, 0)
+}
+
+/** Takes the focus to the style button. */
+async function focus() {
+  // While its line is out of view, the bar is hidden and could not take it.
+  place.value = { ...place.value, visibility: 'visible' }
+  await nextTick()
+  focusVisibly(styleButton.value)
 }
 
 let stopFollowing: Unsubscribe = () => {}
@@ -176,7 +179,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('keydown', onEscape)
 })
 
-defineExpose({ focus: () => focusOn(styleButton.value), hasFocus })
+defineExpose({ focus, hasFocus })
 </script>
 
 <template>
@@ -234,9 +237,9 @@ defineExpose({ focus: () => focusOn(styleButton.value), hasFocus })
         :key="item.id"
         type="button"
         :data-id="item.id"
-        :role="item.id === 'horizontal-rule' ? 'menuitem' : 'menuitemcheckbox'"
+        :role="item.kind === 'style' ? 'menuitemcheckbox' : 'menuitem'"
         :title="tooltip(item)"
-        :aria-checked="item.id === 'horizontal-rule' ? undefined : pressed[items[item.id].state]"
+        :aria-checked="item.kind === 'style' ? pressed[items[item.id].state] : undefined"
         :aria-disabled="!items[item.id].enabled"
         @click="choose(item.id)"
       >

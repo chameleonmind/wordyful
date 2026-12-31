@@ -217,6 +217,14 @@ export class TypewriterController {
     if (enabled) this.positionCaret({ focusRequired: false, glides: !motionIsReduced() })
   }
 
+  /** Does something for which the browser would scroll, and leaves the text where it is. */
+  withoutScrolling(action: () => void): void {
+    const { viewport } = this
+    const before = viewport?.scrollTop
+    action()
+    if (viewport && viewport.scrollTop !== before) viewport.scrollTop = before!
+  }
+
   /** The scroll position to store, or 0 without an editor. During a glide, the one it ends at. */
   getScrollTop(): number {
     return this.viewport ? storedScrollTop(this.destination(this.viewport), this.topPadding) : 0

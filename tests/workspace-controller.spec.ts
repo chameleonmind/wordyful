@@ -38,7 +38,7 @@ function stubEditor(): EditorPort {
     onChange: () => () => {},
     onTyping: () => () => {},
     onPointerSelection: () => () => {},
-    onSelectionLeft: () => () => {},
+    onSelectionDone: () => () => {},
     onCommandStateChange: () => () => {},
     requestFormattingBar: () => false,
     onFormattingBarRequest: () => () => {},

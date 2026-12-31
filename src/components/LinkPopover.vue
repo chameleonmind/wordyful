@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { placeBeside, useFollowText } from './beside-text'
+import { moveFocus } from './move-focus'
 
 import type { LinkRequest, TextCoordinates } from '../domain/contracts'
 
@@ -57,12 +58,7 @@ function onEscape(event: KeyboardEvent) {
 function onTab(event: KeyboardEvent) {
   event.preventDefault()
   const controls = [...popover.value!.querySelectorAll<HTMLElement>('input, button')]
-  // -1 when the focus is on the popover itself or on nothing.
-  const current = controls.indexOf(document.activeElement as HTMLElement)
-  const next = controls[current + (event.shiftKey ? -1 : 1)]
-  const target = next ?? controls[event.shiftKey ? controls.length - 1 : 0]
-  // WebKit would leave out the focus ring after `Option+Tab`.
-  target?.focus({ focusVisible: true })
+  moveFocus(controls, event.shiftKey ? -1 : 1)
   if (document.activeElement === input.value) input.value?.select()
 }
 

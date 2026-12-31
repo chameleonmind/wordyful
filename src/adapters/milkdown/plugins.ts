@@ -59,6 +59,7 @@ import {
 } from '@milkdown/kit/preset/commonmark'
 import { $inputRule, $nodeSchema, $prose, $useKeymap } from '@milkdown/kit/utils'
 
+import type { EditorView } from '@milkdown/kit/prose/view'
 import type { MilkdownPlugin } from '@milkdown/kit/ctx'
 import type { Node as ProseNode, Schema } from '@milkdown/kit/prose/model'
 import type { DrawnCaret } from './caret'
@@ -347,6 +348,12 @@ export function createSafePastePlugin() {
   )
 }
 
+function refuseUnfocused(view: EditorView, event: Event): boolean {
+  if (view.hasFocus()) return false
+  event.preventDefault()
+  return true
+}
+
 /**
  * Refuses what the browser itself would change while something else has the focus. WebKit edits where
  * the selection is, so Backspace on a button deletes text here. It also has one history for the
@@ -359,11 +366,9 @@ export const unfocusedGuard = $prose(
       key: new PluginKey('wordyful-unfocused-guard'),
       props: {
         handleDOMEvents: {
-          beforeinput: (view, event) => {
-            if (view.hasFocus()) return false
-            event.preventDefault()
-            return true
-          },
+          beforeinput: refuseUnfocused,
+          cut: refuseUnfocused,
+          paste: refuseUnfocused,
         },
       },
     }),
