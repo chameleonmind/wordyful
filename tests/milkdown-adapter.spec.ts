@@ -302,6 +302,19 @@ describe('MilkdownEditorAdapter block commands', () => {
     ],
     ['goes on with the numbers of a list', '3. a\n\nb|\n', ordered, '3. a\n4. b\n'],
     ['keeps the start of the next list', 'a|\n\n5. b\n', ordered, '1. a\n\n5) b\n'],
+    [
+      'joins a switched list to its neighbors',
+      '1. a\n\n- b|\n\n3. c\n',
+      ordered,
+      '1. a\n2. b\n3. c\n',
+    ],
+    ['joins selected lists', '- |a\n\n1. b|\n', ordered, '1. a\n2. b\n'],
+    [
+      'keeps the start of the list after a switched one',
+      '- a|\n\n5. b\n',
+      ordered,
+      '1. a\n\n5) b\n',
+    ],
     ['makes a list in a quote', '> a|\n', bullet, '> - a\n'],
     ['turns off a list in a quote', '> - a|\n', bullet, '> a\n'],
     ['takes a nested item one level out', '- a\n  - b|\n', bullet, '- a\n- b\n'],
@@ -385,6 +398,15 @@ describe('MilkdownEditorAdapter block commands', () => {
       adapter.execute(paragraph)
       expect(markdownNow()).toBe(step)
     }
+  })
+
+  it('brings back one list after the wrong kind was chosen for an item', async () => {
+    const before = await load('1. a\n2. b|\n3. c\n')
+    adapter.execute(ordered)
+    adapter.execute(bullet)
+    expect(markdownNow()).toBe('1. a\n\n- b\n\n1. c\n')
+    adapter.execute(ordered)
+    expect(markdownNow()).toBe(before)
   })
 
   it('undoes commands that follow each other quickly one by one', async () => {

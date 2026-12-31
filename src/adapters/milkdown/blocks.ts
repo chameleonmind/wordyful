@@ -157,8 +157,8 @@ function continuesNumbering(list: ProseNode, next: ProseNode): boolean {
 }
 
 /**
- * Joins a new quote or list to those of its kind right next to it. Taking a block out of the middle
- * of one splits it, and this makes it whole again.
+ * Joins a new quote, or a new or switched list, to those of its kind right next to it. Taking a
+ * block out of the middle of one splits it, and this makes it whole again.
  */
 function joinNeighbors(tr: Transaction, position: number) {
   let start = position
@@ -224,16 +224,28 @@ function removePlaceholders(tr: Transaction, positions: number[]) {
 }
 
 function makeList(tr: Transaction, blocks: SelectedBlock[], type: NodeType) {
-  for (const { node, from } of containersOf(blocks.filter(isInList)))
-    if (node.type !== type) tr.setNodeMarkup(from, type, { spread: node.attrs.spread })
-
   const { paragraph } = type.schema.nodes
+  const switches = containersOf(blocks.filter(isInList))
+    .filter(({ node }) => node.type !== type)
+    .map(({ node, from }) => ({
+      position: from,
+      change: () => tr.setNodeMarkup(from, type, { spread: node.attrs.spread }),
+    }))
   const outside = blocks.filter((block) => !isInList(block))
-  for (const run of runsOf(outside, false).reverse()) {
+  const wraps = runsOf(outside, false).map((run) => {
     const { from, to } = extent(run)
-    tr.setBlockType(from, to, paragraph!)
-    wrapRangeInList(tr, tr.doc.resolve(from).blockRange(tr.doc.resolve(to))!, type)
-    joinNeighbors(tr, from - 1)
+    const change = () => {
+      tr.setBlockType(from, to, paragraph!)
+      wrapRangeInList(tr, tr.doc.resolve(from).blockRange(tr.doc.resolve(to))!, type)
+    }
+    return { position: from - 1, change }
+  })
+
+  // From the last to the first, because each one moves what comes after it.
+  const lists = [...switches, ...wraps].sort((left, right) => right.position - left.position)
+  for (const { position, change } of lists) {
+    change()
+    joinNeighbors(tr, position)
   }
 }
 
