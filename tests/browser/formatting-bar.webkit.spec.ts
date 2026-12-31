@@ -52,11 +52,7 @@ const scrollBy = (page: Page, distance: number) =>
 
 const lines = Array.from({ length: 30 }, (_, index) => `Line number ${index + 1}q here.`)
 
-async function openLines(page: Page) {
-  await serveDocument(page, `${lines.join('\n\n')}\n`)
-  await expect(editorOf(page)).toBeFocused()
-  await page.evaluate(() => document.fonts.ready)
-}
+const openLines = (page: Page) => openDocument(page, `${lines.join('\n\n')}\n`)
 
 test('is below the text, and above it after selecting upward over lines', async ({ page }) => {
   await openDocument(page)
@@ -182,8 +178,7 @@ test('follows the text when its font arrives late', async ({ page }) => {
 })
 
 test('is next to the caret, also at the end of a wrapped line', async ({ page }) => {
-  await serveDocument(page, `${'Many words that wrap over several lines. '.repeat(6)}\n`)
-  await expect(editorOf(page)).toBeFocused()
+  await openDocument(page, `${'Many words that wrap over several lines. '.repeat(6)}\n`)
   await clickIn(page, 'words')
   await page.keyboard.press('Meta+ArrowRight')
   await drawFrames(page, 2)

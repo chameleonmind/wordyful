@@ -52,10 +52,15 @@ export const serveDocument = (
     options,
   )
 
-export async function openDocument(page: Page) {
-  await serveDocument(page, documentText)
+/** Opens a text to be edited, and waits until it no longer moves for its font. */
+export async function openDocument(page: Page, text = documentText) {
+  await serveDocument(page, text)
   await expect(editorOf(page)).toBeFocused()
-  await page.evaluate(() => document.fonts.ready)
+  // In WebKit, `document.fonts.ready` can come before the font of the text.
+  await editorOf(page).evaluate((editor) =>
+    document.fonts.load(`1em ${getComputedStyle(editor).fontFamily}`),
+  )
+  await drawFrames(page, 2)
 }
 
 type Box = { left: number; right: number; top: number; bottom: number }
