@@ -34,6 +34,7 @@ function stubEditor(): EditorPort {
     restoreScrollTop: () => {},
     setTypewriterMode: () => {},
     getSelection: () => selection,
+    unavailableReason: () => undefined,
     execute: () => ({ applied: false }),
     onChange: () => () => {},
     onTyping: () => () => {},

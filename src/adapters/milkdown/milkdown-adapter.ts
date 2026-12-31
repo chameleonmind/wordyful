@@ -7,29 +7,22 @@ import {
   rootAttrsCtx,
   rootCtx,
 } from '@milkdown/kit/core'
-import { setBlockType } from '@milkdown/kit/prose/commands'
 import { history, redoCommand, undoCommand } from '@milkdown/kit/plugin/history'
 import {
-  headingSchema,
-  insertHrCommand,
-  paragraphSchema,
   toggleEmphasisCommand,
   toggleInlineCodeCommand,
   toggleStrongCommand,
-  wrapInBlockquoteCommand,
-  wrapInBulletListCommand,
-  wrapInOrderedListCommand,
 } from '@milkdown/kit/preset/commonmark'
 import { getMarkdown } from '@milkdown/kit/utils'
 import { TextSelection as ProseTextSelection } from '@milkdown/kit/prose/state'
 
+import { blockCommandRefusal, insertThematicBreak, notApplicable, runBlockCommand } from './blocks'
 import { DrawnCaret } from './caret'
 import { createCoveredTopPlugin } from './covered-top'
 import { createLinkHighlightPlugin, createLinkKeymap, highlightLink, linkTarget } from './link'
 import {
   createCaretPlugin,
   createObserverPlugin,
-  createSafeCodeBlockCommand,
   createSafePastePlugin,
   createTypewriterPlugin,
   editingKeymap,
@@ -59,7 +52,14 @@ import type {
   Unsubscribe,
 } from '../../domain/contracts'
 
-const notApplicable = 'The command is not valid for this selection.'
+/** The commands that Milkdown has itself. */
+const milkdownCommands = {
+  'toggle-strong': toggleStrongCommand,
+  'toggle-emphasis': toggleEmphasisCommand,
+  'toggle-inline-code': toggleInlineCodeCommand,
+  undo: undoCommand,
+  redo: redoCommand,
+}
 
 const emptySelection: SelectionSnapshot = {
   anchor: 0,
@@ -150,6 +150,15 @@ function selectionSnapshot(view: EditorView): SelectionSnapshot {
     // Coordinates are optional before layout or in a headless DOM.
   }
   return snapshot
+}
+
+function linkRefusal(state: EditorState, destination: string): string | undefined {
+  const target = linkTarget(state)
+  if (!target) return notApplicable
+  const href = destination.trim()
+  // A document can hold destinations that are refused here. Leaving one as it is is fine.
+  if (!href || href === target.link?.attrs.href || isSafeLinkDestination(href)) return undefined
+  return 'Enter a web address, a mailto: link, a path without spaces, or a #heading.'
 }
 
 export class MilkdownEditorAdapter implements EditorPort {
@@ -247,54 +256,47 @@ export class MilkdownEditorAdapter implements EditorPort {
     return this.view ? selectionSnapshot(this.view) : structuredClone(emptySelection)
   }
 
-  execute(command: EditorCommand): { applied: boolean; reason?: string } {
-    if (!this.editor || !this.view || this.mode !== 'editable')
-      return { applied: false, reason: 'Document is read-only.' }
-    if (this.view.composing)
-      return { applied: false, reason: 'Formatting is unavailable during text composition.' }
-    if (command.type === 'set-link') return this.setLink(this.view, command)
-
-    const applied = this.editor.action((ctx) => {
-      const commands = ctx.get(commandsCtx)
-      switch (command.type) {
-        case 'toggle-strong':
-          return commands.call(toggleStrongCommand.key)
-        case 'toggle-emphasis':
-          return commands.call(toggleEmphasisCommand.key)
-        case 'toggle-inline-code':
-          return commands.call(toggleInlineCodeCommand.key)
-        case 'toggle-bullet-list':
-          return commands.call(wrapInBulletListCommand.key)
-        case 'toggle-ordered-list':
-          return commands.call(wrapInOrderedListCommand.key)
-        case 'insert-thematic-break':
-          return commands.call(insertHrCommand.key)
-        case 'undo':
-          return commands.call(undoCommand.key)
-        case 'redo':
-          return commands.call(redoCommand.key)
-        case 'set-block': {
-          if (command.block === 'paragraph')
-            return setBlockType(paragraphSchema.type(ctx))(
-              this.view!.state,
-              this.view!.dispatch,
-              this.view,
-            )
-          if (command.block === 'heading') {
-            if (!command.level || command.level < 1 || command.level > 3) return false
-            return setBlockType(headingSchema.type(ctx), { level: command.level })(
-              this.view!.state,
-              this.view!.dispatch,
-              this.view,
-            )
-          }
-          if (command.block === 'code') return commands.call(createSafeCodeBlockCommand.key)
-          return commands.call(wrapInBlockquoteCommand.key)
-        }
+  unavailableReason(command: EditorCommand): string | undefined {
+    if (!this.editor || !this.view || this.mode !== 'editable') return 'Document is read-only.'
+    if (this.view.composing) return 'Formatting is unavailable during text composition.'
+    const { state } = this.view
+    switch (command.type) {
+      case 'set-link':
+        return linkRefusal(state, command.href)
+      case 'set-block':
+      case 'toggle-bullet-list':
+      case 'toggle-ordered-list':
+        return blockCommandRefusal(state, command)
+      case 'insert-thematic-break':
+        return undefined
+      default: {
+        const { key } = milkdownCommands[command.type]
+        // Without a dispatch function, a command only says whether it applies.
+        const applies = this.editor.ctx.get(commandsCtx).get(key)()(state)
+        return applies ? undefined : notApplicable
       }
-    })
+    }
+  }
 
-    return applied ? { applied: true } : { applied: false, reason: notApplicable }
+  execute(command: EditorCommand): { applied: boolean; reason?: string } {
+    const reason = this.unavailableReason(command)
+    if (reason !== undefined || !this.editor || !this.view) return { applied: false, reason }
+    switch (command.type) {
+      case 'set-link':
+        this.setLink(this.view, command)
+        break
+      case 'set-block':
+      case 'toggle-bullet-list':
+      case 'toggle-ordered-list':
+        runBlockCommand(this.view, command)
+        break
+      case 'insert-thematic-break':
+        insertThematicBreak(this.view)
+        break
+      default:
+        this.editor.ctx.get(commandsCtx).call(milkdownCommands[command.type].key)
+    }
+    return { applied: true }
   }
 
   onChange(listener: (event: { revision: number }) => void): Unsubscribe {
@@ -442,33 +444,20 @@ export class MilkdownEditorAdapter implements EditorPort {
     return true
   }
 
-  private setLink(
-    view: EditorView,
-    command: Extract<EditorCommand, { type: 'set-link' }>,
-  ): { applied: boolean; reason?: string } {
+  private setLink(view: EditorView, command: Extract<EditorCommand, { type: 'set-link' }>) {
     const { state } = view
-    const target = linkTarget(state)
-    if (!target) return { applied: false, reason: notApplicable }
-
-    const { from, to, link } = target
+    const { from, to, link } = linkTarget(state)!
     const type = state.schema.marks.link!
     const href = command.href.trim()
     const transaction = state.tr
     if (!href) transaction.removeMark(from, to, type)
     else {
-      // A document can hold destinations that are refused here. Leaving one as it is is fine.
-      if (href !== link?.attrs.href && !isSafeLinkDestination(href))
-        return {
-          applied: false,
-          reason: 'Enter a web address, a mailto: link, a path without spaces, or a #heading.',
-        }
       const title =
         command.title === undefined ? (link?.attrs.title ?? null) : command.title.trim() || null
       transaction.addMark(from, to, type.create({ href, title }))
     }
     if (transaction.docChanged) view.dispatch(transaction.scrollIntoView())
     this.cancelLinkRequest()
-    return { applied: true }
   }
 
   private async destroyEditor() {

@@ -1,7 +1,6 @@
 import DOMPurify from 'dompurify'
 
 import { commandsCtx, editorViewCtx } from '@milkdown/kit/core'
-import { setBlockType } from '@milkdown/kit/prose/commands'
 import { textblockTypeInputRule } from '@milkdown/kit/prose/inputrules'
 import { DOMParser as ProseDOMParser, Fragment, Slice } from '@milkdown/kit/prose/model'
 import { Plugin, PluginKey, Selection, TextSelection } from '@milkdown/kit/prose/state'
@@ -32,7 +31,6 @@ import {
   inlineCodeInputRule,
   inlineCodeSchema,
   inlineNodesCursorPlugin,
-  insertHrCommand,
   insertHrInputRule,
   linkAttr,
   linkSchema,
@@ -59,22 +57,20 @@ import {
   toggleEmphasisCommand,
   toggleInlineCodeCommand,
   toggleStrongCommand,
-  turnIntoTextCommand,
-  wrapInBlockquoteCommand,
   wrapInBlockquoteInputRule,
-  wrapInBulletListCommand,
   wrapInBulletListInputRule,
-  wrapInHeadingCommand,
-  wrapInOrderedListCommand,
   wrapInOrderedListInputRule,
 } from '@milkdown/kit/preset/commonmark'
-import { $command, $inputRule, $nodeSchema, $prose, $useKeymap } from '@milkdown/kit/utils'
+import { $inputRule, $nodeSchema, $prose, $useKeymap } from '@milkdown/kit/utils'
+
+import { runBlockCommand } from './blocks'
 
 import type { MilkdownPlugin } from '@milkdown/kit/ctx'
 import type { Ctx } from '@milkdown/kit/ctx'
 import type { Node as ProseNode, Schema } from '@milkdown/kit/prose/model'
 import type { EditorView } from '@milkdown/kit/prose/view'
 import type { $Command } from '@milkdown/kit/utils'
+import type { BlockCommand } from '../../domain/contracts'
 import type { DrawnCaret } from './caret'
 import type { TypewriterController } from './typewriter'
 
@@ -174,18 +170,6 @@ const safeListItemSchema = listItemSchema.extendSchema((previous) => (ctx) => ({
   },
 }))
 
-export const createSafeCodeBlockCommand = $command<string, 'CreateSafeCodeBlock'>(
-  'CreateSafeCodeBlock',
-  (ctx) =>
-    (info = '') => {
-      const [language = '', ...meta] = info.trim().split(/\s+/)
-      return setBlockType(safeCodeBlockSchema.type(ctx), {
-        language,
-        meta: meta.join(' '),
-      })
-    },
-)
-
 const createSafeCodeBlockInputRule = $inputRule((ctx) =>
   textblockTypeInputRule(/^```(?<info>[^`]*)\s$/, safeCodeBlockSchema.type(ctx), (match) => {
     const [language = '', ...meta] = (match.groups?.info ?? '').trim().split(/\s+/)
@@ -231,15 +215,8 @@ export const supportedSchemaPlugins: MilkdownPlugin[] = [
 ].flat()
 
 export const supportedCommandPlugins: MilkdownPlugin[] = [
-  turnIntoTextCommand,
-  wrapInHeadingCommand,
   downgradeHeadingCommand,
-  wrapInBlockquoteCommand,
-  createSafeCodeBlockCommand,
-  insertHrCommand,
   insertHardbreakCommand,
-  wrapInBulletListCommand,
-  wrapInOrderedListCommand,
   splitListItemCommand,
   sinkListItemCommand,
   liftListItemCommand,
@@ -545,11 +522,19 @@ export const editingKeymap = $useKeymap('wordyfulEditing', {
   },
 })
 
-function callCommand<T>(ctx: Ctx, command: $Command<T>, payload?: T) {
+function editableView(ctx: Ctx): EditorView | undefined {
+  const view = ctx.get(editorViewCtx)
+  return view.composing || !view.editable ? undefined : view
+}
+
+function callCommand(ctx: Ctx, command: $Command<unknown>) {
+  return () => editableView(ctx) !== undefined && ctx.get(commandsCtx).call(command.key)
+}
+
+function callBlockCommand(ctx: Ctx, command: BlockCommand) {
   return () => {
-    const view = ctx.get(editorViewCtx)
-    if (view.composing || !view.editable) return false
-    return ctx.get(commandsCtx).call(command.key, payload)
+    const view = editableView(ctx)
+    return view !== undefined && runBlockCommand(view, command)
   }
 }
 
@@ -568,26 +553,26 @@ export const formattingKeymap = $useKeymap('wordyfulFormatting', {
   },
   OrderedList: {
     shortcuts: 'Mod-Shift-7',
-    command: (ctx) => callCommand(ctx, wrapInOrderedListCommand),
+    command: (ctx) => callBlockCommand(ctx, { type: 'toggle-ordered-list' }),
   },
   BulletList: {
     shortcuts: 'Mod-Shift-8',
-    command: (ctx) => callCommand(ctx, wrapInBulletListCommand),
+    command: (ctx) => callBlockCommand(ctx, { type: 'toggle-bullet-list' }),
   },
   Paragraph: {
     shortcuts: 'Mod-Alt-0',
-    command: (ctx) => callCommand(ctx, turnIntoTextCommand),
+    command: (ctx) => callBlockCommand(ctx, { type: 'set-block', block: 'paragraph' }),
   },
   Heading1: {
     shortcuts: 'Mod-Alt-1',
-    command: (ctx) => callCommand(ctx, wrapInHeadingCommand, 1),
+    command: (ctx) => callBlockCommand(ctx, { type: 'set-block', block: 'heading', level: 1 }),
   },
   Heading2: {
     shortcuts: 'Mod-Alt-2',
-    command: (ctx) => callCommand(ctx, wrapInHeadingCommand, 2),
+    command: (ctx) => callBlockCommand(ctx, { type: 'set-block', block: 'heading', level: 2 }),
   },
   Heading3: {
     shortcuts: 'Mod-Alt-3',
-    command: (ctx) => callCommand(ctx, wrapInHeadingCommand, 3),
+    command: (ctx) => callBlockCommand(ctx, { type: 'set-block', block: 'heading', level: 3 }),
   },
 })

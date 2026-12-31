@@ -473,6 +473,42 @@ test('Backspace at the start of the first list item lifts it out of the list', a
   expect(pageErrors).toEqual([])
 })
 
+test('list shortcuts switch and turn off a list, and typed ones still start one', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Browse files' }).click()
+  await page.getByRole('button', { name: 'New document' }).click()
+  await page.getByLabel('New document').fill('List shortcuts')
+  await page.getByRole('button', { name: 'Create' }).click()
+
+  const editor = page.locator('.ProseMirror')
+  await editor.click()
+  await page.keyboard.type('- One')
+  await page.keyboard.press('Enter')
+  await page.keyboard.type('Two')
+  await expect(editor.locator('ul > li')).toHaveText(['One', 'Two'])
+
+  await page.keyboard.press('Meta+Shift+7')
+  await expect(editor.locator('ol > li')).toHaveText(['One', 'Two'])
+  await expect(editor.locator('ul')).toHaveCount(0)
+
+  await page.keyboard.press('Meta+Shift+7')
+  await expect(editor.locator('li')).toHaveText(['One'])
+  await expect(editor.locator(':scope > p')).toHaveText('Two')
+
+  // The caret is still in the text, and the item is part of the same list again.
+  await page.keyboard.press('Meta+Shift+7')
+  await page.keyboard.type('!')
+  await expect(editor.locator('ol')).toHaveCount(1)
+  await expect(editor.locator('ol > li')).toHaveText(['One', 'Two!'])
+
+  await page.keyboard.press('Meta+Alt+0')
+  await page.keyboard.press('Enter')
+  await page.keyboard.type('> Quote')
+  await expect(editor.locator('blockquote')).toHaveText('Quote')
+})
+
 test('no space is left between lines of text, which WebKit would add to the caret', async ({
   page,
 }) => {
