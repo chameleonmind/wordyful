@@ -1,6 +1,6 @@
 import DOMPurify from 'dompurify'
 
-import { commandsCtx, editorViewCtx } from '@milkdown/kit/core'
+import { editorViewCtx } from '@milkdown/kit/core'
 import { textblockTypeInputRule } from '@milkdown/kit/prose/inputrules'
 import { DOMParser as ProseDOMParser, Fragment, Slice } from '@milkdown/kit/prose/model'
 import { Plugin, PluginKey, Selection, TextSelection } from '@milkdown/kit/prose/state'
@@ -54,9 +54,6 @@ import {
   strongSchema,
   syncListOrderPlugin,
   textSchema,
-  toggleEmphasisCommand,
-  toggleInlineCodeCommand,
-  toggleStrongCommand,
   wrapInBlockquoteInputRule,
   wrapInBulletListInputRule,
   wrapInOrderedListInputRule,
@@ -64,13 +61,13 @@ import {
 import { $inputRule, $nodeSchema, $prose, $useKeymap } from '@milkdown/kit/utils'
 
 import { runBlockCommand } from './blocks'
+import { runMarkCommand } from './marks'
 
 import type { MilkdownPlugin } from '@milkdown/kit/ctx'
 import type { Ctx } from '@milkdown/kit/ctx'
 import type { Node as ProseNode, Schema } from '@milkdown/kit/prose/model'
 import type { EditorView } from '@milkdown/kit/prose/view'
-import type { $Command } from '@milkdown/kit/utils'
-import type { BlockCommand } from '../../domain/contracts'
+import type { BlockCommand, MarkCommand } from '../../domain/contracts'
 import type { DrawnCaret } from './caret'
 import type { TypewriterController } from './typewriter'
 
@@ -221,9 +218,6 @@ export const supportedCommandPlugins: MilkdownPlugin[] = [
   sinkListItemCommand,
   liftListItemCommand,
   liftFirstListItemCommand,
-  toggleEmphasisCommand,
-  toggleStrongCommand,
-  toggleInlineCodeCommand,
 ].flat()
 
 export const supportedInputRulePlugins: MilkdownPlugin[] = [
@@ -527,8 +521,11 @@ function editableView(ctx: Ctx): EditorView | undefined {
   return view.composing || !view.editable ? undefined : view
 }
 
-function callCommand(ctx: Ctx, command: $Command<unknown>) {
-  return () => editableView(ctx) !== undefined && ctx.get(commandsCtx).call(command.key)
+function callMarkCommand(ctx: Ctx, type: MarkCommand['type']) {
+  return () => {
+    const view = editableView(ctx)
+    return view !== undefined && runMarkCommand(view, { type })
+  }
 }
 
 function callBlockCommand(ctx: Ctx, command: BlockCommand) {
@@ -541,15 +538,15 @@ function callBlockCommand(ctx: Ctx, command: BlockCommand) {
 export const formattingKeymap = $useKeymap('wordyfulFormatting', {
   Bold: {
     shortcuts: 'Mod-b',
-    command: (ctx) => callCommand(ctx, toggleStrongCommand),
+    command: (ctx) => callMarkCommand(ctx, 'toggle-strong'),
   },
   Italic: {
     shortcuts: 'Mod-i',
-    command: (ctx) => callCommand(ctx, toggleEmphasisCommand),
+    command: (ctx) => callMarkCommand(ctx, 'toggle-emphasis'),
   },
   InlineCode: {
     shortcuts: 'Mod-e',
-    command: (ctx) => callCommand(ctx, toggleInlineCodeCommand),
+    command: (ctx) => callMarkCommand(ctx, 'toggle-inline-code'),
   },
   OrderedList: {
     shortcuts: 'Mod-Shift-7',

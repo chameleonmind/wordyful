@@ -8,11 +8,6 @@ import {
   rootCtx,
 } from '@milkdown/kit/core'
 import { history, redoCommand, undoCommand } from '@milkdown/kit/plugin/history'
-import {
-  toggleEmphasisCommand,
-  toggleInlineCodeCommand,
-  toggleStrongCommand,
-} from '@milkdown/kit/preset/commonmark'
 import { getMarkdown } from '@milkdown/kit/utils'
 import { TextSelection as ProseTextSelection } from '@milkdown/kit/prose/state'
 
@@ -20,6 +15,7 @@ import { blockCommandRefusal, insertThematicBreak, notApplicable, runBlockComman
 import { DrawnCaret } from './caret'
 import { createCoveredTopPlugin } from './covered-top'
 import { createLinkHighlightPlugin, createLinkKeymap, highlightLink, linkTarget } from './link'
+import { markCommandApplies, markState, runMarkCommand } from './marks'
 import {
   createCaretPlugin,
   createObserverPlugin,
@@ -44,7 +40,6 @@ import type {
   EditorLoad,
   EditorPort,
   LinkRequest,
-  MarkState,
   SelectionSnapshot,
   SerializeResult,
   SupportedBlock,
@@ -54,9 +49,6 @@ import type {
 
 /** The commands that Milkdown has itself. */
 const milkdownCommands = {
-  'toggle-strong': toggleStrongCommand,
-  'toggle-emphasis': toggleEmphasisCommand,
-  'toggle-inline-code': toggleInlineCodeCommand,
   undo: undoCommand,
   redo: redoCommand,
 }
@@ -72,29 +64,6 @@ const emptySelection: SelectionSnapshot = {
     inlineCode: 'inactive',
   },
   block: { type: 'paragraph' },
-}
-
-function markState(
-  state: EditorState,
-  markName: 'strong' | 'emphasis' | 'link' | 'inlineCode',
-): MarkState {
-  const markType = state.schema.marks[markName]
-  if (!markType) return 'inactive'
-  const { from, to, empty, $from } = state.selection
-  if (empty) {
-    const marks = state.storedMarks ?? $from.marks()
-    return marks.some((mark) => mark.type === markType) ? 'active' : 'inactive'
-  }
-
-  let textNodes = 0
-  let markedNodes = 0
-  state.doc.nodesBetween(from, to, (node) => {
-    if (!node.isText) return
-    textNodes += 1
-    if (markType.isInSet(node.marks)) markedNodes += 1
-  })
-  if (!textNodes || !markedNodes) return 'inactive'
-  return markedNodes === textNodes ? 'active' : 'mixed'
 }
 
 function blockAt(state: EditorState, position: number): SupportedBlock {
@@ -124,6 +93,7 @@ function sameBlock(left: SupportedBlock, right: SupportedBlock): boolean {
 function selectionSnapshot(view: EditorView): SelectionSnapshot {
   const { state } = view
   const { anchor, head, empty, from, to } = state.selection
+  const { strong, emphasis, link, inlineCode } = state.schema.marks
   const startBlock = blockAt(state, from)
   const endBlock = blockAt(state, Math.max(from, to - 1))
   const snapshot: SelectionSnapshot = {
@@ -131,10 +101,10 @@ function selectionSnapshot(view: EditorView): SelectionSnapshot {
     head,
     collapsed: empty,
     marks: {
-      strong: markState(state, 'strong'),
-      emphasis: markState(state, 'emphasis'),
-      link: markState(state, 'link'),
-      inlineCode: markState(state, 'inlineCode'),
+      strong: markState(state, strong!),
+      emphasis: markState(state, emphasis!),
+      link: markState(state, link!),
+      inlineCode: markState(state, inlineCode!),
     },
     block: sameBlock(startBlock, endBlock) ? startBlock : 'mixed',
   }
@@ -261,6 +231,10 @@ export class MilkdownEditorAdapter implements EditorPort {
     if (this.view.composing) return 'Formatting is unavailable during text composition.'
     const { state } = this.view
     switch (command.type) {
+      case 'toggle-strong':
+      case 'toggle-emphasis':
+      case 'toggle-inline-code':
+        return markCommandApplies(state, command) ? undefined : notApplicable
       case 'set-link':
         return linkRefusal(state, command.href)
       case 'set-block':
@@ -282,6 +256,11 @@ export class MilkdownEditorAdapter implements EditorPort {
     const reason = this.unavailableReason(command)
     if (reason !== undefined || !this.editor || !this.view) return { applied: false, reason }
     switch (command.type) {
+      case 'toggle-strong':
+      case 'toggle-emphasis':
+      case 'toggle-inline-code':
+        runMarkCommand(this.view, command)
+        break
       case 'set-link':
         this.setLink(this.view, command)
         break

@@ -2,6 +2,8 @@ import { Plugin, PluginKey } from '@milkdown/kit/prose/state'
 import { Decoration, DecorationSet } from '@milkdown/kit/prose/view'
 import { $prose, $useKeymap } from '@milkdown/kit/utils'
 
+import { withoutOuterSpaces } from './marks'
+
 import type { Mark, MarkType } from '@milkdown/kit/prose/model'
 import type { EditorState, Selection } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
@@ -42,14 +44,7 @@ export function linkTarget(state: EditorState): LinkTarget | undefined {
   const surrounding = linkAround(selection, type)
   if (surrounding || selection.empty) return surrounding
 
-  let { from, to } = selection
-  const leading = /^\s*/.exec(selection.$from.nodeAfter?.text ?? '')![0].length
-  const trailing = /\s*$/.exec(selection.$to.nodeBefore?.text ?? '')![0].length
-  if (from + leading < to - trailing) {
-    from += leading
-    to -= trailing
-  }
-
+  const { from, to } = withoutOuterSpaces(selection)
   let linkable = false
   let link: Mark | undefined
   doc.nodesBetween(from, to, (node, _position, parent) => {

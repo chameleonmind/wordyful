@@ -239,6 +239,14 @@ export type EditorLoad =
       diagnostics: MarkdownDiagnostic[]
     }
 
+/**
+ * Turns the format off if all of the selected text has it, and otherwise gives it to all of the
+ * text. Text in a code block stays as it is. At a caret this is about the text typed next.
+ */
+export interface MarkCommand {
+  type: 'toggle-strong' | 'toggle-emphasis' | 'toggle-inline-code'
+}
+
 /** Changes the style of every block with selected text, or nothing if one of them does not allow it. */
 export type BlockCommand =
   /**
@@ -257,7 +265,7 @@ export type BlockCommand =
   | { type: 'toggle-bullet-list' | 'toggle-ordered-list' }
 
 export type EditorCommand =
-  | { type: 'toggle-strong' | 'toggle-emphasis' | 'toggle-inline-code' }
+  | MarkCommand
   /**
    * Links the selected text, or changes the link the selection is in. An empty `href` removes the
    * link. Without `title`, an existing link keeps the one it has.
