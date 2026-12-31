@@ -548,7 +548,7 @@ export const formattingKeymap = $useKeymap('wordyfulFormatting', {
     command: (ctx) => callCommand(ctx, toggleEmphasisCommand),
   },
   InlineCode: {
-    shortcuts: 'Mod-`',
+    shortcuts: 'Mod-e',
     command: (ctx) => callCommand(ctx, toggleInlineCodeCommand),
   },
   OrderedList: {
