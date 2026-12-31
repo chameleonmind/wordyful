@@ -2,11 +2,12 @@ import { Plugin, PluginKey } from '@milkdown/kit/prose/state'
 import { Decoration, DecorationSet } from '@milkdown/kit/prose/view'
 import { $prose, $useKeymap } from '@milkdown/kit/utils'
 
-import { withoutOuterSpaces } from './marks'
+import { markState, withoutOuterSpaces } from './marks'
 
 import type { Mark, MarkType } from '@milkdown/kit/prose/model'
 import type { EditorState, Selection } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
+import type { FormattingState } from '../../domain/contracts'
 
 /** The text a link command changes. */
 export interface LinkTarget {
@@ -53,6 +54,12 @@ export function linkTarget(state: EditorState): LinkTarget | undefined {
     link ??= type.isInSet(node.marks)
   })
   return linkable ? { from, to, link } : undefined
+}
+
+/** Which of the selected text is linked, or whether a link command would change the link at the caret. */
+export function linkState(state: EditorState): FormattingState {
+  if (!state.selection.empty) return markState(state, state.schema.marks.link!)
+  return linkTarget(state) ? 'active' : 'inactive'
 }
 
 /** `requestLink` returns whether there is anything to link. */

@@ -7,11 +7,12 @@ import { findWrapping, liftTarget } from '@milkdown/kit/prose/transform'
 import type { Node as ProseNode, NodeType, ResolvedPos } from '@milkdown/kit/prose/model'
 import type { Transaction } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
-import type { BlockCommand } from '../../domain/contracts'
+import type { BlockCommand, FormattingState } from '../../domain/contracts'
 
 export const notApplicable = 'The command is not valid for this selection.'
 const notInList =
   'A list item cannot be a heading, a quote or a code block. Turn the list off first.'
+const notInPlaceOfText = 'A horizontal rule cannot replace selected text. Click where it should go.'
 const notFromCode = 'A code block cannot be a list item. Turn it into a paragraph first.'
 
 /** What a command would do: change the document, or nothing for a reason. */
@@ -31,7 +32,13 @@ interface Container {
   to: number
 }
 
-function selectedBlocks({ doc, selection }: EditorState): SelectedBlock[] {
+/** The controls ask about every command for the same state, and thousands of blocks can be selected. */
+const knownBlocks = new WeakMap<EditorState, readonly SelectedBlock[]>()
+
+function selectedBlocks(state: EditorState): readonly SelectedBlock[] {
+  const known = knownBlocks.get(state)
+  if (known) return known
+  const { doc, selection } = state
   const { from, to } = selection
   const blocks: SelectedBlock[] = []
   doc.nodesBetween(from, to, (node, position) => {
@@ -40,6 +47,7 @@ function selectedBlocks({ doc, selection }: EditorState): SelectedBlock[] {
     if (!blocks.length || position + 1 < to) blocks.push({ node, $pos: doc.resolve(position) })
     return false
   })
+  knownBlocks.set(state, blocks)
   return blocks
 }
 
@@ -49,7 +57,7 @@ const isParagraph = ({ node }: SelectedBlock) => node.type.name === 'paragraph'
 const isCode = ({ node }: SelectedBlock) => node.type.name === 'code_block'
 
 /** Positions in the first and in the last of these blocks. */
-function extent(blocks: SelectedBlock[]): { from: number; to: number } {
+function extent(blocks: readonly SelectedBlock[]): { from: number; to: number } {
   const last = blocks[blocks.length - 1]!
   return { from: blocks[0]!.$pos.pos + 1, to: last.$pos.pos + last.node.nodeSize - 1 }
 }
@@ -62,8 +70,27 @@ function containerOf(block: SelectedBlock): Container | undefined {
   return { node: $pos.node(depth), from: $pos.before(depth), to: $pos.after(depth) }
 }
 
+/** Whether a block has the style that this command gives it, by the rules of `commandState`. */
+function hasStyle(block: SelectedBlock, command: BlockCommand): boolean {
+  const { node, $pos } = block
+  if (command.type !== 'set-block') {
+    const list = command.type === 'toggle-bullet-list' ? 'bullet_list' : 'ordered_list'
+    return isInList(block) && containerOf(block)!.node.type.name === list
+  }
+  switch (command.block) {
+    case 'paragraph':
+      return isParagraph(block) && $pos.depth === 0
+    case 'heading':
+      return node.type.name === 'heading' && node.attrs.level === command.level
+    case 'blockquote':
+      return isInQuote(block)
+    case 'code':
+      return isCode(block)
+  }
+}
+
 /** The innermost quotes and lists around these blocks, each one once, in document order. */
-function containersOf(blocks: SelectedBlock[]): Container[] {
+function containersOf(blocks: readonly SelectedBlock[]): Container[] {
   const containers = new Map<number, Container>()
   for (const container of blocks.map(containerOf))
     if (container) containers.set(container.from, container)
@@ -109,7 +136,7 @@ function liftFromQuote(tr: Transaction, from: number, to: number) {
 }
 
 /** Takes blocks one level out of their innermost quotes and lists. */
-function lift(tr: Transaction, blocks: SelectedBlock[]) {
+function lift(tr: Transaction, blocks: readonly SelectedBlock[]) {
   const outermost: Container[] = []
   let end = 0
   for (const container of containersOf(blocks)) {
@@ -131,7 +158,7 @@ function lift(tr: Transaction, blocks: SelectedBlock[]) {
  * Groups blocks that follow each other in the same parent. With `acrossRules`, there can be
  * thematic breaks between them.
  */
-function runsOf(blocks: SelectedBlock[], acrossRules: boolean): SelectedBlock[][] {
+function runsOf(blocks: readonly SelectedBlock[], acrossRules: boolean): SelectedBlock[][] {
   const runs: SelectedBlock[][] = []
   let previous: SelectedBlock | undefined
   for (const block of blocks) {
@@ -199,7 +226,7 @@ function labelItems(tr: Transaction, from: number, to: number) {
  * Where the items around these blocks have an empty paragraph that only stands in front of another
  * block, because an item has to start with a paragraph. The last one comes first.
  */
-function placeholdersOf(blocks: SelectedBlock[]): number[] {
+function placeholdersOf(blocks: readonly SelectedBlock[]): number[] {
   const positions = new Set<number>()
   for (const { $pos } of blocks)
     for (let depth = $pos.depth; depth > 0; depth -= 1) {
@@ -223,7 +250,7 @@ function removePlaceholders(tr: Transaction, positions: number[]) {
   }
 }
 
-function makeList(tr: Transaction, blocks: SelectedBlock[], type: NodeType) {
+function makeList(tr: Transaction, blocks: readonly SelectedBlock[], type: NodeType) {
   const { paragraph } = type.schema.nodes
   const switches = containersOf(blocks.filter(isInList))
     .filter(({ node }) => node.type !== type)
@@ -249,7 +276,7 @@ function makeList(tr: Transaction, blocks: SelectedBlock[], type: NodeType) {
   }
 }
 
-function makeQuote(tr: Transaction, blocks: SelectedBlock[], type: NodeType) {
+function makeQuote(tr: Transaction, blocks: readonly SelectedBlock[], type: NodeType) {
   const outside = blocks.filter((block) => !isInQuote(block))
   for (const run of runsOf(outside, true).reverse()) {
     const { from, to } = extent(run)
@@ -259,7 +286,7 @@ function makeQuote(tr: Transaction, blocks: SelectedBlock[], type: NodeType) {
   }
 }
 
-function makeParagraphs(tr: Transaction, blocks: SelectedBlock[]) {
+function makeParagraphs(tr: Transaction, blocks: readonly SelectedBlock[]) {
   const { from, to } = extent(blocks)
   tr.setBlockType(from, to, tr.doc.type.schema.nodes.paragraph!)
   // A heading or code block has lost a style with that, so what is around it stays.
@@ -278,19 +305,19 @@ function planChange(state: EditorState, command: BlockCommand): BlockChange {
   if (!blocks.length) return { reason: notApplicable }
 
   if (command.type !== 'set-block') {
-    const type = nodes[command.type === 'toggle-bullet-list' ? 'bullet_list' : 'ordered_list']!
-    if (blocks.every((block) => isInList(block) && containerOf(block)!.node.type === type))
+    if (blocks.every((block) => hasStyle(block, command)))
       return { change: (tr) => lift(tr, blocks) }
     if (blocks.some((block) => isCode(block) && !isInList(block))) return { reason: notFromCode }
+    const type = nodes[command.type === 'toggle-bullet-list' ? 'bullet_list' : 'ordered_list']!
     return { change: (tr) => makeList(tr, blocks, type) }
   }
 
   if (command.block === 'paragraph') return { change: (tr) => makeParagraphs(tr, blocks) }
+  if (blocks.every((block) => hasStyle(block, command)))
+    return { change: (tr) => command.block === 'blockquote' && lift(tr, blocks) }
   if (blocks.some(isInList)) return { reason: notInList }
-  if (command.block === 'blockquote') {
-    if (blocks.every(isInQuote)) return { change: (tr) => lift(tr, blocks) }
+  if (command.block === 'blockquote')
     return { change: (tr) => makeQuote(tr, blocks, nodes.blockquote!) }
-  }
 
   const { from, to } = extent(blocks)
   if (command.block === 'code') {
@@ -304,6 +331,14 @@ function planChange(state: EditorState, command: BlockCommand): BlockChange {
   const type = nodes.heading!
   const attrs = (node: ProseNode) => ({ ...(node.type === type ? node.attrs : {}), level })
   return { change: (tr) => tr.setBlockType(from, to, type, attrs) }
+}
+
+/** Which of the selected text has the style of a command. */
+export function blockCommandState(state: EditorState, command: BlockCommand): FormattingState {
+  const blocks = selectedBlocks(state)
+  const styled = blocks.filter((block) => hasStyle(block, command))
+  if (!styled.length) return 'inactive'
+  return styled.length === blocks.length ? 'active' : 'mixed'
 }
 
 /** Why a command does not fit the selected text. Undefined if it does. */
@@ -329,9 +364,15 @@ export function runBlockCommand(view: EditorView, command: BlockCommand): boolea
   return true
 }
 
+/** Why a horizontal rule cannot be inserted. Selected text would be lost. */
+export function horizontalRuleRefusal(state: EditorState): string | undefined {
+  if (state.selection.empty) return undefined
+  return selectedBlocks(state).some(({ node }) => node.content.size) ? notInPlaceOfText : undefined
+}
+
 /**
- * Puts a thematic break where the caret is, in place of selected text, and the caret in the text
- * after it. At the end of what it is in, it adds a paragraph to go on in.
+ * Puts a thematic break where the caret is, and the caret in the text after it. At the end of what
+ * it is in, it adds a paragraph to go on in.
  */
 export function insertThematicBreak(view: EditorView) {
   const { tr, schema } = view.state
