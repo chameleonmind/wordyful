@@ -59,8 +59,7 @@ const GROUPS: [&[FormattingItem]; 4] = [
     &[item("horizontal-rule", "Horizontal Rule", None)],
 ];
 
-/// Take the place of the system's own in the Edit menu. In a text field outside the document, the page
-/// leaves their shortcuts to the menu.
+/// Take the place of the system's own in the Edit menu.
 const HISTORY: [FormattingItem; 2] = [
     item("undo", "Undo", Some("Cmd+Z")),
     item("redo", "Redo", Some("Cmd+Shift+Z")),

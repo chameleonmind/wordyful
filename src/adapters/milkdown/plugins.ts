@@ -354,6 +354,28 @@ export function createSafePastePlugin() {
   )
 }
 
+/**
+ * Refuses the browser's own undo and redo while something else has the focus. WebKit has one history
+ * for the whole page, so it also sends them here from a text field or a button. The history plugin
+ * would answer by changing the document, so this one has to come before it.
+ */
+export const historyGuard = $prose(
+  () =>
+    new Plugin({
+      key: new PluginKey('wordyful-history-guard'),
+      props: {
+        handleDOMEvents: {
+          beforeinput: (view, event) => {
+            const { inputType } = event as InputEvent
+            if (!inputType.startsWith('history') || view.hasFocus()) return false
+            event.preventDefault()
+            return true
+          },
+        },
+      },
+    }),
+)
+
 export function createObserverPlugin(callbacks: {
   onDocumentChange: (view: EditorView) => void
   onSelectionChange: (view: EditorView) => void

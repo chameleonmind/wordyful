@@ -1,31 +1,15 @@
 import { expect, test } from '@playwright/test'
 
-import { conflictOnNextSave, serveWith } from './support'
+import { choose, expectHistory, menu, openWithMenu } from './format-menu-support'
+import { conflictOnNextSave } from './support'
 
 import type { Page } from '@playwright/test'
-import type { InMemoryFormatMenu } from '../../src/adapters/in-memory/format-menu'
-import type { FormatMenuItemId } from '../../src/domain/contracts'
 
 test.describe.configure({ mode: 'parallel' })
-
-type TestWindow = Window & { formatMenu: InMemoryFormatMenu }
 
 const editorOf = (page: Page) => page.locator('.ProseMirror')
 const popoverOf = (page: Page) => page.getByRole('dialog', { name: 'Link' })
 const selectedText = (page: Page) => page.evaluate(() => window.getSelection()!.toString())
-
-/** Opens the app so that the tests can see the menu that the system would show. */
-async function open(page: Page, change = (runtime: string) => runtime) {
-  await serveWith(page, '/src/application/runtime.ts', (source) =>
-    change(source).replace(/new InMemoryFormatMenu\(\)/, '(window.formatMenu = $&)'),
-  )
-  await page.goto('/')
-}
-
-const menu = (page: Page) =>
-  page.evaluate(() => (window as unknown as TestWindow).formatMenu.shown.at(-1)!)
-const choose = (page: Page, item: FormatMenuItemId) =>
-  page.evaluate((id) => (window as unknown as TestWindow).formatMenu.choose(id), item)
 
 const enabledItems = async (page: Page) =>
   Object.entries(await menu(page))
@@ -44,7 +28,7 @@ const expectDimmed = async (page: Page, tooltip: string | null = null) => {
 const expectAvailable = (page: Page) => expect.poll(() => enabledItems(page)).toContain('paragraph')
 
 async function start(page: Page) {
-  await open(page)
+  await openWithMenu(page)
   await expect(editorOf(page)).toBeFocused()
   await expectAvailable(page)
 }
@@ -59,13 +43,13 @@ async function selectWord(page: Page) {
 }
 
 test('is dimmed on the welcome screen', async ({ page }) => {
-  await open(page, (runtime) => runtime.replace(/autoOpen: true/, 'autoOpen: false'))
+  await openWithMenu(page, (runtime) => runtime.replace(/autoOpen: true/, 'autoOpen: false'))
   await expect(page.getByRole('heading', { name: 'Your words, in your folder.' })).toBeVisible()
   await expectDimmed(page)
 })
 
 test('says that a document is read-only', async ({ page }) => {
-  await open(page, (runtime) =>
+  await openWithMenu(page, (runtime) =>
     runtime.replace(
       /lastDocumentPath: "[^"]*"/,
       'lastDocumentPath: "Research/Imported document.md"',
@@ -135,15 +119,6 @@ test('a command keeps the selection and the focus, and shows in the menu', async
   await expect(editorOf(page)).toBeFocused()
 })
 
-/** Waits until Undo and Redo are dimmed or not. */
-const expectHistory = (page: Page, undo: boolean, redo: boolean) =>
-  expect
-    .poll(async () => {
-      const items = await menu(page)
-      return { undo: items.undo.enabled, redo: items.redo.enabled }
-    })
-    .toEqual({ undo, redo })
-
 test('Undo and Redo go through typing and commands one step at a time', async ({ page }) => {
   await start(page)
   await expectHistory(page, false, false)
@@ -200,4 +175,35 @@ test('Undo and Redo stay in another text field that has the focus', async ({ pag
   await expectHistory(page, false, false)
   await choose(page, 'undo')
   await expect(field).toHaveValue('abc')
+})
+
+test('in a text field, what an input method writes is one step', async ({ page }) => {
+  await start(page)
+  await selectWord(page)
+  await expect.poll(async () => (await menu(page)).link.enabled).toBe(true)
+  await choose(page, 'link')
+  const field = page.getByLabel('Link destination')
+  await expect(field).toBeFocused()
+  await field.pressSequentially('#')
+  await field.press('ArrowLeft')
+  await expectHistory(page, true, false)
+
+  const session = await page.context().newCDPSession(page)
+  const compose = (text: string) =>
+    session.send('Input.imeSetComposition', { text, selectionStart: 1, selectionEnd: 1 })
+  await compose('n')
+  await compose('に')
+  await expect(field).toHaveValue('に#')
+  await expectHistory(page, false, false)
+  await choose(page, 'undo')
+  await expect(field).toHaveValue('に#')
+
+  await session.send('Input.insertText', { text: '二' })
+  await expect(field).toHaveValue('二#')
+  await expectHistory(page, true, false)
+  await choose(page, 'undo')
+  await expect(field).toHaveValue('#')
+  await choose(page, 'undo')
+  await expect(field).toHaveValue('')
+  await expectHistory(page, false, true)
 })

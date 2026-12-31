@@ -42,6 +42,7 @@ import {
   createTypewriterPlugin,
   editingKeymap,
   formattingKeymap,
+  historyGuard,
   isSafeLinkDestination,
   supportedBehaviorPlugins,
   supportedCommandPlugins,
@@ -437,6 +438,7 @@ export class MilkdownEditorAdapter implements EditorPort {
       .use(supportedCommandPlugins)
       .use(supportedInputRulePlugins)
       .use(supportedBehaviorPlugins)
+      .use(historyGuard)
       .use(history)
       .use(formattingKeymap)
       .use(createLinkKeymap(() => this.requestLink()))
