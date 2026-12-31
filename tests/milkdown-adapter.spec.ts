@@ -17,6 +17,58 @@ function breakParagraphs(root: HTMLElement): () => void {
   }
 }
 
+const undo: EditorCommand = { type: 'undo' }
+
+/** An adapter with helpers for tests that run commands. */
+function createTestEditor() {
+  const adapter = new MilkdownEditorAdapter()
+  const root = document.createElement('div')
+
+  /**
+   * Loads text in which `|` stands for the caret, or for both ends of the selection. Returns how it
+   * would be saved.
+   */
+  async function load(marked: string) {
+    const markdown = marked.replace(/\|/g, '')
+    await adapter.mount(root)
+    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown: marked })
+    const editor = root.querySelector('.ProseMirror') as HTMLElement & {
+      pmViewDesc: { node: Node }
+    }
+    const ends: number[] = []
+    editor.pmViewDesc.node.descendants((node, position) => {
+      if (!node.isText) return
+      for (const { index } of node.text!.matchAll(/\|/g)) ends.push(position + index - ends.length)
+    })
+    const [anchor, head = anchor] = ends as [number, number?]
+    const selection = { anchor, head }
+    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown, selection })
+    return markdownNow()
+  }
+
+  function markdownNow() {
+    const saved = adapter.serialize()
+    if (!saved.ok) throw new Error(saved.reason)
+    return saved.markdown
+  }
+
+  function press(key: string, modifiers: { shiftKey?: boolean; altKey?: boolean } = {}) {
+    const mac = /Mac/.test(navigator.platform)
+    const event = new KeyboardEvent('keydown', {
+      key,
+      metaKey: mac,
+      ctrlKey: !mac,
+      bubbles: true,
+      cancelable: true,
+      ...modifiers,
+    })
+    root.querySelector('.ProseMirror')!.dispatchEvent(event)
+    return event
+  }
+
+  return { adapter, root, load, markdownNow, press }
+}
+
 describe('MilkdownEditorAdapter.load', () => {
   const adapter = new MilkdownEditorAdapter()
   afterEach(() => adapter.destroy())
@@ -222,9 +274,94 @@ describe('MilkdownEditorAdapter links', () => {
   })
 })
 
+describe('MilkdownEditorAdapter mark commands', () => {
+  const { adapter, load, markdownNow, press } = createTestEditor()
+  afterEach(() => adapter.destroy())
+
+  const bold: EditorCommand = { type: 'toggle-strong' }
+  const italic: EditorCommand = { type: 'toggle-emphasis' }
+  const code: EditorCommand = { type: 'toggle-inline-code' }
+  const markOf = { [bold.type]: 'strong', [italic.type]: 'emphasis', [code.type]: 'inlineCode' }
+
+  /** What the controls would show for this command. */
+  const stateOf = (command: EditorCommand) =>
+    adapter.getSelection().marks[markOf[command.type] as 'strong' | 'emphasis' | 'inlineCode']
+
+  it.each<[string, string, EditorCommand, string]>([
+    ['makes plain text bold', 'one |two| three\n', bold, 'one **two** three\n'],
+    ['makes all of partly bold text bold', 'one |**two** thr|ee\n', bold, 'one **two thr**ee\n'],
+    ['makes all of partly italic text italic', '|a *b* c|\n', italic, '*a b c*\n'],
+    ['makes all of partly literal text code', '|a `b` c|\n', code, '`a b c`\n'],
+    ['takes other formats and links out of code', '|a **b** [c](d.md)|\n', code, '`a b c`\n'],
+    ['leaves out the spaces around the text', 'a| b |c\n', bold, 'a **b** c\n'],
+    ['covers several paragraphs', '|a **b**\n\nc|\n', bold, '**a b**\n\n**c**\n'],
+    [
+      'leaves a code block between them alone',
+      '|**a**\n\n```\nb\n```\n\nc|\n',
+      bold,
+      '**a**\n\n```\nb\n```\n\n**c**\n',
+    ],
+  ])('%s, in one step to undo', async (_, marked, command, expected) => {
+    const before = await load(marked)
+    expect(stateOf(command)).not.toBe('active')
+    expect(adapter.execute(command)).toEqual({ applied: true })
+    expect(markdownNow()).toBe(expected)
+    expect(stateOf(command)).toBe('active')
+
+    adapter.execute(undo)
+    expect(markdownNow()).toBe(before)
+    expect(adapter.unavailableReason(undo)).toBeDefined()
+  })
+
+  it.each<[string, string, EditorCommand, string]>([
+    ['bold', '**a |b| c**\n', bold, '**a** b **c**\n'],
+    ['italic', '*|a|*\n', italic, 'a\n'],
+    ['inline code', '`|a|`\n', code, 'a\n'],
+    ['bold with plain spaces around it', 'a| **b** |c\n', bold, 'a b c\n'],
+    ['bold on two sides of a plain space', '|**a** **b**|\n', bold, 'a b\n'],
+    ['bold in several paragraphs', '|**a**\n\n**b**|\n', bold, 'a\n\nb\n'],
+    ['bold next to code', '|**a**\n\n```\nb|\n```\n', bold, 'a\n\n```\nb\n```\n'],
+    ['bold on two lines of a paragraph', '|**a**\\\n**b**|\n', bold, 'a\\\nb\n'],
+  ])('turns off %s', async (_, marked, command, expected) => {
+    const before = await load(marked)
+    expect(stateOf(command)).toBe('active')
+    adapter.execute(command)
+    expect(markdownNow()).toBe(expected)
+    expect(stateOf(command)).toBe('inactive')
+    adapter.execute(undo)
+    expect(markdownNow()).toBe(before)
+  })
+
+  it.each([bold, italic, code])(
+    'turns $type on and off for the text typed next',
+    async (command) => {
+      const before = await load('a|\n')
+      for (const state of ['active', 'inactive']) {
+        expect(adapter.execute(command)).toEqual({ applied: true })
+        expect(stateOf(command)).toBe(state)
+      }
+      expect(markdownNow()).toBe(before)
+    },
+  )
+
+  it.each([
+    ['b', bold],
+    ['i', italic],
+    ['e', code],
+  ])('does the same with the shortcut %s', async (key, command) => {
+    for (const marked of ['|a **b** *c* `d`|\n', '|a|\n', '```\n|a|\n```\n']) {
+      await load(marked)
+      const { applied } = adapter.execute(command)
+      const expected = markdownNow()
+      await load(marked)
+      expect(press(key).defaultPrevented).toBe(applied)
+      expect(markdownNow()).toBe(expected)
+    }
+  })
+})
+
 describe('MilkdownEditorAdapter block commands', () => {
-  const adapter = new MilkdownEditorAdapter()
-  const root = document.createElement('div')
+  const { adapter, load, markdownNow, press } = createTestEditor()
   afterEach(() => adapter.destroy())
 
   const bullet: EditorCommand = { type: 'toggle-bullet-list' }
@@ -234,49 +371,6 @@ describe('MilkdownEditorAdapter block commands', () => {
   const quote: EditorCommand = { type: 'set-block', block: 'blockquote' }
   const code: EditorCommand = { type: 'set-block', block: 'code' }
   const rule: EditorCommand = { type: 'insert-thematic-break' }
-  const undo: EditorCommand = { type: 'undo' }
-
-  /**
-   * Loads text in which `|` stands for the caret, or for both ends of the selection. Returns how it
-   * would be saved.
-   */
-  async function load(marked: string) {
-    const markdown = marked.replace(/\|/g, '')
-    await adapter.mount(root)
-    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown: marked })
-    const editor = root.querySelector('.ProseMirror') as HTMLElement & {
-      pmViewDesc: { node: Node }
-    }
-    const ends: number[] = []
-    editor.pmViewDesc.node.descendants((node, position) => {
-      if (!node.isText) return
-      for (const { index } of node.text!.matchAll(/\|/g)) ends.push(position + index - ends.length)
-    })
-    const [anchor, head = anchor] = ends as [number, number?]
-    const selection = { anchor, head }
-    await adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown, selection })
-    return markdownNow()
-  }
-
-  function markdownNow() {
-    const saved = adapter.serialize()
-    if (!saved.ok) throw new Error(saved.reason)
-    return saved.markdown
-  }
-
-  function press(key: string, modifiers: { shiftKey?: boolean; altKey?: boolean }) {
-    const mac = /Mac/.test(navigator.platform)
-    const event = new KeyboardEvent('keydown', {
-      key,
-      metaKey: mac,
-      ctrlKey: !mac,
-      bubbles: true,
-      cancelable: true,
-      ...modifiers,
-    })
-    root.querySelector('.ProseMirror')!.dispatchEvent(event)
-    return event
-  }
 
   it.each<[string, string, EditorCommand, string]>([
     // Lists
