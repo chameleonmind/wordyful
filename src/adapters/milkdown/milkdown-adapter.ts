@@ -11,11 +11,30 @@ import { history, redoCommand, undoCommand } from '@milkdown/kit/plugin/history'
 import { getMarkdown } from '@milkdown/kit/utils'
 import { TextSelection as ProseTextSelection } from '@milkdown/kit/prose/state'
 
-import { blockCommandRefusal, insertThematicBreak, notApplicable, runBlockCommand } from './blocks'
+import {
+  blockCommandRefusal,
+  blockCommandState,
+  insertThematicBreak,
+  notApplicable,
+  runBlockCommand,
+  horizontalRuleRefusal,
+} from './blocks'
 import { DrawnCaret } from './caret'
 import { createCoveredTopPlugin } from './covered-top'
-import { createLinkHighlightPlugin, createLinkKeymap, highlightLink, linkTarget } from './link'
-import { markCommandApplies, markState, runMarkCommand } from './marks'
+import {
+  createLinkHighlightPlugin,
+  createLinkKeymap,
+  highlightLink,
+  linkState,
+  linkTarget,
+} from './link'
+import {
+  markCommandRefusal,
+  markCommandState,
+  markRefusal,
+  markState,
+  runMarkCommand,
+} from './marks'
 import {
   createCaretPlugin,
   createObserverPlugin,
@@ -40,6 +59,7 @@ import type {
   EditorLoad,
   EditorPort,
   LinkRequest,
+  FormattingState,
   SelectionSnapshot,
   SerializeResult,
   SupportedBlock,
@@ -124,7 +144,8 @@ function selectionSnapshot(view: EditorView): SelectionSnapshot {
 
 function linkRefusal(state: EditorState, destination: string): string | undefined {
   const target = linkTarget(state)
-  if (!target) return notApplicable
+  if (!target)
+    return markRefusal(state, state.schema.marks.link!) ?? 'Select the text to link first.'
   const href = destination.trim()
   // A document can hold destinations that are refused here. Leaving one as it is is fine.
   if (!href || href === target.link?.attrs.href || isSafeLinkDestination(href)) return undefined
@@ -146,6 +167,7 @@ export class MilkdownEditorAdapter implements EditorPort {
   private readonly changeListeners = new Set<(event: { revision: number }) => void>()
   private readonly typingListeners = new Set<() => void>()
   private readonly selectionListeners = new Set<(selection: SelectionSnapshot) => void>()
+  private readonly commandStateListeners = new Set<() => void>()
   private readonly linkListeners = new Set<(request: LinkRequest | null) => void>()
 
   async mount(root: HTMLElement): Promise<void> {
@@ -174,6 +196,7 @@ export class MilkdownEditorAdapter implements EditorPort {
       this.root.append(pre)
       this.suppressEvents = false
       this.typewriter.setRestoring(false)
+      this.emitCommandState()
       return
     }
 
@@ -190,6 +213,7 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.mode = 'editable'
     this.suppressEvents = false
     this.typewriter.setRestoring(false)
+    this.emitCommandState()
   }
 
   serialize(): SerializeResult {
@@ -226,6 +250,30 @@ export class MilkdownEditorAdapter implements EditorPort {
     return this.view ? selectionSnapshot(this.view) : structuredClone(emptySelection)
   }
 
+  acceptsCommands(): boolean {
+    const { view } = this
+    return this.mode === 'editable' && Boolean(view?.hasFocus()) && !view!.composing
+  }
+
+  commandState(command: EditorCommand): FormattingState {
+    if (!this.view || this.mode !== 'editable') return 'inactive'
+    const { state } = this.view
+    switch (command.type) {
+      case 'toggle-strong':
+      case 'toggle-emphasis':
+      case 'toggle-inline-code':
+        return markCommandState(state, command)
+      case 'set-link':
+        return linkState(state)
+      case 'set-block':
+      case 'toggle-bullet-list':
+      case 'toggle-ordered-list':
+        return blockCommandState(state, command)
+      default:
+        return 'inactive'
+    }
+  }
+
   unavailableReason(command: EditorCommand): string | undefined {
     if (!this.editor || !this.view || this.mode !== 'editable') return 'Document is read-only.'
     if (this.view.composing) return 'Formatting is unavailable during text composition.'
@@ -234,7 +282,7 @@ export class MilkdownEditorAdapter implements EditorPort {
       case 'toggle-strong':
       case 'toggle-emphasis':
       case 'toggle-inline-code':
-        return markCommandApplies(state, command) ? undefined : notApplicable
+        return markCommandRefusal(state, command)
       case 'set-link':
         return linkRefusal(state, command.href)
       case 'set-block':
@@ -242,7 +290,7 @@ export class MilkdownEditorAdapter implements EditorPort {
       case 'toggle-ordered-list':
         return blockCommandRefusal(state, command)
       case 'insert-thematic-break':
-        return undefined
+        return horizontalRuleRefusal(state)
       default: {
         const { key } = milkdownCommands[command.type]
         // Without a dispatch function, a command only says whether it applies.
@@ -293,9 +341,26 @@ export class MilkdownEditorAdapter implements EditorPort {
     return () => this.selectionListeners.delete(listener)
   }
 
+  onCommandStateChange(listener: () => void): Unsubscribe {
+    this.commandStateListeners.add(listener)
+    return () => this.commandStateListeners.delete(listener)
+  }
+
   onLinkRequest(listener: (request: LinkRequest | null) => void): Unsubscribe {
     this.linkListeners.add(listener)
     return () => this.linkListeners.delete(listener)
+  }
+
+  requestLink(): boolean {
+    const view = this.view
+    if (!view || view.composing || this.mode !== 'editable') return false
+    const target = linkTarget(view.state)
+    if (!target) return false
+    this.linkRequest = target
+    highlightLink(view, target)
+    const request = { href: target.link ? String(target.link.attrs.href) : null }
+    this.linkListeners.forEach((listener) => listener(request))
+    return true
   }
 
   cancelLinkRequest(): void {
@@ -323,6 +388,7 @@ export class MilkdownEditorAdapter implements EditorPort {
     this.changeListeners.clear()
     this.typingListeners.clear()
     this.selectionListeners.clear()
+    this.commandStateListeners.clear()
     this.linkListeners.clear()
   }
 
@@ -340,6 +406,7 @@ export class MilkdownEditorAdapter implements EditorPort {
       onSelectionChange: (view) => {
         if (!this.suppressEvents) this.emitSelection(view)
       },
+      onCommandStateChange: () => this.emitCommandState(),
     })
 
     this.editor = await Editor.make()
@@ -406,21 +473,13 @@ export class MilkdownEditorAdapter implements EditorPort {
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
   }
 
+  private emitCommandState() {
+    this.commandStateListeners.forEach((listener) => listener())
+  }
+
   private emitSelection(view: EditorView) {
     const snapshot = selectionSnapshot(view)
     this.selectionListeners.forEach((listener) => listener(snapshot))
-  }
-
-  private requestLink(): boolean {
-    const view = this.view
-    if (!view || view.composing || this.mode !== 'editable') return false
-    const target = linkTarget(view.state)
-    if (!target) return false
-    this.linkRequest = target
-    highlightLink(view, target)
-    const request = { href: target.link ? String(target.link.attrs.href) : null }
-    this.linkListeners.forEach((listener) => listener(request))
-    return true
   }
 
   private setLink(view: EditorView, command: Extract<EditorCommand, { type: 'set-link' }>) {
@@ -442,6 +501,7 @@ export class MilkdownEditorAdapter implements EditorPort {
   private async destroyEditor() {
     this.cancelLinkRequest()
     this.view = undefined
+    this.emitCommandState()
     if (this.editor) await this.editor.destroy(true)
     this.editor = undefined
   }

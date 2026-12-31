@@ -1,0 +1,168 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { InMemoryFormatMenu } from '../src/adapters/in-memory/format-menu'
+import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
+import { MilkdownEditorAdapter } from '../src/adapters/milkdown/milkdown-adapter'
+import { connectFormatMenu } from '../src/application/format-menu'
+
+import type { FormattingId } from '../src/domain/contracts'
+
+// With the focus the editor scrolls to the selection and draws the caret. jsdom has no layout.
+Object.assign(Range.prototype, {
+  getClientRects: () => [],
+  getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+})
+HTMLCanvasElement.prototype.getContext = () => null
+
+describe('connectFormatMenu', () => {
+  const root = document.createElement('div')
+  const field = document.createElement('input')
+  let readOnly = false
+  let editor: MilkdownEditorAdapter
+  let menu: InMemoryFormatMenu
+  let scheduler: InMemoryScheduler
+  let connection: ReturnType<typeof connectFormatMenu>
+
+  beforeEach(async () => {
+    document.body.append(root, field)
+    readOnly = false
+    editor = new MilkdownEditorAdapter()
+    menu = new InMemoryFormatMenu()
+    scheduler = new InMemoryScheduler()
+    connection = connectFormatMenu({ editor, menu, scheduler, readOnly: () => readOnly })
+    await editor.mount(root)
+  })
+  afterEach(async () => {
+    connection.dispose()
+    await editor.destroy()
+    document.body.replaceChildren()
+  })
+
+  async function open(markdown: string, anchor: number, head = anchor) {
+    const selection = { anchor, head }
+    await editor.load({ mode: 'editable', documentId: 'Draft.md', markdown, selection })
+    editor.focus()
+    await settle()
+  }
+
+  /** Lets the editor report what an event changed, and then the frame pass. */
+  async function settle() {
+    await new Promise((resolve) => setTimeout(resolve))
+    scheduler.runFrame()
+  }
+
+  const markdownNow = () => {
+    const saved = editor.serialize()
+    return saved.ok ? saved.markdown : saved.reason
+  }
+  const item = (id: FormattingId) => menu.shown.at(-1)![id]
+  const enabled = () =>
+    Object.entries(menu.shown.at(-1)!)
+      .filter(([, { enabled }]) => enabled)
+      .map(([id]) => id)
+  const tooltips = () => new Set(Object.values(menu.shown.at(-1)!).map(({ tooltip }) => tooltip))
+
+  it('shows what is on, and why something does not fit the selection', async () => {
+    await open('- one **two**\n', 3, 10)
+    expect(item('bullet-list')).toEqual({ enabled: true, state: 'active', tooltip: null })
+    expect(item('bold')).toEqual({ enabled: true, state: 'mixed', tooltip: null })
+    expect(item('heading-1')).toEqual({
+      enabled: false,
+      state: 'inactive',
+      tooltip: expect.stringContaining('Turn the list off first'),
+    })
+    expect(item('horizontal-rule')).toMatchObject({ enabled: false })
+    expect(item('link')).toMatchObject({ enabled: true })
+  })
+
+  it('dims everything while the text has no focus, without a reason', async () => {
+    scheduler.runFrame()
+    expect(enabled()).toEqual([])
+    expect(tooltips()).toEqual(new Set([null]))
+
+    await open('a\n', 1)
+    expect(enabled()).toContain('bold')
+    field.focus()
+    await settle()
+    expect(enabled()).toEqual([])
+    expect(item('paragraph').state).toBe('inactive')
+    expect(tooltips()).toEqual(new Set([null]))
+  })
+
+  it('says that a document is read-only', async () => {
+    await open('a\n', 1)
+    await editor.load({ mode: 'read-only-unsupported', source: 'a', diagnostics: [] })
+    readOnly = true
+    connection.update()
+    await settle()
+    expect(enabled()).toEqual([])
+    expect(tooltips()).toEqual(new Set(['Document is read-only.']))
+  })
+
+  it.each<[FormattingId, string]>([
+    ['paragraph', 'one two\n'],
+    ['heading-1', '# one two\n'],
+    ['heading-2', '## one two\n'],
+    ['heading-3', '### one two\n'],
+    ['quote', '> one two\n'],
+    ['bullet-list', '- one two\n'],
+    ['numbered-list', '1. one two\n'],
+    ['code-block', '```\none two\n```\n'],
+    ['bold', '**one** two\n'],
+    ['italic', '*one* two\n'],
+    ['inline-code', '`one` two\n'],
+  ])('runs %s, which is on afterwards, and keeps the selection', async (id, expected) => {
+    await open('one two\n', 1, 4)
+    menu.choose(id)
+    await settle()
+    expect(markdownNow()).toBe(expected)
+    expect(item(id)).toMatchObject({ enabled: true, state: 'active' })
+    expect(window.getSelection()!.toString()).toBe('one')
+    expect(editor.acceptsCommands()).toBe(true)
+  })
+
+  it('inserts a horizontal rule at the caret, but never in place of text', async () => {
+    await open('one two\n', 1, 4)
+    menu.choose('horizontal-rule')
+    expect(markdownNow()).toBe('one two\n')
+    await open('one\n\ntwo\n', 4)
+    menu.choose('horizontal-rule')
+    expect(markdownNow()).toBe('one\n\n---\n\ntwo\n')
+  })
+
+  it('asks where a link should point', async () => {
+    await open('one two\n', 1, 4)
+    const requested = vi.fn()
+    editor.onLinkRequest(requested)
+    menu.choose('link')
+    expect(requested).toHaveBeenCalledExactlyOnceWith({ href: null })
+    expect(markdownNow()).toBe('one two\n')
+  })
+
+  it('ignores a choice that comes after the text lost the focus', async () => {
+    await open('one two\n', 1, 4)
+    field.focus()
+    menu.choose('bold')
+    menu.choose('link')
+    expect(markdownNow()).toBe('one two\n')
+    expect(document.activeElement).toBe(field)
+  })
+
+  it('is told once a frame at most, and only when something changes', async () => {
+    await open('one two\n', 1)
+    const before = menu.shown.length
+    for (const anchor of [2, 3, 4]) await open('one two\n', anchor)
+    expect(menu.shown).toHaveLength(before)
+
+    editor.execute({ type: 'toggle-bullet-list' })
+    editor.execute({ type: 'toggle-strong' })
+    expect(menu.shown).toHaveLength(before)
+    scheduler.runFrame()
+    expect(menu.shown).toHaveLength(before + 1)
+
+    editor.execute({ type: 'toggle-strong' })
+    connection.dispose()
+    await settle()
+    expect(menu.shown).toHaveLength(before + 1)
+  })
+})

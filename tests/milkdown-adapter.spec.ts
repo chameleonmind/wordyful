@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { MilkdownEditorAdapter } from '../src/adapters/milkdown/milkdown-adapter'
+import { formattingItems } from '../src/domain/formatting'
 import { parseNormalizedAst, prepareDocument } from '../src/domain/markdown'
 
 import type { Node } from '@milkdown/kit/prose/model'
@@ -360,6 +361,137 @@ describe('MilkdownEditorAdapter mark commands', () => {
   })
 })
 
+describe('MilkdownEditorAdapter command states', () => {
+  const { adapter, load } = createTestEditor()
+  afterEach(() => adapter.destroy())
+
+  /** The commands that are on or mixed, by the id of their control. */
+  const states = () =>
+    Object.fromEntries(
+      formattingItems
+        .map(({ id, command }) => [id, adapter.commandState(command)] as const)
+        .filter(([, state]) => state !== 'inactive'),
+    )
+
+  it.each<[string, string, Record<string, string>]>([
+    ['plain text', 'a|\n', { paragraph: 'active' }],
+    ['a heading', '## a|\n', { 'heading-2': 'active' }],
+    ['a code block', '```\na|\n```\n', { 'code-block': 'active' }],
+    ['a quote', '> a|\n', { quote: 'active' }],
+    ['a list item', '- a|\n', { 'bullet-list': 'active' }],
+    // Nested styles
+    ['a heading in a quote', '> ## a|\n', { 'heading-2': 'active', quote: 'active' }],
+    [
+      'a code block in a list',
+      '- ```\n  a|\n  ```\n',
+      { 'code-block': 'active', 'bullet-list': 'active' },
+    ],
+    ['a list in a quote', '> - a|\n', { 'bullet-list': 'active' }],
+    ['a quote in a list', '- > a|\n', { quote: 'active' }],
+    ['the inner of two lists', '- a\n  1. b|\n', { 'numbered-list': 'active' }],
+    // Formats
+    [
+      'bold and italic text',
+      '***a|***\n',
+      { paragraph: 'active', bold: 'active', italic: 'active' },
+    ],
+    ['partly literal text', '|a `b`|\n', { paragraph: 'active', 'inline-code': 'mixed' }],
+    ['a caret in a link', '[a|b](c.md)\n', { paragraph: 'active', link: 'active' }],
+    ['a caret right before a link', 'a |[b](c.md)\n', { paragraph: 'active', link: 'active' }],
+    ['partly linked text', '|a [b](c.md)|\n', { paragraph: 'active', link: 'mixed' }],
+    // Mixed selections
+    ['text and a heading', '|a\n\n# b|\n', { paragraph: 'mixed', 'heading-1': 'mixed' }],
+    ['two levels of headings', '# |a\n\n### b|\n', { 'heading-1': 'mixed', 'heading-3': 'mixed' }],
+    ['text and a quote', '|a\n\n> b|\n', { paragraph: 'mixed', quote: 'mixed' }],
+    ['two kinds of lists', '- |a\n\n1. b|\n', { 'bullet-list': 'mixed', 'numbered-list': 'mixed' }],
+    [
+      'headings, one of them in a quote',
+      '# |a\n\n> # b|\n',
+      { 'heading-1': 'active', quote: 'mixed' },
+    ],
+  ])('shows %s', async (_, marked, expected) => {
+    await load(marked)
+    expect(states()).toEqual(expected)
+  })
+})
+
+describe('MilkdownEditorAdapter commands from outside', () => {
+  const { adapter, root, load } = createTestEditor()
+  const field = document.createElement('input')
+  beforeEach(() => document.body.append(root, field))
+  afterEach(async () => {
+    await adapter.destroy()
+    document.body.replaceChildren()
+  })
+  const editor = () => root.querySelector('.ProseMirror')!
+
+  it('accepts them while the text has the focus and is not composed', async () => {
+    expect(adapter.acceptsCommands()).toBe(false)
+    await load('a|\n')
+    expect(adapter.acceptsCommands()).toBe(false)
+    adapter.focus()
+    expect(adapter.acceptsCommands()).toBe(true)
+
+    editor().dispatchEvent(new CompositionEvent('compositionstart'))
+    expect(adapter.acceptsCommands()).toBe(false)
+    editor().dispatchEvent(new CompositionEvent('compositionend'))
+    expect(adapter.acceptsCommands()).toBe(true)
+
+    // Another window in front does not take the focus from the text in this one.
+    editor().dispatchEvent(new FocusEvent('blur'))
+    expect(adapter.acceptsCommands()).toBe(true)
+    field.focus()
+    expect(adapter.acceptsCommands()).toBe(false)
+
+    adapter.focus()
+    await adapter.load({ mode: 'read-only-unsupported', source: 'a', diagnostics: [] })
+    expect(adapter.acceptsCommands()).toBe(false)
+  })
+
+  it.each<[string, () => unknown, () => unknown]>([
+    ['the caret moves into a style', () => adapter.getSelection().block, () => load('# a|\n')],
+    [
+      'bold is turned on for the text typed next',
+      () => adapter.commandState({ type: 'toggle-strong' }),
+      () => adapter.execute({ type: 'toggle-strong' }),
+    ],
+    ['the text gets the focus', () => adapter.acceptsCommands(), () => adapter.focus()],
+    [
+      'another field gets the focus',
+      () => adapter.acceptsCommands(),
+      () => (adapter.focus(), field.focus()),
+    ],
+    [
+      'text is composed',
+      () => adapter.unavailableReason({ type: 'toggle-strong' }),
+      () => editor().dispatchEvent(new CompositionEvent('compositionstart')),
+    ],
+    [
+      'a read-only document is loaded',
+      () => adapter.unavailableReason({ type: 'toggle-strong' }),
+      () => adapter.load({ mode: 'read-only-unsupported', source: 'a', diagnostics: [] }),
+    ],
+  ])('says when %s', async (_, read, change) => {
+    await load('a|\n')
+    await new Promise((resolve) => setTimeout(resolve))
+    const seen: unknown[] = []
+    adapter.onCommandStateChange(() => seen.push(read()))
+    await change()
+    const now = read()
+    await vi.waitFor(() => expect(seen.at(-1)).toEqual(now))
+  })
+
+  it('asks for the destination of a link', async () => {
+    await load('a|\n')
+    const requested = vi.fn()
+    adapter.onLinkRequest(requested)
+    expect(adapter.requestLink()).toBe(false)
+    await load('|a|\n')
+    expect(adapter.requestLink()).toBe(true)
+    expect(requested).toHaveBeenLastCalledWith({ href: null })
+  })
+})
+
 describe('MilkdownEditorAdapter block commands', () => {
   const { adapter, load, markdownNow, press } = createTestEditor()
   afterEach(() => adapter.destroy())
@@ -371,6 +503,7 @@ describe('MilkdownEditorAdapter block commands', () => {
   const quote: EditorCommand = { type: 'set-block', block: 'blockquote' }
   const code: EditorCommand = { type: 'set-block', block: 'code' }
   const rule: EditorCommand = { type: 'insert-thematic-break' }
+  const link: EditorCommand = { type: 'set-link', href: '' }
 
   it.each<[string, string, EditorCommand, string]>([
     // Lists
@@ -460,6 +593,14 @@ describe('MilkdownEditorAdapter block commands', () => {
     ['a heading on a paragraph and a list', '|a\n\n- b|\n', heading, 'Turn the list off first'],
     ['a quote on a list in a quote', '> - a|\n', quote, 'Turn the list off first'],
     ['a list of a paragraph and code', '|a\n\n```\nb|\n```\n', bullet, 'Turn it into a paragraph'],
+    ['a rule in place of selected text', 'a |b| c\n', rule, 'cannot replace selected text'],
+    ['a rule in place of a line break', 'a|\n\n|b\n', rule, 'cannot replace selected text'],
+    ['bold in a code block', '```\n|a|\n```\n', { type: 'toggle-strong' }, 'code block cannot be'],
+    ['code at a caret in code', '```\na|\n```\n', { type: 'toggle-inline-code' }, 'code block'],
+    ['bold where no text is selected', 'a|\n\n|b\n', { type: 'toggle-strong' }, 'not valid'],
+    ['a heading on a list with another', '- |a\n- ## b|\n', heading, 'Turn the list off first'],
+    ['a link without selected text', 'a|\n', link, 'Select the text to link'],
+    ['a link in a code block', '```\n|a|\n```\n', link, 'code block cannot be'],
   ])('refuses %s with a reason', async (_, marked, command, reason) => {
     const before = await load(marked)
     expect(adapter.unavailableReason(command)).toContain(reason)
@@ -475,6 +616,8 @@ describe('MilkdownEditorAdapter block commands', () => {
     ['a paragraph', 'a|\n', paragraph],
     ['a heading of the same level', '## a|\n', heading],
     ['code, which keeps its language', '```ts\na|\n```\n', code],
+    ['a heading in a list', '- ## a|\n', heading],
+    ['code in a list', '- ```\n  a|\n  ```\n', code],
   ])('accepts but does not change %s', async (_, marked, command) => {
     const before = await load(marked)
     const changed = vi.fn()
@@ -483,6 +626,15 @@ describe('MilkdownEditorAdapter block commands', () => {
     expect(markdownNow()).toBe(before)
     expect(changed).not.toHaveBeenCalled()
     expect(adapter.unavailableReason(undo)).toBeDefined()
+  })
+
+  it('knows that an empty document has no text, also when all of it is selected', async () => {
+    await load('|\n')
+    press('a')
+    expect(adapter.unavailableReason({ type: 'toggle-strong' })).toContain('not valid')
+    expect(adapter.unavailableReason(rule)).toBeUndefined()
+    expect(adapter.execute(rule)).toEqual({ applied: true })
+    expect(markdownNow()).toBe('---\n')
   })
 
   it('takes nested styles away one at a time', async () => {

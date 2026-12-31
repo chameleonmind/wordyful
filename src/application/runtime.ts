@@ -1,7 +1,9 @@
 import { BrowserScheduler } from '../adapters/browser-scheduler'
 import { BrowserWindowAdapter } from '../adapters/browser-window'
+import { InMemoryFormatMenu } from '../adapters/in-memory/format-menu'
 import { InMemoryMetadataRepository } from '../adapters/in-memory/metadata'
 import { InMemoryWorkspaceFilesystem } from '../adapters/in-memory/workspace'
+import { TauriFormatMenu } from '../adapters/tauri/format-menu'
 import { TauriMetadataRepository } from '../adapters/tauri/metadata'
 import { TauriWindowAdapter } from '../adapters/tauri/window'
 import { TauriWorkspaceFilesystem } from '../adapters/tauri/workspace'
@@ -9,6 +11,7 @@ import { sampleFixtures } from '../adapters/in-memory/fixtures'
 import { defaultWorkspaceSettings } from '../domain/contracts'
 
 import type {
+  FormatMenu,
   MetadataRepository,
   Scheduler,
   WindowAdapter,
@@ -19,6 +22,7 @@ export interface ApplicationRuntime {
   filesystem: WorkspaceFilesystem
   metadata: MetadataRepository
   window: WindowAdapter
+  formatMenu: FormatMenu
   scheduler: Scheduler
   /** Whether this window starts with the last used workspace. */
   autoOpen: boolean
@@ -36,6 +40,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
       filesystem: new TauriWorkspaceFilesystem(),
       metadata: new TauriMetadataRepository(),
       window,
+      formatMenu: new TauriFormatMenu(),
       scheduler: new BrowserScheduler(),
       autoOpen: window.openedAtLaunch,
     }
@@ -69,6 +74,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
       ],
     }),
     window: new BrowserWindowAdapter(),
+    formatMenu: new InMemoryFormatMenu(),
     scheduler: new BrowserScheduler(),
     autoOpen: true,
   }

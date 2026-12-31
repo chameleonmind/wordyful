@@ -11,6 +11,7 @@ import {
 } from 'vue'
 
 import { MilkdownEditorAdapter } from './adapters/milkdown/milkdown-adapter'
+import { connectFormatMenu } from './application/format-menu'
 import { createApplicationRuntime } from './application/runtime'
 import { WorkspaceController } from './application/workspace-controller'
 import ConflictDialog from './components/ConflictDialog.vue'
@@ -51,6 +52,12 @@ const controller = markRaw(
   }),
 )
 const state = ref<ApplicationState>(controller.current)
+const formatMenu = connectFormatMenu({
+  editor: port,
+  menu: runtime.formatMenu,
+  scheduler: runtime.scheduler,
+  readOnly: () => state.value.screen === 'document-read-only',
+})
 let unsubscribeState = () => {}
 let unsubscribeLinkRequest = () => {}
 
@@ -94,6 +101,8 @@ const hasWindowControls = useWindowControls(runtime.window, {
   fadeMs: titleBarFadeMs,
 })
 useDragBehindOverlay(runtime.window, () => titleBar.value?.bottom() ?? 0)
+
+watch(() => state.value.screen, formatMenu.update)
 
 // The editor cannot take focus while a modal is open, so it does once the last one is gone.
 // With a drawer open, focus goes back to the control in it that had it.
@@ -234,6 +243,7 @@ onMounted(async () => {
 onBeforeUnmount(async () => {
   unsubscribeState()
   unsubscribeLinkRequest()
+  formatMenu.dispose()
   controller.dispose()
   window.removeEventListener('keydown', onWindowKeydown)
   await port.destroy()

@@ -1,6 +1,7 @@
 pub mod error;
 mod file_metadata;
 pub mod filesystem_safety;
+mod format_menu;
 mod frame;
 pub mod metadata;
 mod quit;
@@ -42,7 +43,11 @@ pub fn context() -> tauri::Context {
 
 /// The app with its state, window handling and commands.
 pub fn builder() -> tauri::Builder<tauri::Wry> {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(format_menu::macos::menu_bar);
+    builder
+        .manage(format_menu::FormatMenuManager::default())
         .manage(workspace::WorkspaceManager::default())
         .manage(quit::QuitManager::default())
         .setup(|app| {
@@ -53,6 +58,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
         })
         .on_window_event(|window, event| {
             windows::on_window_event(window, event);
+            format_menu::on_window_event(window, event);
             let manager = window.state::<workspace::WorkspaceManager>();
             match event {
                 WindowEvent::Destroyed => release_window(window.app_handle(), window.label()),
@@ -64,6 +70,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
                 _ => {}
             }
         })
+        .on_menu_event(|app, event| format_menu::on_menu_event(app, &event))
         // A page that starts loading replaces the one that knew the window's session.
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Started {
@@ -108,6 +115,8 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             metadata::discard_recovery_draft,
             metadata::list_recent_workspaces,
             metadata::forget_recent_workspace,
+            format_menu::set_format_menu_items,
+            format_menu::register_format_menu_handler,
             quit::register_quit_handler,
             quit::answer_quit,
             window_controls::set_window_controls_visible,
@@ -120,6 +129,7 @@ fn release_window(app: &AppHandle, window_label: &str) {
     app.state::<workspace::WorkspaceManager>()
         .release_window(window_label);
     quit::release_window(app, window_label);
+    format_menu::release_window(app, window_label);
 }
 
 #[cfg(test)]

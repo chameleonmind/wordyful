@@ -37,9 +37,9 @@ unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Tauri has no hook for macOS asking whether the app may quit, and cannot fade the window's buttons
-# or zoom a window before it is shown. A window that starts in full screen is shown from the queue
-# (`dispatch2`) in which Tauri's own change to full screen waits.
+# Tauri has no hook for macOS asking whether the app may quit, and cannot fade the window's buttons,
+# zoom a window before it is shown, or give menu items a dash or a tooltip. A window that starts in
+# full screen is shown from the queue (`dispatch2`) in which Tauri's own change to full screen waits.
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -48,11 +48,18 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAnimationContext",
     "NSApplication",
     "NSButton",
+    "NSCell",
     "NSControl",
+    "NSMenu",
+    "NSMenuItem",
     "NSResponder",
     "NSView",
     "NSWindow",
     "objc2-quartz-core",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSString",
 ] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "std",

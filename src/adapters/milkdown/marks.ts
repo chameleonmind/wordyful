@@ -1,13 +1,20 @@
+import { notApplicable } from './blocks'
+
 import type { Mark, MarkType, Node as ProseNode } from '@milkdown/kit/prose/model'
 import type { EditorState, Selection } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
-import type { MarkCommand, MarkState } from '../../domain/contracts'
+import type { MarkCommand, FormattingState } from '../../domain/contracts'
+
+const notInCode = 'Text in a code block cannot be formatted.'
 
 const markNames = {
   'toggle-strong': 'strong',
   'toggle-emphasis': 'emphasis',
   'toggle-inline-code': 'inlineCode',
 } as const
+
+const markTypeOf = (state: EditorState, command: MarkCommand): MarkType =>
+  state.schema.marks[markNames[command.type]]!
 
 /** The marks that text typed at the caret gets. */
 const marksAtCaret = ({ storedMarks, selection }: EditorState): readonly Mark[] =>
@@ -31,13 +38,17 @@ function markableText({ doc, selection }: EditorState, type: MarkType): ProseNod
 }
 
 /** Whether the selected text, or text typed at the caret, has a mark. */
-export function markState(state: EditorState, type: MarkType): MarkState {
+export function markState(state: EditorState, type: MarkType): FormattingState {
   if (state.selection.empty) return type.isInSet(marksAtCaret(state)) ? 'active' : 'inactive'
   const texts = markableText(state, type)
   const marked = texts.filter((text) => type.isInSet(text.marks))
   if (!marked.length) return 'inactive'
   return marked.length === texts.length ? 'active' : 'mixed'
 }
+
+/** Which of the selected text has the format of a command. */
+export const markCommandState = (state: EditorState, command: MarkCommand): FormattingState =>
+  markState(state, markTypeOf(state, command))
 
 /** The ends of a selection without the spaces around its text, unless it has only spaces. */
 export function withoutOuterSpaces({ $from, $to, from, to }: Selection): {
@@ -49,24 +60,28 @@ export function withoutOuterSpaces({ $from, $to, from, to }: Selection): {
   return from + leading < to - trailing ? { from: from + leading, to: to - trailing } : { from, to }
 }
 
-/** Whether there is a block with selected text, or with the caret, that can have the mark. */
-export function markCommandApplies(state: EditorState, command: MarkCommand): boolean {
-  const type = state.schema.marks[markNames[command.type]]!
-  const { from, to } = state.selection
-  let applies = false
-  state.doc.nodesBetween(from, to, (node) => {
-    applies ||= node.inlineContent && node.type.allowsMarkType(type)
-    return !applies
+/** Why no selected text, or text typed at the caret, can have a mark. Undefined if some can. */
+export function markRefusal(state: EditorState, type: MarkType): string | undefined {
+  const { doc, selection } = state
+  const { $from, from, to, empty } = selection
+  const fits = empty ? $from.parent.type.allowsMarkType(type) : markableText(state, type).length > 0
+  if (fits) return undefined
+  let inCode = false
+  doc.nodesBetween(from, to, (node) => {
+    inCode ||= node.isTextblock && !node.type.allowsMarkType(type)
   })
-  return applies
+  return inCode ? notInCode : notApplicable
 }
+
+export const markCommandRefusal = (state: EditorState, command: MarkCommand): string | undefined =>
+  markRefusal(state, markTypeOf(state, command))
 
 /** Returns whether the command fits the selection. */
 export function runMarkCommand(view: EditorView, command: MarkCommand): boolean {
   const { state } = view
-  if (!markCommandApplies(state, command)) return false
+  if (markCommandRefusal(state, command) !== undefined) return false
   const { tr, schema, selection } = state
-  const type = schema.marks[markNames[command.type]]!
+  const type = markTypeOf(state, command)
   const on = markState(state, type) === 'active'
   // Inline code is literal, so it has no other marks.
   const isCode = type === schema.marks.inlineCode

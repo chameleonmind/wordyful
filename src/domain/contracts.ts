@@ -209,6 +209,25 @@ export interface WindowAdapter {
   requestClose(handler: () => Promise<CloseDecision>): Unsubscribe
 }
 
+/** How an item of the Format menu looks. */
+export interface FormatMenuItem {
+  enabled: boolean
+  /** A check mark for `active`, a dash for `mixed`. */
+  state: FormattingState
+  /** Why the item is dimmed. */
+  tooltip: string | null
+}
+
+export type FormatMenuState = Record<FormattingId, FormatMenuItem>
+
+/** The menu of the system that lists the formatting commands. Only macOS has one. */
+export interface FormatMenu {
+  /** Has the menu look like this whenever this window is in front. Until then it is dimmed. */
+  show(state: FormatMenuState): Promise<void>
+  /** Runs `handler` when the writer chooses an item while this window is in front. */
+  onChoose(handler: (id: FormattingId) => void): Unsubscribe
+}
+
 export interface Scheduler {
   /** Milliseconds on the clock that `setTimer` delays are measured against. */
   now(): number
@@ -274,7 +293,24 @@ export type EditorCommand =
   | BlockCommand
   | { type: 'insert-thematic-break' | 'undo' | 'redo' }
 
-export type MarkState = 'active' | 'inactive' | 'mixed'
+/** Whether the selected text has something. `mixed` means that only part of it does. */
+export type FormattingState = 'active' | 'inactive' | 'mixed'
+
+/** The commands that controls offer. `formattingItems` has their names. */
+export type FormattingId =
+  | 'paragraph'
+  | 'heading-1'
+  | 'heading-2'
+  | 'heading-3'
+  | 'quote'
+  | 'bullet-list'
+  | 'numbered-list'
+  | 'code-block'
+  | 'bold'
+  | 'italic'
+  | 'inline-code'
+  | 'link'
+  | 'horizontal-rule'
 
 export type SupportedBlock =
   | { type: 'paragraph' }
@@ -288,7 +324,7 @@ export interface SelectionSnapshot {
   anchor: number
   head: number
   collapsed: boolean
-  marks: Record<'strong' | 'emphasis' | 'link' | 'inlineCode', MarkState>
+  marks: Record<'strong' | 'emphasis' | 'link' | 'inlineCode', FormattingState>
   block: SupportedBlock | 'mixed'
   coordinates?: TextCoordinates
 }
@@ -300,7 +336,7 @@ export interface TextCoordinates {
   bottom: number
 }
 
-/** The writer pressed the link shortcut and has to be asked where the link should point. */
+/** The writer wants to link text and has to be asked where the link should point. */
 export interface LinkRequest {
   /** Where the link points now, or `null` if the text is not linked yet. */
   href: string | null
@@ -337,6 +373,18 @@ export interface EditorPort {
   setTypewriterMode(enabled: boolean): void
   getSelection(): SelectionSnapshot
   /**
+   * Whether commands from outside the editor act on the text now: it can be changed, has the focus
+   * in its window, which may be in the background, and no text is being composed.
+   */
+  acceptsCommands(): boolean
+  /**
+   * Whether the selected text has the style or format of this command, or is in a link. `active`
+   * means that the command turns bold, italic or inline code off, and takes the text one level out
+   * of a quote or a list. Of nested quotes and lists only the innermost counts, because it has to be
+   * turned off first. A paragraph is only `active` outside all of them.
+   */
+  commandState(command: EditorCommand): FormattingState
+  /**
    * Why `execute` would refuse this command now, in words for the writer, or undefined if it would
    * not. A command that has nothing to change, like a heading that is one already, is not refused.
    */
@@ -349,6 +397,16 @@ export interface EditorPort {
    */
   onTyping(listener: () => void): Unsubscribe
   onSelectionChange(listener: (selection: SelectionSnapshot) => void): Unsubscribe
+  /**
+   * What `acceptsCommands`, `commandState` and `unavailableReason` return may have changed. This
+   * happens on almost every keystroke, so ask for them once a frame at most.
+   */
+  onCommandStateChange(listener: () => void): Unsubscribe
+  /**
+   * Asks where a link should point, as the link shortcut does. Returns false if there is nothing to
+   * link.
+   */
+  requestLink(): boolean
   /**
    * Answer a request with the `set-link` command or `cancelLinkRequest`. The listener gets `null`
    * once it is over, which also happens when another document or version is loaded.

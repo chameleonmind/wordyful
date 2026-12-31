@@ -1,0 +1,133 @@
+import { expect, test } from '@playwright/test'
+
+import { conflictOnNextSave, serveWith } from './support'
+
+import type { Page } from '@playwright/test'
+import type { InMemoryFormatMenu } from '../../src/adapters/in-memory/format-menu'
+import type { FormattingId } from '../../src/domain/contracts'
+
+test.describe.configure({ mode: 'parallel' })
+
+type TestWindow = Window & { formatMenu: InMemoryFormatMenu }
+
+const editorOf = (page: Page) => page.locator('.ProseMirror')
+const popoverOf = (page: Page) => page.getByRole('dialog', { name: 'Link' })
+const selectedText = (page: Page) => page.evaluate(() => window.getSelection()!.toString())
+
+/** Opens the app so that the tests can see the menu that the system would show. */
+async function open(page: Page, change = (runtime: string) => runtime) {
+  await serveWith(page, '/src/application/runtime.ts', (source) =>
+    change(source).replace(/new InMemoryFormatMenu\(\)/, '(window.formatMenu = $&)'),
+  )
+  await page.goto('/')
+}
+
+const menu = (page: Page) =>
+  page.evaluate(() => (window as unknown as TestWindow).formatMenu.shown.at(-1)!)
+const choose = (page: Page, item: FormattingId) =>
+  page.evaluate((id) => (window as unknown as TestWindow).formatMenu.choose(id), item)
+
+const enabledItems = async (page: Page) =>
+  Object.entries(await menu(page))
+    .filter(([, { enabled }]) => enabled)
+    .map(([id]) => id)
+const tooltips = async (page: Page) => [
+  ...new Set(Object.values(await menu(page)).map(({ tooltip }) => tooltip)),
+]
+const expectDimmed = async (page: Page, tooltip: string | null = null) => {
+  await expect.poll(() => enabledItems(page)).toEqual([])
+  await expect.poll(() => tooltips(page)).toEqual([tooltip])
+}
+const expectAvailable = (page: Page) => expect.poll(() => enabledItems(page)).toContain('paragraph')
+
+async function start(page: Page) {
+  await open(page)
+  await expect(editorOf(page)).toBeFocused()
+  await expectAvailable(page)
+}
+
+/** Selects the first word of the first paragraph, which is "This". */
+async function selectWord(page: Page) {
+  await editorOf(page)
+    .locator('p')
+    .first()
+    .dblclick({ position: { x: 5, y: 10 } })
+  await expect.poll(async () => (await selectedText(page)).trim()).toBe('This')
+}
+
+test('is dimmed on the welcome screen', async ({ page }) => {
+  await open(page, (runtime) => runtime.replace(/autoOpen: true/, 'autoOpen: false'))
+  await expect(page.getByRole('heading', { name: 'Your words, in your folder.' })).toBeVisible()
+  await expectDimmed(page)
+})
+
+test('says that a document is read-only', async ({ page }) => {
+  await open(page, (runtime) =>
+    runtime.replace(
+      /lastDocumentPath: "[^"]*"/,
+      'lastDocumentPath: "Research/Imported document.md"',
+    ),
+  )
+  await expect(page.getByRole('heading', { name: 'This document is protected' })).toBeVisible()
+  await expectDimmed(page, 'Document is read-only.')
+})
+
+test('is dimmed while a dialog or a drawer is open', async ({ page }) => {
+  await start(page)
+  await page.keyboard.press('Meta+,')
+  await expectDimmed(page)
+  await page.keyboard.press('Escape')
+  await expectAvailable(page)
+
+  await conflictOnNextSave(page)
+  await page.keyboard.type('LOCAL_WORDS ')
+  const dialog = page.getByRole('dialog', { name: 'This document changed on disk' })
+  await expect(dialog).toBeVisible({ timeout: 3_000 })
+  await expectDimmed(page)
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expectAvailable(page)
+})
+
+test('Link… opens the link popover, and the menu is dimmed until it closes', async ({ page }) => {
+  await start(page)
+  expect((await menu(page)).link).toEqual({
+    enabled: false,
+    state: 'inactive',
+    tooltip: 'Select the text to link first.',
+  })
+
+  await selectWord(page)
+  await expect.poll(async () => (await menu(page)).link.enabled).toBe(true)
+  await choose(page, 'link')
+  await expect(page.getByLabel('Link destination')).toBeFocused()
+  await expectDimmed(page)
+  // The shortcuts reach the menu from there, but it is dimmed and the page ignores them.
+  await choose(page, 'bold')
+
+  await page.keyboard.type('https://example.com/new')
+  await page.keyboard.press('Enter')
+  await expect(popoverOf(page)).toHaveCount(0)
+  const link = editorOf(page).locator('a', { hasText: 'This' })
+  await expect(link).toHaveAttribute('href', 'https://example.com/new')
+  await expect(editorOf(page).locator('strong', { hasText: 'This' })).toHaveCount(0)
+  await expect.poll(async () => (await menu(page)).link.state).toBe('active')
+})
+
+test('a command keeps the selection and the focus, and shows in the menu', async ({ page }) => {
+  await start(page)
+  await selectWord(page)
+  const selected = await selectedText(page)
+  await expect.poll(async () => (await menu(page))['horizontal-rule'].enabled).toBe(false)
+
+  await choose(page, 'quote')
+  await choose(page, 'heading-2')
+  await choose(page, 'heading-2')
+  await expect(editorOf(page).locator('blockquote h2').first()).toContainText('This')
+  await expect.poll(async () => (await menu(page)).quote.state).toBe('active')
+  await expect
+    .poll(async () => (await menu(page))['heading-2'])
+    .toEqual({ enabled: true, state: 'active', tooltip: null })
+  expect(await selectedText(page)).toBe(selected)
+  await expect(editorOf(page)).toBeFocused()
+})

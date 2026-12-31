@@ -357,17 +357,36 @@ export function createSafePastePlugin() {
 export function createObserverPlugin(callbacks: {
   onDocumentChange: (view: EditorView) => void
   onSelectionChange: (view: EditorView) => void
+  /** The result of a command, or whether there can be one, may be another now. */
+  onCommandStateChange: () => void
 }) {
+  // The editor and the browser only notice these changes after their event.
+  const onInputChange = () => {
+    window.setTimeout(callbacks.onCommandStateChange, 0)
+    return false
+  }
   return $prose(
     () =>
       new Plugin({
         key: new PluginKey('wordyful-editor-observer'),
+        props: {
+          handleDOMEvents: {
+            focus: onInputChange,
+            blur: onInputChange,
+            compositionstart: onInputChange,
+            compositionend: onInputChange,
+          },
+        },
         view: () => ({
           update(view, previousState) {
             const documentChanged = !view.state.doc.eq(previousState.doc)
             const selectionChanged = !view.state.selection.eq(previousState.selection)
             if (documentChanged) callbacks.onDocumentChange(view)
             if (documentChanged || selectionChanged) callbacks.onSelectionChange(view)
+            // Without selected text, turning bold on or off only changes the stored marks.
+            const marksChanged = view.state.storedMarks !== previousState.storedMarks
+            if (documentChanged || selectionChanged || marksChanged)
+              callbacks.onCommandStateChange()
           },
         }),
       }),
