@@ -227,8 +227,8 @@ test('text the editor cannot serialize is reported and blocks switching', async 
   expect(pageErrors).toEqual([])
 })
 
-test('documented bold shortcut formats the current selection', async ({ page }) => {
-  await page.goto('/')
+/** Selects the first word of the first paragraph, which is "This". */
+async function selectFirstWord(page: import('@playwright/test').Page) {
   await page.evaluate(() => {
     const paragraph = document.querySelector('.ProseMirror p')!
     const text = paragraph.firstChild!
@@ -241,10 +241,32 @@ test('documented bold shortcut formats the current selection', async ({ page }) 
     document.dispatchEvent(new Event('selectionchange'))
   })
   await page.waitForTimeout(50)
+}
+
+test('documented bold shortcut formats the current selection', async ({ page }) => {
+  await page.goto('/')
+  await selectFirstWord(page)
   await page.keyboard.press('Meta+b')
   await expect(
     page.locator('.ProseMirror p').first().locator('strong').filter({ hasText: 'This' }),
   ).toHaveCount(1)
+})
+
+test('Command+E turns inline code on and off, and the shortcut for switching windows does nothing', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await selectFirstWord(page)
+  const code = page.locator('.ProseMirror p').first().locator('code').filter({ hasText: 'This' })
+
+  await page.keyboard.press('Meta+`')
+  await page.waitForTimeout(50)
+  await expect(code).toHaveCount(0)
+
+  await page.keyboard.press('Meta+e')
+  await expect(code).toHaveCount(1)
+  await page.keyboard.press('Meta+e')
+  await expect(code).toHaveCount(0)
 })
 
 test('navigator creates, renames, and moves a document with keyboard-reachable controls', async ({
