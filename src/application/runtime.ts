@@ -1,3 +1,4 @@
+import { BrowserFieldHistory } from '../adapters/browser-field-history'
 import { BrowserScheduler } from '../adapters/browser-scheduler'
 import { BrowserWindowAdapter } from '../adapters/browser-window'
 import { InMemoryFormatMenu } from '../adapters/in-memory/format-menu'
@@ -11,6 +12,7 @@ import { sampleFixtures } from '../adapters/in-memory/fixtures'
 import { defaultWorkspaceSettings } from '../domain/contracts'
 
 import type {
+  FieldHistory,
   FormatMenu,
   MetadataRepository,
   Scheduler,
@@ -23,6 +25,7 @@ export interface ApplicationRuntime {
   metadata: MetadataRepository
   window: WindowAdapter
   formatMenu: FormatMenu
+  fieldHistory: FieldHistory
   scheduler: Scheduler
   /** Whether this window starts with the last used workspace. */
   autoOpen: boolean
@@ -41,6 +44,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
       metadata: new TauriMetadataRepository(),
       window,
       formatMenu: new TauriFormatMenu(),
+      fieldHistory: new BrowserFieldHistory(),
       scheduler: new BrowserScheduler(),
       autoOpen: window.openedAtLaunch,
     }
@@ -75,6 +79,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
     }),
     window: new BrowserWindowAdapter(),
     formatMenu: new InMemoryFormatMenu(),
+    fieldHistory: new BrowserFieldHistory(),
     scheduler: new BrowserScheduler(),
     autoOpen: true,
   }

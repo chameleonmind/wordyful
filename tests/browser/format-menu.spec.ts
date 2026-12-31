@@ -4,7 +4,7 @@ import { conflictOnNextSave, serveWith } from './support'
 
 import type { Page } from '@playwright/test'
 import type { InMemoryFormatMenu } from '../../src/adapters/in-memory/format-menu'
-import type { FormattingId } from '../../src/domain/contracts'
+import type { FormatMenuItemId } from '../../src/domain/contracts'
 
 test.describe.configure({ mode: 'parallel' })
 
@@ -24,16 +24,19 @@ async function open(page: Page, change = (runtime: string) => runtime) {
 
 const menu = (page: Page) =>
   page.evaluate(() => (window as unknown as TestWindow).formatMenu.shown.at(-1)!)
-const choose = (page: Page, item: FormattingId) =>
+const choose = (page: Page, item: FormatMenuItemId) =>
   page.evaluate((id) => (window as unknown as TestWindow).formatMenu.choose(id), item)
 
 const enabledItems = async (page: Page) =>
   Object.entries(await menu(page))
     .filter(([, { enabled }]) => enabled)
     .map(([id]) => id)
-const tooltips = async (page: Page) => [
-  ...new Set(Object.values(await menu(page)).map(({ tooltip }) => tooltip)),
-]
+const tooltips = async (page: Page) => {
+  // These two never give a reason.
+  const { undo, redo, ...formatting } = await menu(page)
+  expect([undo.tooltip, redo.tooltip]).toEqual([null, null])
+  return [...new Set(Object.values(formatting).map(({ tooltip }) => tooltip))]
+}
 const expectDimmed = async (page: Page, tooltip: string | null = null) => {
   await expect.poll(() => enabledItems(page)).toEqual([])
   await expect.poll(() => tooltips(page)).toEqual([tooltip])
@@ -130,4 +133,71 @@ test('a command keeps the selection and the focus, and shows in the menu', async
     .toEqual({ enabled: true, state: 'active', tooltip: null })
   expect(await selectedText(page)).toBe(selected)
   await expect(editorOf(page)).toBeFocused()
+})
+
+/** Waits until Undo and Redo are dimmed or not. */
+const expectHistory = (page: Page, undo: boolean, redo: boolean) =>
+  expect
+    .poll(async () => {
+      const items = await menu(page)
+      return { undo: items.undo.enabled, redo: items.redo.enabled }
+    })
+    .toEqual({ undo, redo })
+
+test('Undo and Redo go through typing and commands one step at a time', async ({ page }) => {
+  await start(page)
+  await expectHistory(page, false, false)
+  const first = editorOf(page).locator('p').first()
+  await first.click({ position: { x: 5, y: 10 } })
+  await page.keyboard.press('Meta+ArrowLeft')
+  await page.keyboard.type('Typed ')
+  await expect(first).toContainText('Typed This')
+  await choose(page, 'quote')
+  const quoted = editorOf(page).locator('blockquote', { hasText: 'Typed This' })
+  await expect(quoted).toHaveCount(1)
+  await expectHistory(page, true, false)
+
+  await choose(page, 'undo')
+  await expect(quoted).toHaveCount(0)
+  await expect(first).toContainText('Typed This')
+  await expectHistory(page, true, true)
+  await choose(page, 'undo')
+  await expect(first).not.toContainText('Typed')
+  await expectHistory(page, false, true)
+
+  await choose(page, 'redo')
+  await expect(first).toContainText('Typed This')
+  await choose(page, 'redo')
+  await expect(quoted).toHaveCount(1)
+  await expectHistory(page, true, false)
+  await expect(editorOf(page)).toBeFocused()
+})
+
+test('Undo and Redo stay in another text field that has the focus', async ({ page }) => {
+  await start(page)
+  await selectWord(page)
+  await expect.poll(async () => (await menu(page)).link.enabled).toBe(true)
+  await choose(page, 'heading-2')
+  const heading = editorOf(page).locator('h2', { hasText: 'This' })
+  await expect(heading).toHaveCount(1)
+  await choose(page, 'link')
+  const field = page.getByLabel('Link destination')
+  await expect(field).toBeFocused()
+  await expectHistory(page, false, false)
+
+  await page.keyboard.type('abc')
+  await expectHistory(page, true, false)
+  await choose(page, 'undo')
+  await expect(field).toHaveValue('')
+  await expectHistory(page, false, true)
+  await choose(page, 'redo')
+  await expect(field).toHaveValue('abc')
+  await expect(field).toBeFocused()
+  await expect(heading).toHaveCount(1)
+
+  // A button has nothing to undo, although the field next to it does.
+  await page.getByRole('button', { name: 'Apply' }).focus()
+  await expectHistory(page, false, false)
+  await choose(page, 'undo')
+  await expect(field).toHaveValue('abc')
 })

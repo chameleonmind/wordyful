@@ -54,6 +54,7 @@ const controller = markRaw(
 const state = ref<ApplicationState>(controller.current)
 const formatMenu = connectFormatMenu({
   editor: port,
+  fieldHistory: runtime.fieldHistory,
   menu: runtime.formatMenu,
   scheduler: runtime.scheduler,
   readOnly: () => state.value.screen === 'document-read-only',

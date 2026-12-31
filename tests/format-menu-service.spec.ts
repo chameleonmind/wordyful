@@ -5,7 +5,7 @@ import { InMemoryFormatMenu } from '../src/adapters/in-memory/format-menu'
 import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
 import { connectFormatMenu } from '../src/application/format-menu'
 
-import type { EditorPort } from '../src/domain/contracts'
+import type { EditorPort, FieldHistory } from '../src/domain/contracts'
 
 /** `format-menu.spec.ts` has the menu with the real editor. This one runs without a browser. */
 describe('connectFormatMenu without a page', () => {
@@ -17,6 +17,11 @@ describe('connectFormatMenu without a page', () => {
     execute: vi.fn<EditorPort['execute']>(() => ({ applied: true })),
     requestLink: vi.fn(() => true),
   }
+  const fieldHistory = {
+    can: vi.fn<FieldHistory['can']>(() => false),
+    run: vi.fn<FieldHistory['run']>(),
+    onChange: vi.fn<FieldHistory['onChange']>(() => () => undefined),
+  }
   let menu: InMemoryFormatMenu
   let scheduler: InMemoryScheduler
   let connection: ReturnType<typeof connectFormatMenu>
@@ -27,6 +32,7 @@ describe('connectFormatMenu without a page', () => {
     scheduler = new InMemoryScheduler()
     connection = connectFormatMenu({
       editor: editor as unknown as EditorPort,
+      fieldHistory,
       menu,
       scheduler,
       readOnly: () => false,
@@ -60,11 +66,28 @@ describe('connectFormatMenu without a page', () => {
     })
     menu.choose('link')
     expect(editor.requestLink).toHaveBeenCalledOnce()
+    menu.choose('undo')
+    expect(editor.execute).toHaveBeenLastCalledWith({ type: 'undo' })
+    expect(fieldHistory.run).not.toHaveBeenCalled()
 
     connection.dispose()
     menu.choose('bold')
     scheduler.runFrame()
-    expect(editor.execute).toHaveBeenCalledOnce()
+    expect(editor.execute).toHaveBeenCalledTimes(2)
     expect(menu.shown).toHaveLength(0)
+  })
+
+  it('follows what can be undone in a text field while the text has no focus', () => {
+    editor.acceptsCommands.mockReturnValue(false)
+    scheduler.runFrame()
+    expect(menu.shown.at(-1)!.undo.enabled).toBe(false)
+
+    fieldHistory.can.mockImplementation((id) => id === 'undo')
+    const [changed] = fieldHistory.onChange.mock.calls.at(-1)!
+    changed()
+    scheduler.runFrame()
+    expect(menu.shown.at(-1)!.undo).toEqual({ enabled: true, state: 'inactive', tooltip: null })
+    expect(menu.shown.at(-1)!.redo.enabled).toBe(false)
+    expect(menu.shown.at(-1)!.bold.enabled).toBe(false)
   })
 })
