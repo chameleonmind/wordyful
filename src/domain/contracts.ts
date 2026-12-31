@@ -430,9 +430,9 @@ export interface EditorPort {
   onPointerSelection(listener: () => void): Unsubscribe
   /**
    * The writer went on from the selection: typed, pressed a mouse button in the text, or changed the
-   * text or the selection otherwise. Commands, undo and redo do not count, apart from a horizontal
-   * rule, which takes the caret to other text. This also happens when another document or version is
-   * loaded.
+   * text or the selection otherwise. Commands, undo and redo only count if they leave a caret in place
+   * of selected text, apart from a horizontal rule, which takes the caret to other text. This also
+   * happens when another document or version is loaded.
    */
   onSelectionDone(listener: () => void): Unsubscribe
   /**

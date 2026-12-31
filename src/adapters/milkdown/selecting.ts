@@ -7,8 +7,8 @@ import type { EditorState, Transaction } from '@milkdown/kit/prose/state'
 import type { EditorView } from '@milkdown/kit/prose/view'
 import type { SelectionLines, TextCoordinates } from '../../domain/contracts'
 
-/** How long a third click may take. To be tuned by feel in the real app. */
-const TRIPLE_CLICK_MS = 300
+/** How long to wait for a third click. 300 felt slow in the real app. */
+const TRIPLE_CLICK_MS = 150
 
 const formattingKey = 'wordyful-formatting'
 
@@ -19,6 +19,10 @@ export function asFormatting(transaction: Transaction): Transaction {
 
 /** Whether a transaction means that the writer went on from the selection there was. */
 function endsSelection(transaction: Transaction, { selection }: EditorState): boolean {
+  // The press has already said so. The browser can report what it selected after the release.
+  if (transaction.getMeta('pointer') && !transaction.docChanged) return false
+  // Whatever took it away, the text is no longer selected.
+  if (!selection.empty && transaction.selection.empty) return true
   // The last kind only follows from another transaction, which says more.
   if (
     transaction.getMeta(formattingKey) ||
@@ -26,9 +30,7 @@ function endsSelection(transaction: Transaction, { selection }: EditorState): bo
     transaction.getMeta('appendedTransaction')
   )
     return false
-  if (transaction.docChanged) return true
-  // The press has already said so. The browser can report what it selected after the release.
-  return !transaction.getMeta('pointer') && !transaction.selection.eq(selection)
+  return transaction.docChanged || !transaction.selection.eq(selection)
 }
 
 /** Follows the presses of the main button that can select text, until the button is released. */

@@ -67,29 +67,32 @@ test('waits after a double-click, so that a triple-click does not make it jump',
 }) => {
   await openDocument(page)
   await page.evaluate(() => {
-    const seen: string[] = []
+    const seen: { text: string; wait: number }[] = []
     let released = 0
     Reflect.set(globalThis, 'seen', seen)
     window.addEventListener('mouseup', () => (released = performance.now()), true)
     new MutationObserver(() => {
       const bar = document.querySelector<HTMLElement>('.formatting-bar')
       if (!bar) return
-      const waited = performance.now() - released >= 300 ? ' after a wait' : ''
-      seen.push(getSelection()!.toString() + waited)
+      seen.push({ text: getSelection()!.toString(), wait: performance.now() - released })
     }).observe(document.body, { childList: true })
   })
-  const seen = () => page.evaluate(() => Reflect.get(globalThis, 'seen') as string[])
+  const seen = () =>
+    page.evaluate(() => Reflect.get(globalThis, 'seen') as { text: string; wait: number }[])
 
   await clickIn(page, 'bravo', { clickCount: 2 })
   expect(await selectedText(page)).toBe('bravo')
   await expect(barOf(page)).toBeVisible()
-  expect(await seen()).toEqual(['bravo after a wait'])
+  const [first] = await seen()
+  expect(first!.text).toBe('bravo')
+  expect(first!.wait).toBeGreaterThanOrEqual(150)
   await moveOn(page)
 
   await clickIn(page, 'golf', { clickCount: 3 })
   await expect(barOf(page)).toBeVisible()
   await waitForNothing(page)
-  expect(await seen()).toEqual(['bravo after a wait', 'Echo foxtrot golf hotel.'])
+  const texts = (await seen()).map(({ text }) => text)
+  expect(texts).toEqual(['bravo', 'Echo foxtrot golf hotel.'])
 })
 
 test('appears after a click with Shift, and when the button is released outside the window', async ({
@@ -221,6 +224,34 @@ test('stays while the selection does', async ({ page }) => {
   await expect(editorOf(page).locator('blockquote strong')).toHaveText('bravo')
   await expect(editorOf(page).locator('blockquote em')).toHaveText('bravo')
   expect(await selectedText(page)).toBe('bravo')
+})
+
+test('goes when undo or redo leaves no selected text', async ({ page }) => {
+  await openDocument(page)
+  await clickIn(page, 'hotel')
+  await page.keyboard.type('x')
+  await settle(page)
+  await drag(page, 'bravo')
+  await expect(barOf(page)).toBeVisible()
+  // Takes back the typing, and the caret goes there.
+  await page.keyboard.press('Meta+z')
+  await expect(barOf(page)).toHaveCount(0)
+
+  await settle(page)
+  await drag(page, 'bravo')
+  await page.keyboard.press('Control+Shift+P')
+  await expect(styleButton(page)).toBeFocused()
+  await page.keyboard.press('Meta+Shift+z')
+  await expect(barOf(page)).toHaveCount(0)
+  await expect(editorOf(page)).toBeFocused()
+
+  // At a caret there is no selected text to lose.
+  await openAtCaret(page, 'bravo')
+  await page.keyboard.press('Meta+Alt+2')
+  await expect(styleButton(page)).toHaveText('Heading 2')
+  await page.keyboard.press('Meta+z')
+  await expect(styleButton(page)).toHaveText('Paragraph')
+  await expect(styleButton(page)).toBeFocused()
 })
 
 test('shows the innermost style, and marks every one that applies', async ({ page }) => {
