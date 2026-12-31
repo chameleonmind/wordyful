@@ -52,7 +52,10 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
         .manage(quit::QuitManager::default())
         .setup(|app| {
             #[cfg(target_os = "macos")]
-            quit::macos::intercept(app.handle());
+            {
+                quit::macos::intercept(app.handle());
+                format_menu::macos::add_icons();
+            }
             windows::start(app.handle())?;
             Ok(())
         })

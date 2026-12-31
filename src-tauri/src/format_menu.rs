@@ -1,8 +1,11 @@
-//! The Format menu in the macOS menu bar.
+//! The Format menu in the macOS menu bar, and Undo and Redo in its Edit menu.
 //!
 //! There is one menu for the whole app, but what applies to the text belongs to a window. So every
 //! page says how the items should look for its text, and the menu shows that for the window in
 //! front. A chosen item goes to the page of that window, which runs the command.
+//!
+//! Undo and Redo are here because the system's own only know what was typed, not what a command did
+//! to the text. A system dialog has no page, so they stay the system's while one is in front.
 //!
 //! Other systems would put the menu inside every window, so there is none.
 
@@ -16,7 +19,7 @@ use tauri::{ipc::Channel, menu::MenuEvent, AppHandle, Manager, State, Window, Wi
 
 /// An item of the menu.
 struct FormattingItem {
-    /// The `FormattingId` of the page.
+    /// The `FormatMenuItemId` of the page.
     id: &'static str,
     name: &'static str,
     /// Only shown here: the page gets every key press first and handles these itself.
@@ -54,6 +57,13 @@ const GROUPS: [&[FormattingItem]; 4] = [
         item("link", "Link…", Some("Cmd+K")),
     ],
     &[item("horizontal-rule", "Horizontal Rule", None)],
+];
+
+/// Take the place of the system's own in the Edit menu. In a text field outside the document, the page
+/// leaves their shortcuts to the menu.
+const HISTORY: [FormattingItem; 2] = [
+    item("undo", "Undo", Some("Cmd+Z")),
+    item("redo", "Redo", Some("Cmd+Shift+Z")),
 ];
 
 fn formatting_items() -> impl Iterator<Item = &'static FormattingItem> {
@@ -133,6 +143,17 @@ impl Pages {
     /// How the menu looks now. Items that are not in here are dimmed.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn menu(&self) -> FormatMenuState {
+        if self.focused.is_none() {
+            // A system dialog may be in front, and does not say whether it has something to undo.
+            let available = FormatMenuItem {
+                enabled: true,
+                ..FormatMenuItem::default()
+            };
+            return HISTORY
+                .iter()
+                .map(|item| (item.id.to_owned(), available.clone()))
+                .collect();
+        }
         self.in_front()
             .map(|page| page.menu.clone())
             .unwrap_or_default()
@@ -182,16 +203,23 @@ pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
 
 /// Tells the page of the window in front that an item was chosen.
 pub(crate) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
-    let Some(item) = formatting_items().find(|item| event.id() == item.id) else {
+    let Some(item) = formatting_items()
+        .chain(&HISTORY)
+        .find(|item| event.id() == item.id)
+    else {
         return;
     };
     let manager = app.state::<FormatMenuManager>();
-    let on_choose = manager
-        .pages()
-        .in_front()
-        .and_then(|page| page.on_choose.clone());
+    let (no_window, on_choose) = {
+        let pages = manager.pages();
+        let on_choose = pages.in_front().and_then(|page| page.on_choose.clone());
+        (pages.focused.is_none(), on_choose)
+    };
     if let Some(on_choose) = on_choose {
         let _ = on_choose.send(item.id.to_owned());
+    } else if no_window {
+        #[cfg(target_os = "macos")]
+        macos::pass_on(item.id);
     }
 }
 
@@ -215,21 +243,32 @@ fn refresh(app: &AppHandle) {
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos {
-    use super::{formatting_items, FormatMenuState, FormattingState, GROUPS};
-    use objc2::MainThreadMarker;
+    use super::{
+        formatting_items, FormatMenuItem, FormatMenuState, FormattingItem, FormattingState, GROUPS,
+        HISTORY,
+    };
+    use objc2::{rc::Retained, runtime::Sel, sel, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSAccessibility, NSApplication, NSControlStateValueMixed, NSControlStateValueOff,
-        NSControlStateValueOn,
+        NSControlStateValueOn, NSMenu, NSMenuItem,
     };
     use objc2_foundation::NSString;
     use tauri::{
-        menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+        menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
         AppHandle, Wry,
     };
 
     const TITLE: &str = "Format";
+    const EDIT_TITLE: &str = "Edit";
 
-    /// The menu bar that Tauri gives an app without one, with the Format menu after Edit.
+    /// An item that is dimmed until a page says how it looks.
+    fn menu_item(app: &AppHandle, item: &FormattingItem) -> tauri::Result<MenuItem<Wry>> {
+        // Not a `CheckMenuItem`: it flips its own check mark when it is chosen, and has no dash.
+        MenuItem::with_id(app, item.id, item.name, false, item.shortcut)
+    }
+
+    /// The menu bar that Tauri gives an app without one, with the Format menu after Edit, and with
+    /// Undo and Redo of our own.
     pub(crate) fn menu_bar(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         let format = Submenu::new(app, TITLE, true)?;
         for (index, group) in GROUPS.iter().enumerate() {
@@ -237,21 +276,91 @@ pub(crate) mod macos {
                 format.append(&PredefinedMenuItem::separator(app)?)?;
             }
             for item in *group {
-                // Not a `CheckMenuItem`: it flips its own check mark when it is chosen, and has no
-                // dash.
-                let item = MenuItem::with_id(app, item.id, item.name, false, item.shortcut)?;
-                format.append(&item)?;
+                format.append(&menu_item(app, item)?)?;
             }
         }
 
         let menu_bar = Menu::default(app)?;
         let menus = menu_bar.items()?;
-        let is_edit = |menu: &Submenu<Wry>| menu.text().is_ok_and(|title| title == "Edit");
+        let is_edit = |menu: &Submenu<Wry>| menu.text().is_ok_and(|title| title == EDIT_TITLE);
         let edit = menus
             .iter()
             .position(|menu| menu.as_submenu().is_some_and(is_edit));
+        if let Some(edit) = edit.and_then(|index| menus[index].as_submenu()) {
+            for item in &HISTORY {
+                replace(edit, item)?;
+            }
+        }
         menu_bar.insert(&format, edit.map_or(menus.len(), |index| index + 1))?;
         Ok(menu_bar)
+    }
+
+    /// Puts an item of our own where the menu has the system's item of the same name.
+    fn replace(menu: &Submenu<Wry>, item: &FormattingItem) -> tauri::Result<()> {
+        let is_same = |entry: &MenuItemKind<Wry>| {
+            entry
+                .as_predefined_menuitem()
+                .is_some_and(|entry| entry.text().is_ok_and(|name| name == item.name))
+        };
+        if let Some(index) = menu.items()?.iter().position(is_same) {
+            menu.remove_at(index)?;
+            menu.insert(&menu_item(menu.app_handle(), item)?, index)?;
+        }
+        Ok(())
+    }
+
+    /// What the system's item of this name does.
+    fn system_action(id: &str) -> Option<Sel> {
+        match id {
+            "undo" => Some(sel!(undo:)),
+            "redo" => Some(sel!(redo:)),
+            _ => None,
+        }
+    }
+
+    /// Has the system undo or redo, as its own items do. It asks whatever has the focus.
+    pub(super) fn pass_on(id: &str) {
+        let (Some(main_thread), Some(action)) = (MainThreadMarker::new(), system_action(id)) else {
+            return;
+        };
+        // SAFETY: Both selectors exist, and take the sender as their only argument, which may be
+        // missing.
+        unsafe {
+            NSApplication::sharedApplication(main_thread).sendAction_to_from(action, None, None)
+        };
+    }
+
+    /// Gives Undo and Redo the icons of the system's own items, which macOS chooses by what an item
+    /// does. Before macOS 26 there are none.
+    pub(crate) fn add_icons() {
+        let Some(main_thread) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(edit) = menu(main_thread, EDIT_TITLE) else {
+            return;
+        };
+        for item in &HISTORY {
+            // SAFETY: Both selectors exist. The item is never shown, so it cannot be chosen.
+            let system_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(main_thread),
+                    &NSString::from_str(item.name),
+                    system_action(item.id),
+                    &NSString::new(),
+                )
+            };
+            if let Some(menu_item) = edit.itemWithTitle(&NSString::from_str(item.name)) {
+                menu_item.setImage(system_item.image().as_deref());
+            }
+        }
+    }
+
+    /// A menu of the menu bar.
+    fn menu(main_thread: MainThreadMarker, title: &str) -> Option<Retained<NSMenu>> {
+        NSApplication::sharedApplication(main_thread)
+            .mainMenu()?
+            .itemWithTitle(&NSString::from_str(title))?
+            .submenu()
     }
 
     /// Changes the items through AppKit, because Tauri has neither the dash nor tooltips.
@@ -259,35 +368,38 @@ pub(crate) mod macos {
         let Some(main_thread) = MainThreadMarker::new() else {
             return;
         };
-        let Some(menu) = NSApplication::sharedApplication(main_thread)
-            .mainMenu()
-            .and_then(|menu_bar| menu_bar.itemWithTitle(&NSString::from_str(TITLE)))
-            .and_then(|item| item.submenu())
-        else {
+        if let Some(format) = menu(main_thread, TITLE) {
+            formatting_items().for_each(|item| show_item(&format, item, state.get(item.id)));
+        }
+        if let Some(edit) = menu(main_thread, EDIT_TITLE) {
+            HISTORY
+                .iter()
+                .for_each(|item| show_item(&edit, item, state.get(item.id)));
+        }
+    }
+
+    fn show_item(menu: &NSMenu, item: &FormattingItem, look: Option<&FormatMenuItem>) {
+        let Some(menu_item) = menu.itemWithTitle(&NSString::from_str(item.name)) else {
             return;
         };
-        for item in formatting_items() {
-            let Some(menu_item) = menu.itemWithTitle(&NSString::from_str(item.name)) else {
-                continue;
-            };
-            let look = state.get(item.id).cloned().unwrap_or_default();
-            menu_item.setEnabled(look.enabled);
-            menu_item.setState(match look.state {
-                FormattingState::Active => NSControlStateValueOn,
-                FormattingState::Inactive => NSControlStateValueOff,
-                FormattingState::Mixed => NSControlStateValueMixed,
-            });
-            let tooltip = look.tooltip.as_deref().map(NSString::from_str);
-            menu_item.setToolTip(tooltip.as_deref());
-            // VoiceOver gets nothing from the tooltip of a menu item.
-            menu_item.setAccessibilityHelp(tooltip.as_deref());
-        }
+        let look = look.cloned().unwrap_or_default();
+        menu_item.setEnabled(look.enabled);
+        menu_item.setState(match look.state {
+            FormattingState::Active => NSControlStateValueOn,
+            FormattingState::Inactive => NSControlStateValueOff,
+            FormattingState::Mixed => NSControlStateValueMixed,
+        });
+        let tooltip = look.tooltip.as_deref().map(NSString::from_str);
+        menu_item.setToolTip(tooltip.as_deref());
+        // VoiceOver gets nothing from the tooltip of a menu item.
+        menu_item.setAccessibilityHelp(tooltip.as_deref());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn bold(state: FormattingState) -> FormatMenuState {
         let look = FormatMenuItem {
@@ -304,13 +416,9 @@ mod tests {
         let mut pages = Pages::default();
         pages.set_menu("main", one.clone());
         pages.set_menu("workspace-1", two.clone());
-        // No window is in front yet, so everything is dimmed.
-        assert_eq!(pages.menu(), FormatMenuState::default());
-
         pages.focus("main", true);
         assert_eq!(pages.menu(), one);
         pages.focus("main", false);
-        assert_eq!(pages.menu(), FormatMenuState::default());
         pages.focus("workspace-1", true);
         assert_eq!(pages.menu(), two);
 
@@ -323,6 +431,22 @@ mod tests {
         pages.focus("main", true);
         pages.focus("workspace-1", false);
         assert_eq!(pages.menu(), two);
+    }
+
+    #[test]
+    fn leaves_undo_and_redo_to_the_system_without_a_window_in_front() {
+        let mut pages = Pages::default();
+        pages.set_menu("main", bold(FormattingState::Active));
+        let system = pages.menu();
+        let enabled = system.iter().filter(|(_, look)| look.enabled);
+        let enabled: HashSet<_> = enabled.map(|(id, _)| id.as_str()).collect();
+        assert_eq!(enabled, HashSet::from(["undo", "redo"]));
+
+        // A system dialog takes the focus from the window, and gives it back.
+        pages.focus("main", true);
+        assert_eq!(pages.menu(), bold(FormattingState::Active));
+        pages.focus("main", false);
+        assert_eq!(pages.menu(), system);
     }
 
     #[test]
@@ -360,6 +484,11 @@ mod tests {
             })
             .collect();
         assert_eq!(menu, page);
+
+        let contracts = include_str!("../../src/domain/contracts.ts");
+        let [undo, redo] = HISTORY.map(|item| item.id);
+        let ids = format!("export type HistoryId = '{undo}' | '{redo}'\n");
+        assert!(contracts.contains(&ids));
     }
 
     #[test]

@@ -4,8 +4,9 @@ import { InMemoryFormatMenu } from '../src/adapters/in-memory/format-menu'
 import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
 import { MilkdownEditorAdapter } from '../src/adapters/milkdown/milkdown-adapter'
 import { connectFormatMenu } from '../src/application/format-menu'
+import { formattingItems } from '../src/domain/formatting'
 
-import type { FormattingId } from '../src/domain/contracts'
+import type { FieldHistory, FormatMenuItemId, FormattingId } from '../src/domain/contracts'
 
 // With the focus the editor scrolls to the selection and draws the caret. jsdom has no layout.
 Object.assign(Range.prototype, {
@@ -17,6 +18,11 @@ HTMLCanvasElement.prototype.getContext = () => null
 describe('connectFormatMenu', () => {
   const root = document.createElement('div')
   const field = document.createElement('input')
+  const fieldHistory = {
+    can: vi.fn<FieldHistory['can']>(),
+    run: vi.fn<FieldHistory['run']>(),
+    onChange: () => () => undefined,
+  }
   let readOnly = false
   let editor: MilkdownEditorAdapter
   let menu: InMemoryFormatMenu
@@ -26,10 +32,18 @@ describe('connectFormatMenu', () => {
   beforeEach(async () => {
     document.body.append(root, field)
     readOnly = false
+    fieldHistory.can.mockReset().mockReturnValue(false)
+    fieldHistory.run.mockReset()
     editor = new MilkdownEditorAdapter()
     menu = new InMemoryFormatMenu()
     scheduler = new InMemoryScheduler()
-    connection = connectFormatMenu({ editor, menu, scheduler, readOnly: () => readOnly })
+    connection = connectFormatMenu({
+      editor,
+      fieldHistory,
+      menu,
+      scheduler,
+      readOnly: () => readOnly,
+    })
     await editor.mount(root)
   })
   afterEach(async () => {
@@ -55,12 +69,12 @@ describe('connectFormatMenu', () => {
     const saved = editor.serialize()
     return saved.ok ? saved.markdown : saved.reason
   }
-  const item = (id: FormattingId) => menu.shown.at(-1)![id]
+  const item = (id: FormatMenuItemId) => menu.shown.at(-1)![id]
   const enabled = () =>
     Object.entries(menu.shown.at(-1)!)
       .filter(([, { enabled }]) => enabled)
       .map(([id]) => id)
-  const tooltips = () => new Set(Object.values(menu.shown.at(-1)!).map(({ tooltip }) => tooltip))
+  const tooltips = () => new Set(formattingItems.map(({ id }) => item(id).tooltip))
 
   it('shows what is on, and why something does not fit the selection', async () => {
     await open('- one **two**\n', 3, 10)
@@ -137,6 +151,40 @@ describe('connectFormatMenu', () => {
     menu.choose('link')
     expect(requested).toHaveBeenCalledExactlyOnceWith({ href: null })
     expect(markdownNow()).toBe('one two\n')
+  })
+
+  it('undoes and redoes a command, and dims both when there is nothing left', async () => {
+    const available = { enabled: true, state: 'inactive', tooltip: null }
+    const dimmed = { ...available, enabled: false }
+    await open('one two\n', 1)
+    expect([item('undo'), item('redo')]).toEqual([dimmed, dimmed])
+
+    menu.choose('heading-1')
+    await settle()
+    expect([item('undo'), item('redo')]).toEqual([available, dimmed])
+    menu.choose('undo')
+    await settle()
+    expect(markdownNow()).toBe('one two\n')
+    expect([item('undo'), item('redo')]).toEqual([dimmed, available])
+    menu.choose('redo')
+    await settle()
+    expect(markdownNow()).toBe('# one two\n')
+    expect([item('undo'), item('redo')]).toEqual([available, dimmed])
+    expect(fieldHistory.run).not.toHaveBeenCalled()
+  })
+
+  it('leaves undo and redo to another text field that has the focus', async () => {
+    await open('one two\n', 1)
+    menu.choose('heading-1')
+    fieldHistory.can.mockImplementation((id) => id === 'redo')
+    field.focus()
+    await settle()
+    expect(enabled()).toEqual(['redo'])
+
+    menu.choose('undo')
+    menu.choose('redo')
+    expect(fieldHistory.run.mock.calls).toEqual([['undo'], ['redo']])
+    expect(markdownNow()).toBe('# one two\n')
   })
 
   it('ignores a choice that comes after the text lost the focus', async () => {

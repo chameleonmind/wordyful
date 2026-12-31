@@ -209,7 +209,7 @@ export interface WindowAdapter {
   requestClose(handler: () => Promise<CloseDecision>): Unsubscribe
 }
 
-/** How an item of the Format menu looks. */
+/** How an item of the menu looks. */
 export interface FormatMenuItem {
   enabled: boolean
   /** A check mark for `active`, a dash for `mixed`. */
@@ -218,14 +218,35 @@ export interface FormatMenuItem {
   tooltip: string | null
 }
 
-export type FormatMenuState = Record<FormattingId, FormatMenuItem>
+/** Undo and Redo. The system lists them in the Edit menu, so `formattingItems` has neither. */
+export type HistoryId = 'undo' | 'redo'
 
-/** The menu of the system that lists the formatting commands. Only macOS has one. */
+export type FormatMenuItemId = FormattingId | HistoryId
+
+export type FormatMenuState = Record<FormatMenuItemId, FormatMenuItem>
+
+/**
+ * The menu of the system that lists the formatting commands, with Undo and Redo from the Edit menu.
+ * Only macOS has one.
+ */
 export interface FormatMenu {
   /** Has the menu look like this whenever this window is in front. Until then it is dimmed. */
   show(state: FormatMenuState): Promise<void>
   /** Runs `handler` when the writer chooses an item while this window is in front. */
-  onChoose(handler: (id: FormattingId) => void): Unsubscribe
+  onChoose(handler: (id: FormatMenuItemId) => void): Unsubscribe
+}
+
+/**
+ * Undo and redo in the text fields of the page, such as the one for a link. They keep the history of
+ * the system. The document is not one of them: `EditorPort` has its own history.
+ */
+export interface FieldHistory {
+  /** Whether there is something to undo or redo. Never without the focus in a text field. */
+  can(id: HistoryId): boolean
+  /** Does nothing without the focus in a text field. */
+  run(id: HistoryId): void
+  /** What `can` returns may have changed. As with the editor, ask once a frame at most. */
+  onChange(listener: () => void): Unsubscribe
 }
 
 export interface Scheduler {
