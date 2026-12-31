@@ -56,11 +56,33 @@ function onFocusOut(event: FocusEvent) {
 }
 
 function onEscape(event: KeyboardEvent) {
-  // This one belongs to the input method.
-  if (event.isComposing) return
   event.preventDefault()
   event.stopPropagation()
   emit('cancel')
+}
+
+/**
+ * Goes around the controls. Left to WebKit, `Tab` would skip the buttons or move the focus out of
+ * the popover, depending on the keyboard settings of the Mac.
+ */
+function onTab(event: KeyboardEvent) {
+  event.preventDefault()
+  const controls = [...popover.value!.querySelectorAll<HTMLElement>('input, button')]
+  // -1 when the focus is on the popover itself or on nothing.
+  const current = controls.indexOf(document.activeElement as HTMLElement)
+  const next = controls[current + (event.shiftKey ? -1 : 1)]
+  const target = next ?? controls[event.shiftKey ? controls.length - 1 : 0]
+  // WebKit would leave out the focus ring after `Option+Tab`.
+  target?.focus({ focusVisible: true })
+  if (document.activeElement === input.value) input.value?.select()
+}
+
+// On the document, because the focus may be on nothing while the popover is open.
+function onKeyDown(event: KeyboardEvent) {
+  // These belong to the input method.
+  if (event.isComposing) return
+  if (event.key === 'Escape') onEscape(event)
+  else if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey) onTab(event)
 }
 
 // The message changes the height.
@@ -71,12 +93,14 @@ onMounted(() => {
   input.value?.focus()
   input.value?.select()
   document.addEventListener('pointerdown', onPointerDown, true)
+  document.addEventListener('keydown', onKeyDown)
   document.addEventListener('scroll', placeInNextFrame, true)
   window.addEventListener('resize', placeInNextFrame)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onPointerDown, true)
+  document.removeEventListener('keydown', onKeyDown)
   document.removeEventListener('scroll', placeInNextFrame, true)
   window.removeEventListener('resize', placeInNextFrame)
 })
@@ -91,7 +115,6 @@ onBeforeUnmount(() => {
     aria-label="Link"
     tabindex="-1"
     :style="style"
-    @keydown.esc="onEscape"
     @focusout="onFocusOut"
   >
     <form @submit.prevent="emit('apply', href)">
