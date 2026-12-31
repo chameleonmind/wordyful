@@ -218,7 +218,8 @@ pub(crate) mod macos {
     use super::{formatting_items, FormatMenuState, FormattingState, GROUPS};
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
-        NSApplication, NSControlStateValueMixed, NSControlStateValueOff, NSControlStateValueOn,
+        NSAccessibility, NSApplication, NSControlStateValueMixed, NSControlStateValueOff,
+        NSControlStateValueOn,
     };
     use objc2_foundation::NSString;
     use tauri::{
@@ -278,6 +279,8 @@ pub(crate) mod macos {
             });
             let tooltip = look.tooltip.as_deref().map(NSString::from_str);
             menu_item.setToolTip(tooltip.as_deref());
+            // VoiceOver gets nothing from the tooltip of a menu item.
+            menu_item.setAccessibilityHelp(tooltip.as_deref());
         }
     }
 }

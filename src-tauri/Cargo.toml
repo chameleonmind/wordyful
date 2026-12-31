@@ -44,6 +44,7 @@ dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "NSAccessibilityProtocols",
     "NSAnimation",
     "NSAnimationContext",
     "NSApplication",
