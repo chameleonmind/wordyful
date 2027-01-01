@@ -34,6 +34,10 @@ _Avoid_: Note, page
 The document most recently open in a workspace, read-only ones included. Each workspace has its own.
 _Avoid_: Last edited document
 
+**Recent documents**:
+The ten documents most recently open in a workspace, read-only ones included, with the last used document first.
+_Avoid_: Recent files, history
+
 **Automatic name**:
 A name Wordyful gave a document. A new document starts with a temporary name, which the opening words of its text replace once. After that Wordyful does not change the name again.
 _Avoid_: Generated name, default name
@@ -99,8 +103,16 @@ _Avoid_: Toolbar, formatting strip, bubble menu
 What a window without a workspace shows: a way to open one, and the recent workspaces.
 _Avoid_: Workspace picker, start screen, home
 
+**Documents screen**:
+What a window shows in place of the text when the writer wants to find, open or organize documents: the folders and documents of the workspace, one folder at a time, as a grid of cards or a list.
+_Avoid_: Document picker, documents page, file browser, library
+
+**Sidebar**:
+The drawer at the left of a window with the recent documents and the actions for the whole workspace. Folders and file operations are on the documents screen.
+_Avoid_: Navigator, file browser, file drawer
+
 **Title bar**:
-The strip at the top of a window that holds the window's own buttons, the file and settings buttons, the document name and the save status.
+The strip at the top of a window that holds the window's own buttons, those for the sidebar, the documents screen and the workspace settings, the document name and the save status.
 _Avoid_: Strip, top bar, toolbar, header
 
 **Zoomed**:
