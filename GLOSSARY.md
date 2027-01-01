@@ -115,6 +115,10 @@ _Avoid_: Navigator, file browser, file drawer
 The strip at the top of a window that holds the window's own buttons, those for the sidebar, the documents screen and the workspace settings, the document name and the save status.
 _Avoid_: Strip, top bar, toolbar, header
 
+**Stats bar**:
+The strip at the bottom of a window that shows one number about the text of the open document, or about the selected part of it: words, characters, characters without spaces, or sentences. It is only there while the pointer is over it, the keyboard focus is in it, or its dropdown is open.
+_Avoid_: Strip, status bar, footer, bottom bar, word counter
+
 **Zoomed**:
 The state of a window enlarged to fill the screen beside the menu bar and the Dock, for example by double-clicking the title bar.
 _Avoid_: Maximized
