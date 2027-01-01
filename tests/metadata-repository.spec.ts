@@ -43,6 +43,30 @@ describe('setWorkspaceState', () => {
   })
 })
 
+describe('recent documents', () => {
+  it('asks Rust for those of the workspace', async () => {
+    const calls: unknown[] = []
+    mockIPC((command, args) => {
+      calls.push([command, args])
+      return ['B.md', 'Part/A.md']
+    })
+    await expect(new TauriMetadataRepository().listRecentDocuments('workspace')).resolves.toEqual([
+      'B.md',
+      'Part/A.md',
+    ])
+    expect(calls).toEqual([['list_recent_documents', { workspaceId: 'workspace' }]])
+  })
+
+  it('keeps both of two uses recorded together in memory', async () => {
+    const repository = new InMemoryMetadataRepository()
+    await Promise.all([
+      repository.setWorkspaceState('workspace', { lastDocumentPath: 'A.md' }),
+      repository.setWorkspaceState('workspace', { lastDocumentPath: 'B.md' }),
+    ])
+    await expect(repository.listRecentDocuments('workspace')).resolves.toEqual(['B.md', 'A.md'])
+  })
+})
+
 describe('recovery drafts over IPC', () => {
   const described = { path: 'Növel.md', baseHash: 'base', createdAt: 'then', updatedAt: 'now' }
   const markdownBytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x00, 0xff])

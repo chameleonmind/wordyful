@@ -552,6 +552,194 @@ describe('WorkspaceController with a last used document', () => {
   })
 })
 
+describe('WorkspaceController recent documents', () => {
+  const recentPaths = (controller: WorkspaceController) =>
+    controller.current.recentDocuments.map(({ path }) => path)
+
+  it('lists the documents that were open, the last used one first', async () => {
+    const { controller } = await openWorkspace()
+    expect(recentPaths(controller)).toEqual(['Draft.md'])
+    await controller.openDocument('Other.md')
+    expect(recentPaths(controller)).toEqual(['Other.md', 'Draft.md'])
+    await controller.openDocument('Draft.md')
+    expect(recentPaths(controller)).toEqual(['Draft.md', 'Other.md'])
+    controller.dispose()
+  })
+
+  it('counts a read-only document', async () => {
+    const { controller } = launch({
+      documents: { 'Draft.md': '# Draft\n', 'Cover.md': '![](cover.png)\n' },
+      lastDocumentPath: 'Draft.md',
+    })
+    await controller.start()
+    await controller.openDocument('Cover.md')
+    expect(controller.current.screen).toBe('document-read-only')
+    expect(recentPaths(controller)).toEqual(['Cover.md', 'Draft.md'])
+    controller.dispose()
+  })
+
+  it('lists ten, and fills up with older ones when some are gone', async () => {
+    const names = Array.from({ length: 13 }, (_, index) => `${index + 1}.md`)
+    const { controller, filesystem } = launch({
+      documents: Object.fromEntries(names.map((name) => [name, '# Text\n'])),
+      lastDocumentPath: null,
+    })
+    await controller.start()
+    for (const name of names) await controller.openDocument(name)
+    expect(recentPaths(controller)).toEqual(names.slice(3).reverse())
+
+    // In Finder, which the workspace watch reports.
+    await filesystem.trashEntry(filesystem.descriptor.id, '12.md')
+    await filesystem.trashEntry(filesystem.descriptor.id, '11.md')
+    await settle()
+    expect(recentPaths(controller)).toEqual(
+      ['13', '10', '9', '8', '7', '6', '5', '4', '3', '2'].map((name) => `${name}.md`),
+    )
+    controller.dispose()
+  })
+
+  it.each([
+    ['renamed', 'renameEntry', 'Part/Draft.md', 'Part/Final.md', 'Part/Final.md'],
+    ['moved', 'moveEntry', 'Part/Draft.md', 'Draft.md', 'Draft.md'],
+    ['in a renamed folder', 'renameEntry', 'Part', 'Book', 'Book/Draft.md'],
+  ] as const)('keeps the place of one that was %s', async (_, relocate, from, to, path) => {
+    const { controller } = launch()
+    await controller.start()
+    await controller.openDocument('Another.md')
+    expect(recentPaths(controller)).toEqual(['Another.md', 'Part/Draft.md'])
+
+    expect(await controller[relocate](from, to)).toBe(true)
+    expect(recentPaths(controller)).toEqual(['Another.md', path])
+    controller.dispose()
+  })
+
+  it.each([
+    ['trashed', 'Part/Draft.md'],
+    ['in a trashed folder', 'Part'],
+  ])('forgets one that was %s', async (_, trashed) => {
+    const { controller, filesystem } = launch()
+    await controller.start()
+    await controller.openDocument('Another.md')
+    expect(await controller.trashEntry(trashed)).toBe(true)
+    expect(recentPaths(controller)).toEqual(['Another.md'])
+
+    // Another document that gets the same path was not open yet.
+    if (trashed === 'Part') await filesystem.createDirectory(filesystem.descriptor.id, 'Part')
+    await filesystem.createDocument(filesystem.descriptor.id, 'Part/Draft.md')
+    await settle()
+    expect(paths(controller)).toContain('Part/Draft.md')
+    expect(recentPaths(controller)).toEqual(['Another.md'])
+    controller.dispose()
+  })
+
+  it('has those of the last time before a document opens', async () => {
+    const app = launch({ lastDocumentPath: null })
+    await app.controller.start()
+    await app.controller.openDocument('Another.md')
+    app.controller.dispose()
+    // The last used document is gone, so none opens.
+    await app.metadata.setWorkspaceState(app.filesystem.descriptor.id, {
+      lastDocumentPath: 'Gone.md',
+    })
+
+    const { controller } = launchOn(app)
+    await controller.start()
+    expect(controller.current.screen).toBe('workspace-empty')
+    expect(recentPaths(controller)).toEqual(['Another.md'])
+    controller.dispose()
+  })
+
+  it('has those another window used once it reads them again', async () => {
+    const app = launch()
+    await app.controller.start()
+    const { controller: other } = launchOn(app)
+    await other.start()
+    await other.openDocument('Another.md')
+
+    await app.controller.refreshRecentDocuments()
+    expect(recentPaths(app.controller)).toEqual(['Another.md', 'Part/Draft.md'])
+    other.dispose()
+    app.controller.dispose()
+  })
+
+  it('has the open document, even if another window used ten others since', async () => {
+    const others = Array.from({ length: 10 }, (_, index) => `${index + 1}.md`)
+    const app = launch({
+      documents: Object.fromEntries(['Draft.md', ...others].map((name) => [name, '# Text\n'])),
+      lastDocumentPath: 'Draft.md',
+    })
+    await app.controller.start()
+    const { controller: other } = launchOn(app)
+    await other.start()
+    for (const name of others) await other.openDocument(name)
+
+    await app.controller.refreshRecentDocuments()
+    expect(recentPaths(app.controller)).toEqual([...others.slice(1).reverse(), 'Draft.md'])
+    other.dispose()
+    app.controller.dispose()
+  })
+
+  it.each([
+    ['an editable', '# Draft\n', '# Changed\n'],
+    ['a read-only', '![](cover.png)\n', '![](other.png)\n'],
+  ])('does not count it as a use when %s document reloads', async (_, before, after) => {
+    const app = launch({ documents: { 'Another.md': '# Another\n', 'Part/Draft.md': before } })
+    await app.controller.start()
+    const { controller: other } = launchOn(app)
+    await other.start()
+    await other.openDocument('Another.md')
+
+    await app.filesystem.replaceExternally('Part/Draft.md', encoder.encode(after))
+    await vi.waitFor(() => expect(app.controller.current.externalReloaded).toBe(true))
+    await app.controller.refreshRecentDocuments()
+    expect(recentPaths(app.controller)).toEqual(['Another.md', 'Part/Draft.md'])
+    other.dispose()
+    app.controller.dispose()
+  })
+
+  it('keeps the newer list when an older read finishes last', async () => {
+    const { controller, metadata } = launch()
+    await controller.start()
+    let finishOlder = (_paths: string[]) => {}
+    vi.spyOn(metadata, 'listRecentDocuments').mockImplementationOnce(
+      () => new Promise((resolve) => (finishOlder = resolve)),
+    )
+    const older = controller.refreshRecentDocuments()
+    await controller.openDocument('Another.md')
+    finishOlder(['Part/Draft.md'])
+    await older
+    expect(recentPaths(controller)).toEqual(['Another.md', 'Part/Draft.md'])
+    controller.dispose()
+  })
+
+  it('opens documents when the list cannot be read', async () => {
+    const { controller, metadata } = launch()
+    vi.spyOn(metadata, 'listRecentDocuments').mockRejectedValue(new Error('database is locked'))
+    await controller.start()
+    expect(await controller.openDocument('Another.md')).toBe(true)
+    expect(await controller.renameEntry('Another.md', 'Other.md')).toBe(true)
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Other.md',
+      metadataDegraded: true,
+      error: undefined,
+    })
+    // It takes no database to know which one is open.
+    expect(recentPaths(controller)).toEqual(['Other.md'])
+    controller.dispose()
+  })
+
+  it('adds only the open document when a use cannot be stored', async () => {
+    const { controller, metadata } = launch()
+    await controller.start()
+    vi.spyOn(metadata, 'setWorkspaceState').mockRejectedValue(new Error('database is locked'))
+    expect(await controller.openDocument('Another.md')).toBe(true)
+    expect(recentPaths(controller)).toEqual(['Part/Draft.md', 'Another.md'])
+    expect(controller.current.metadataDegraded).toBe(true)
+    controller.dispose()
+  })
+})
+
 describe('WorkspaceController restoring the scroll position', () => {
   it('scrolls on the frame after the document loads', async () => {
     const metadata = new InMemoryMetadataRepository()

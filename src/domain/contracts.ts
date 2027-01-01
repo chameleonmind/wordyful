@@ -169,7 +169,13 @@ export interface RecentWorkspace {
 export interface MetadataRepository {
   migrate(workspaceId: WorkspaceId): Promise<void>
   getWorkspaceState(workspaceId: WorkspaceId): Promise<WorkspaceState>
+  /** A `lastDocumentPath` also becomes the first of the recent documents. */
   setWorkspaceState(workspaceId: WorkspaceId, patch: Partial<WorkspaceState>): Promise<void>
+  /**
+   * The documents that were open, the last used one first. Some may be gone by now, so there are
+   * more than a list needs.
+   */
+  listRecentDocuments(workspaceId: WorkspaceId): Promise<RelativePath[]>
   getDocumentState(workspaceId: WorkspaceId, path: RelativePath): Promise<DocumentMetadata | null>
   upsertDocumentState(workspaceId: WorkspaceId, state: DocumentMetadata): Promise<void>
   /** Also keeps the last used document, if it is the entry or inside it. */

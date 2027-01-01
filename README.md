@@ -25,7 +25,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 
 ## What it does today
 
-- **Workspaces.** Open any folder as a workspace (or pick a recent one) and browse its `.md` files in an overlay navigator. You can create, rename, move, and trash documents and folders. One workspace per window.
+- **Workspaces.** Open any folder as a workspace (or pick a recent one) and browse its `.md` files in a sidebar, which also lists the documents you used last. You can create, rename, move, and trash documents and folders. One workspace per window.
 - **Prose-first editing.** A custom Milkdown/ProseMirror editor with no block handles, slash menus, or visible Markdown punctuation.
 - **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why and offers to open the file in your default editor, so Wordyful never rewrites syntax it does not understand.
 - **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, the window closes, or you quit the app. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten. On macOS, a file keeps its Finder tags, other extended attributes, access control list, creation date and hidden flag.
@@ -58,7 +58,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 | Shortcut  | Action                                         |
 | --------- | ---------------------------------------------- |
 | ⌘S        | Save now (and check the file on disk)          |
-| ⌘⇧O       | Open or close the file navigator (Esc closes)  |
+| ⌘⇧O       | Open or close the sidebar (Esc closes)         |
 | ⌘,        | Open or close workspace settings (Esc closes)  |
 | ⌘B / ⌘I   | Bold / italic                                  |
 | ⌘E        | Inline code                                    |
@@ -178,10 +178,10 @@ Key invariants (full list with requirement IDs in [`docs/04-system-architecture.
 | Data                       | Location                                                                                          |
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
 | Your documents             | The `.md` files in the workspace you opened                                                       |
-| Per-workspace metadata     | `<workspace>/.wordyful/workspace.db`: workspace settings, cursor, scroll, word counts, recovery drafts. Safe to delete. |
+| Per-workspace metadata     | `<workspace>/.wordyful/workspace.db`: workspace settings, recent documents, cursor, scroll, word counts, recovery drafts. Safe to delete. |
 | Recent workspaces          | `app.db` in the app data directory (macOS: `~/Library/Application Support/com.protolith-labs.wordyful/`) |
 
-The navigator lists folders and `.md` files only. Hidden (dot-prefixed) entries and symbolic links are skipped. If the workspace database can't be opened, it is renamed to `workspace.db.invalid-<timestamp>` and rebuilt.
+The sidebar lists folders and `.md` files only. Hidden (dot-prefixed) entries and symbolic links are skipped. If the workspace database can't be opened, it is renamed to `workspace.db.invalid-<timestamp>` and rebuilt.
 
 ## Testing
 
