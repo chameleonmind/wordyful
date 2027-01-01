@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import { placeBeside, useFollowText } from './beside-text'
+import { moveFocus } from './move-focus'
+
 import type { LinkRequest, TextCoordinates } from '../domain/contracts'
 
 /** Asks where a link should point, next to its text. Render it with `v-if`. */
@@ -19,31 +22,18 @@ const emit = defineEmits<{
   cancel: []
 }>()
 
-const GAP = 6
-const WINDOW_MARGIN = 8
-
 const popover = ref<HTMLElement>()
 const input = ref<HTMLInputElement>()
 const href = ref(props.request.href ?? '')
 const style = ref({ top: '0px', left: '0px' })
 
-/** Puts the popover below the text, or above it where there is no room below. */
 function place() {
-  if (!popover.value) return
-  const { left, top, bottom } = props.getCoordinates() ?? { left: 0, top: 0, bottom: 0 }
-  const { offsetWidth: width, offsetHeight: height } = popover.value
-  const lowestTop = window.innerHeight - height - WINDOW_MARGIN
-  const below = bottom + GAP
-  const within = (value: number, max: number) =>
-    `${Math.round(Math.max(WINDOW_MARGIN, Math.min(value, max)))}px`
-  style.value = {
-    top: within(below <= lowestTop ? below : top - height - GAP, lowestTop),
-    left: within(left, window.innerWidth - width - WINDOW_MARGIN),
-  }
+  const text = props.getCoordinates()
+  if (!popover.value || !text) return
+  const { top, left } = placeBeside({ first: text, last: text, stoppedIn: 'last' }, popover.value)
+  style.value = { top: `${top}px`, left: `${left}px` }
 }
-
-// Typewriter mode moves the text once more, in the first frame after the window was resized.
-const placeInNextFrame = () => void requestAnimationFrame(place)
+useFollowText(place)
 
 function onPointerDown(event: PointerEvent) {
   if (!popover.value?.contains(event.target as Node)) emit('cancel')
@@ -68,12 +58,7 @@ function onEscape(event: KeyboardEvent) {
 function onTab(event: KeyboardEvent) {
   event.preventDefault()
   const controls = [...popover.value!.querySelectorAll<HTMLElement>('input, button')]
-  // -1 when the focus is on the popover itself or on nothing.
-  const current = controls.indexOf(document.activeElement as HTMLElement)
-  const next = controls[current + (event.shiftKey ? -1 : 1)]
-  const target = next ?? controls[event.shiftKey ? controls.length - 1 : 0]
-  // WebKit would leave out the focus ring after `Option+Tab`.
-  target?.focus({ focusVisible: true })
+  moveFocus(controls, event.shiftKey ? -1 : 1)
   if (document.activeElement === input.value) input.value?.select()
 }
 
@@ -89,20 +74,15 @@ function onKeyDown(event: KeyboardEvent) {
 watch(() => props.error, place, { flush: 'post' })
 
 onMounted(() => {
-  place()
   input.value?.focus()
   input.value?.select()
   document.addEventListener('pointerdown', onPointerDown, true)
   document.addEventListener('keydown', onKeyDown)
-  document.addEventListener('scroll', placeInNextFrame, true)
-  window.addEventListener('resize', placeInNextFrame)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onPointerDown, true)
   document.removeEventListener('keydown', onKeyDown)
-  document.removeEventListener('scroll', placeInNextFrame, true)
-  window.removeEventListener('resize', placeInNextFrame)
 })
 </script>
 

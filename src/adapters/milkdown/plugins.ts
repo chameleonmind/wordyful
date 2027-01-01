@@ -1,6 +1,5 @@
 import DOMPurify from 'dompurify'
 
-import { editorViewCtx } from '@milkdown/kit/core'
 import { textblockTypeInputRule } from '@milkdown/kit/prose/inputrules'
 import { DOMParser as ProseDOMParser, Fragment, Slice } from '@milkdown/kit/prose/model'
 import { Plugin, PluginKey, Selection, TextSelection } from '@milkdown/kit/prose/state'
@@ -60,14 +59,9 @@ import {
 } from '@milkdown/kit/preset/commonmark'
 import { $inputRule, $nodeSchema, $prose, $useKeymap } from '@milkdown/kit/utils'
 
-import { runBlockCommand } from './blocks'
-import { runMarkCommand } from './marks'
-
-import type { MilkdownPlugin } from '@milkdown/kit/ctx'
-import type { Ctx } from '@milkdown/kit/ctx'
-import type { Node as ProseNode, Schema } from '@milkdown/kit/prose/model'
 import type { EditorView } from '@milkdown/kit/prose/view'
-import type { BlockCommand, MarkCommand } from '../../domain/contracts'
+import type { MilkdownPlugin } from '@milkdown/kit/ctx'
+import type { Node as ProseNode, Schema } from '@milkdown/kit/prose/model'
 import type { DrawnCaret } from './caret'
 import type { TypewriterController } from './typewriter'
 
@@ -354,31 +348,34 @@ export function createSafePastePlugin() {
   )
 }
 
+function refuseUnfocused(view: EditorView, event: Event): boolean {
+  if (view.hasFocus()) return false
+  event.preventDefault()
+  return true
+}
+
 /**
- * Refuses the browser's own undo and redo while something else has the focus. WebKit has one history
- * for the whole page, so it also sends them here from a text field or a button. The history plugin
- * would answer by changing the document, so this one has to come before it.
+ * Refuses what the browser itself would change while something else has the focus. WebKit edits where
+ * the selection is, so Backspace on a button deletes text here. It also has one history for the
+ * whole page, so it sends undo and redo here from a text field or a button. The history plugin would
+ * answer by changing the document, so this one has to come before it.
  */
-export const historyGuard = $prose(
+export const unfocusedGuard = $prose(
   () =>
     new Plugin({
-      key: new PluginKey('wordyful-history-guard'),
+      key: new PluginKey('wordyful-unfocused-guard'),
       props: {
         handleDOMEvents: {
-          beforeinput: (view, event) => {
-            const { inputType } = event as InputEvent
-            if (!inputType.startsWith('history') || view.hasFocus()) return false
-            event.preventDefault()
-            return true
-          },
+          beforeinput: refuseUnfocused,
+          cut: refuseUnfocused,
+          paste: refuseUnfocused,
         },
       },
     }),
 )
 
 export function createObserverPlugin(callbacks: {
-  onDocumentChange: (view: EditorView) => void
-  onSelectionChange: (view: EditorView) => void
+  onDocumentChange: () => void
   /** The result of a command, or whether there can be one, may be another now. */
   onCommandStateChange: () => void
 }) {
@@ -403,8 +400,7 @@ export function createObserverPlugin(callbacks: {
           update(view, previousState) {
             const documentChanged = !view.state.doc.eq(previousState.doc)
             const selectionChanged = !view.state.selection.eq(previousState.selection)
-            if (documentChanged) callbacks.onDocumentChange(view)
-            if (documentChanged || selectionChanged) callbacks.onSelectionChange(view)
+            if (documentChanged) callbacks.onDocumentChange()
             // Without selected text, turning bold on or off only changes the stored marks.
             const marksChanged = view.state.storedMarks !== previousState.storedMarks
             if (documentChanged || selectionChanged || marksChanged)
@@ -554,63 +550,5 @@ export const editingKeymap = $useKeymap('wordyfulEditing', {
       dispatch?.(transaction.scrollIntoView())
       return true
     },
-  },
-})
-
-function editableView(ctx: Ctx): EditorView | undefined {
-  const view = ctx.get(editorViewCtx)
-  return view.composing || !view.editable ? undefined : view
-}
-
-function callMarkCommand(ctx: Ctx, type: MarkCommand['type']) {
-  return () => {
-    const view = editableView(ctx)
-    return view !== undefined && runMarkCommand(view, { type })
-  }
-}
-
-function callBlockCommand(ctx: Ctx, command: BlockCommand) {
-  return () => {
-    const view = editableView(ctx)
-    return view !== undefined && runBlockCommand(view, command)
-  }
-}
-
-export const formattingKeymap = $useKeymap('wordyfulFormatting', {
-  Bold: {
-    shortcuts: 'Mod-b',
-    command: (ctx) => callMarkCommand(ctx, 'toggle-strong'),
-  },
-  Italic: {
-    shortcuts: 'Mod-i',
-    command: (ctx) => callMarkCommand(ctx, 'toggle-emphasis'),
-  },
-  InlineCode: {
-    shortcuts: 'Mod-e',
-    command: (ctx) => callMarkCommand(ctx, 'toggle-inline-code'),
-  },
-  OrderedList: {
-    shortcuts: 'Mod-Shift-7',
-    command: (ctx) => callBlockCommand(ctx, { type: 'toggle-ordered-list' }),
-  },
-  BulletList: {
-    shortcuts: 'Mod-Shift-8',
-    command: (ctx) => callBlockCommand(ctx, { type: 'toggle-bullet-list' }),
-  },
-  Paragraph: {
-    shortcuts: 'Mod-Alt-0',
-    command: (ctx) => callBlockCommand(ctx, { type: 'set-block', block: 'paragraph' }),
-  },
-  Heading1: {
-    shortcuts: 'Mod-Alt-1',
-    command: (ctx) => callBlockCommand(ctx, { type: 'set-block', block: 'heading', level: 1 }),
-  },
-  Heading2: {
-    shortcuts: 'Mod-Alt-2',
-    command: (ctx) => callBlockCommand(ctx, { type: 'set-block', block: 'heading', level: 2 }),
-  },
-  Heading3: {
-    shortcuts: 'Mod-Alt-3',
-    command: (ctx) => callBlockCommand(ctx, { type: 'set-block', block: 'heading', level: 3 }),
   },
 })

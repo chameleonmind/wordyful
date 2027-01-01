@@ -21,6 +21,8 @@ interface FormatMenuOptions {
   scheduler: Scheduler
   /** Whether the open document cannot be edited. Call `update` when this changes. */
   readOnly: () => boolean
+  /** Hears how the menu looks, for other controls that offer the same. */
+  onShow: (state: FormatMenuState) => void
 }
 
 const isHistoryId = (id: FormatMenuItemId): id is HistoryId => id === 'undo' || id === 'redo'
@@ -35,8 +37,14 @@ export function connectFormatMenu({
   menu,
   scheduler,
   readOnly,
+  onShow,
 }: FormatMenuOptions): {
+  /** Runs an item for the text, as if the writer chose it in the menu. */
+  choose: (id: FormatMenuItemId) => void
+  /** Has the next frame look at everything again. */
   update: () => void
+  /** Does so now. */
+  refresh: () => void
   dispose: () => void
 } {
   let shown = ''
@@ -62,12 +70,21 @@ export function connectFormatMenu({
     return { enabled, state: 'inactive', tooltip: null }
   }
 
-  function show() {
+  function refresh() {
     waiting = false
     if (disposed) return
-    const formatting = formattingItems.map(({ id, command }) => [id, itemFor(command)])
+    const formatting = Object.fromEntries(
+      formattingItems.map(({ id, command }) => [id, itemFor(command)]),
+    ) as Record<FormattingId, FormatMenuItem>
+    const accepts = editor.acceptsCommands()
     const state: FormatMenuState = {
-      ...(Object.fromEntries(formatting) as Record<FormattingId, FormatMenuItem>),
+      ...formatting,
+      // Without text to edit, the reason is the same for everything.
+      'formatting-bar': {
+        enabled: accepts,
+        state: 'inactive',
+        tooltip: accepts ? null : formatting.paragraph.tooltip,
+      },
       undo: historyItemFor('undo'),
       redo: historyItemFor('redo'),
     }
@@ -75,37 +92,46 @@ export function connectFormatMenu({
     const next = JSON.stringify(state)
     if (next === shown) return
     shown = next
+    onShow(state)
     void menu.show(state)
   }
 
   function update() {
     if (waiting) return
     waiting = true
-    scheduler.nextFrame(show)
+    scheduler.nextFrame(refresh)
+  }
+
+  function choose(id: FormatMenuItemId) {
+    // The controls can be a moment behind the text.
+    if (!editor.acceptsCommands()) {
+      if (isHistoryId(id)) fieldHistory.run(id)
+      return
+    }
+    if (isHistoryId(id)) {
+      editor.execute({ type: id })
+      return
+    }
+    if (id === 'formatting-bar') {
+      editor.requestFormattingBar()
+      return
+    }
+    const { command } = formattingItems.find((item) => item.id === id)!
+    if (command.type === 'set-link') editor.requestLink()
+    else editor.execute(command)
   }
 
   const subscriptions = [
     editor.onCommandStateChange(update),
     fieldHistory.onChange(update),
-    menu.onChoose((id) => {
-      // The menu can be a moment behind the text.
-      if (!editor.acceptsCommands()) {
-        if (isHistoryId(id)) fieldHistory.run(id)
-        return
-      }
-      if (isHistoryId(id)) {
-        editor.execute({ type: id })
-        return
-      }
-      const { command } = formattingItems.find((item) => item.id === id)!
-      if (command.type === 'set-link') editor.requestLink()
-      else editor.execute(command)
-    }),
+    menu.onChoose(choose),
   ]
   update()
 
   return {
+    choose,
     update,
+    refresh,
     dispose: () => {
       disposed = true
       subscriptions.forEach((unsubscribe) => unsubscribe())

@@ -36,6 +36,7 @@ describe('connectFormatMenu without a page', () => {
       menu,
       scheduler,
       readOnly: () => false,
+      onShow: () => {},
     })
   })
 

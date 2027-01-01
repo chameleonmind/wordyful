@@ -1,4 +1,5 @@
 import { notApplicable } from './blocks'
+import { asFormatting } from './selecting'
 
 import type { Mark, MarkType, Node as ProseNode } from '@milkdown/kit/prose/model'
 import type { EditorState, Selection } from '@milkdown/kit/prose/state'
@@ -97,6 +98,6 @@ export function runMarkCommand(view: EditorView, command: MarkCommand): boolean 
     if (isCode) tr.removeMark(from, to)
     tr.addMark(from, to, type.create())
   }
-  view.dispatch(tr.scrollIntoView())
+  view.dispatch(asFormatting(tr).scrollIntoView())
   return true
 }

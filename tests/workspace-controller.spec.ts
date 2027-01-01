@@ -10,19 +10,13 @@ import type {
   CloseDecision,
   EditorPort,
   RecentWorkspace,
-  SelectionSnapshot,
+  TextSelection,
   WindowAdapter,
   WorkspaceFilesystem,
 } from '../src/domain/contracts'
 
 const encoder = new TextEncoder()
-const selection: SelectionSnapshot = {
-  anchor: 1,
-  head: 1,
-  collapsed: true,
-  marks: { strong: 'inactive', emphasis: 'inactive', link: 'inactive', inlineCode: 'inactive' },
-  block: { type: 'paragraph' },
-}
+const selection: TextSelection = { anchor: 1, head: 1 }
 
 function stubEditor(): EditorPort {
   return {
@@ -34,14 +28,20 @@ function stubEditor(): EditorPort {
     restoreScrollTop: () => {},
     setTypewriterMode: () => {},
     getSelection: () => selection,
+    getSelectionLines: () => undefined,
     acceptsCommands: () => true,
+    setControlsFocused: () => {},
+    runShortcut: () => false,
     commandState: () => 'inactive',
     unavailableReason: () => undefined,
     execute: () => ({ applied: false }),
     onChange: () => () => {},
     onTyping: () => () => {},
-    onSelectionChange: () => () => {},
+    onPointerSelection: () => () => {},
+    onSelectionDone: () => () => {},
     onCommandStateChange: () => () => {},
+    requestFormattingBar: () => false,
+    onFormattingBarRequest: () => () => {},
     requestLink: () => false,
     onLinkRequest: () => () => {},
     cancelLinkRequest: () => {},

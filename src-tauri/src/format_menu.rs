@@ -36,8 +36,8 @@ const fn item(
 }
 
 /// The items, with a line between the groups. They are the same as `formattingItems` in
-/// `src/domain/formatting.ts`.
-const GROUPS: [&[FormattingItem]; 4] = [
+/// `src/domain/formatting.ts`, followed by `formattingBarItem`.
+const GROUPS: [&[FormattingItem]; 5] = [
     &[
         item("paragraph", "Paragraph", Some("Cmd+Alt+0")),
         item("heading-1", "Heading 1", Some("Cmd+Alt+1")),
@@ -57,6 +57,11 @@ const GROUPS: [&[FormattingItem]; 4] = [
         item("link", "Link…", Some("Cmd+K")),
     ],
     &[item("horizontal-rule", "Horizontal Rule", None)],
+    &[item(
+        "formatting-bar",
+        "Show Formatting Bar",
+        Some("Ctrl+Shift+P"),
+    )],
 ];
 
 /// Take the place of the system's own in the Edit menu.
@@ -65,7 +70,7 @@ const HISTORY: [FormattingItem; 2] = [
     item("redo", "Redo", Some("Cmd+Shift+Z")),
 ];
 
-fn formatting_items() -> impl Iterator<Item = &'static FormattingItem> {
+fn format_items() -> impl Iterator<Item = &'static FormattingItem> {
     GROUPS.into_iter().flatten()
 }
 
@@ -202,7 +207,7 @@ pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
 
 /// Tells the page of the window in front that an item was chosen.
 pub(crate) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
-    let Some(item) = formatting_items()
+    let Some(item) = format_items()
         .chain(&HISTORY)
         .find(|item| event.id() == item.id)
     else {
@@ -243,7 +248,7 @@ fn refresh(app: &AppHandle) {
 #[cfg(target_os = "macos")]
 pub(crate) mod macos {
     use super::{
-        formatting_items, FormatMenuItem, FormatMenuState, FormattingItem, FormattingState, GROUPS,
+        format_items, FormatMenuItem, FormatMenuState, FormattingItem, FormattingState, GROUPS,
         HISTORY,
     };
     use objc2::{rc::Retained, runtime::Sel, sel, MainThreadMarker, MainThreadOnly};
@@ -368,7 +373,7 @@ pub(crate) mod macos {
             return;
         };
         if let Some(format) = menu(main_thread, TITLE) {
-            formatting_items().for_each(|item| show_item(&format, item, state.get(item.id)));
+            format_items().for_each(|item| show_item(&format, item, state.get(item.id)));
         }
         if let Some(edit) = menu(main_thread, EDIT_TITLE) {
             HISTORY
@@ -461,6 +466,15 @@ mod tests {
         assert_eq!(pages.menu(), bold(FormattingState::Mixed));
     }
 
+    /// The page writes `Mod-Shift-p` for `Cmd+Shift+P`.
+    fn as_on_page(shortcut: &str) -> String {
+        let (modifiers, key) = shortcut
+            .rsplit_once('+')
+            .expect("a shortcut has a modifier");
+        let modifiers = modifiers.replace("Cmd", "Mod").replace('+', "-");
+        format!("{modifiers}-{}", key.to_lowercase())
+    }
+
     #[test]
     fn has_the_items_of_the_page() {
         let source = include_str!("../../src/domain/formatting.ts");
@@ -470,15 +484,17 @@ mod tests {
             .skip(1)
             .map(|item| {
                 let (_, name) = item.split_once("name: '").expect("an item has a name");
-                (quoted(item), quoted(name))
+                let shortcut = item.split_once("shortcut: '").map(|(_, keys)| quoted(keys));
+                (quoted(item), quoted(name), shortcut)
             })
             .collect();
-        // In a menu, the dots say that the item asks for something first.
-        let menu: Vec<_> = formatting_items()
+        let menu: Vec<_> = format_items()
             .map(|item| {
                 (
                     item.id.to_owned(),
+                    // In a menu, the dots say that the item asks for something first.
                     item.name.trim_end_matches('…').to_owned(),
+                    item.shortcut.map(as_on_page),
                 )
             })
             .collect();

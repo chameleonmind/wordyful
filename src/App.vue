@@ -15,6 +15,7 @@ import { connectFormatMenu } from './application/format-menu'
 import { createApplicationRuntime } from './application/runtime'
 import { WorkspaceController } from './application/workspace-controller'
 import ConflictDialog from './components/ConflictDialog.vue'
+import FormattingBar from './components/FormattingBar.vue'
 import LinkPopover from './components/LinkPopover.vue'
 import RecoveryDialog from './components/RecoveryDialog.vue'
 import ReloadConfirmDialog from './components/ReloadConfirmDialog.vue'
@@ -23,14 +24,16 @@ import TitleBar from './components/TitleBar.vue'
 import WelcomeState from './components/WelcomeState.vue'
 import WorkspaceNavigator from './components/WorkspaceNavigator.vue'
 import WorkspaceSettings from './components/WorkspaceSettings.vue'
+import { useFormattingBar } from './components/formatting-bar'
 import { useTitleBarFade } from './components/title-bar-fade'
 import { useDragBehindOverlay, useWindowControls } from './components/title-bar-window'
 
 import type { ApplicationState } from './application/workspace-controller'
-import type { LinkRequest } from './domain/contracts'
+import type { FormatMenuState, LinkRequest } from './domain/contracts'
 
 const editorRoot = ref<HTMLElement>()
 const titleBar = ref<InstanceType<typeof TitleBar>>()
+const formattingBar = ref<InstanceType<typeof FormattingBar>>()
 const workspaceNavigator = ref<InstanceType<typeof WorkspaceNavigator>>()
 const navigatorOpen = ref(false)
 const settingsOpen = ref(false)
@@ -38,6 +41,7 @@ const reloadConfirmation = ref(false)
 const defaultEditorError = ref('')
 const linkRequest = shallowRef<LinkRequest | null>(null)
 const linkError = ref('')
+const formatting = shallowRef<FormatMenuState>()
 
 const port = new MilkdownEditorAdapter()
 const runtime = createApplicationRuntime()
@@ -58,6 +62,9 @@ const formatMenu = connectFormatMenu({
   menu: runtime.formatMenu,
   scheduler: runtime.scheduler,
   readOnly: () => state.value.screen === 'document-read-only',
+  onShow: (items) => {
+    formatting.value = items
+  },
 })
 let unsubscribeState = () => {}
 let unsubscribeLinkRequest = () => {}
@@ -95,6 +102,13 @@ const {
     !settingsOpen.value &&
     !modalOpen.value &&
     !state.value.closeBlocked,
+})
+
+const { shown: formattingBarShown, close: closeFormattingBar } = useFormattingBar({
+  editor: port,
+  bar: formattingBar,
+  allowed: () => !navigatorOpen.value && !settingsOpen.value && !modalOpen.value,
+  refresh: formatMenu.refresh,
 })
 
 const hasWindowControls = useWindowControls(runtime.window, {
@@ -370,6 +384,15 @@ onBeforeUnmount(async () => {
     </div>
 
     <Teleport to="body">
+      <FormattingBar
+        v-if="formattingBarShown && formatting"
+        ref="formattingBar"
+        :editor="port"
+        :items="formatting"
+        :get-top="() => titleBar?.bottom() ?? 0"
+        @choose="formatMenu.choose"
+        @close="closeFormattingBar"
+      />
       <LinkPopover
         v-if="linkRequest"
         :request="linkRequest"

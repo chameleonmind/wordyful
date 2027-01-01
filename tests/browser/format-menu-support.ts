@@ -9,11 +9,15 @@ import type { FormatMenuItemId } from '../../src/domain/contracts'
 type TestWindow = Window & { formatMenu: InMemoryFormatMenu }
 
 /** Opens the app so that the tests can see the menu that the system would show. */
-export async function openWithMenu(page: Page, change = (runtime: string) => runtime) {
+export async function openWithMenu(
+  page: Page,
+  change = (runtime: string) => runtime,
+  options?: Parameters<Page['goto']>[1],
+) {
   await serveWith(page, '/src/application/runtime.ts', (source) =>
     change(source).replace(/new InMemoryFormatMenu\(\)/, '(window.formatMenu = $&)'),
   )
-  await page.goto('/')
+  await page.goto('/', options)
 }
 
 export const menu = (page: Page) =>

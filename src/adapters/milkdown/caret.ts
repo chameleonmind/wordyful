@@ -229,6 +229,11 @@ export class DrawnCaret {
     this.drawHeight(element)
   }
 
+  /** Which of its two places at the end of a wrapped line the caret is in: -1 for the end. */
+  sideAt(position: number): -1 | 1 {
+    return this.wrap.atLineEnd && this.wrap.position === position ? -1 : 1
+  }
+
   update(view: EditorView, previousState: EditorState): void {
     if (view !== this.view) return
     const documentChanged = view.state.doc !== previousState.doc
