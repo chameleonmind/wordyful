@@ -40,6 +40,8 @@ export type ApplicationScreen =
   | 'document-conflicted'
   | 'fatal-workspace-error'
 
+const recentDocumentCount = 10
+
 const settingNames = Object.keys(defaultWorkspaceSettings) as (keyof WorkspaceSettings)[]
 
 export interface ApplicationState extends WorkspaceSettings {
@@ -49,6 +51,8 @@ export interface ApplicationState extends WorkspaceSettings {
   /** Items the last scan could not read, by path, for display only. */
   skippedPaths: string[]
   recentWorkspaces: RecentWorkspace[]
+  /** The documents of the tree that were open most recently, the last used one first. */
+  recentDocuments: TreeEntry[]
   activePath?: string
   diagnostics: MarkdownDiagnostic[]
   saveState: SaveState
@@ -107,6 +111,7 @@ export class WorkspaceController {
     entries: [],
     skippedPaths: [],
     recentWorkspaces: [],
+    recentDocuments: [],
     diagnostics: [],
     saveState: 'clean',
     metadataDegraded: false,
@@ -130,6 +135,9 @@ export class WorkspaceController {
    * metadata, so the next refresh starts over instead of only reading the tree.
    */
   private workspaceLoad: 'pending' | 'failed' | 'done' = 'pending'
+  /** As they are stored, so also documents that are gone. */
+  private recentPaths: RelativePath[] = []
+  private recentPathsRequested = 0
   private scanQueued = false
   private scansRequested = 0
   private scanApplied = 0
@@ -377,6 +385,7 @@ export class WorkspaceController {
           this.patch({ activePath: undefined, screen: 'workspace-empty', diagnostics: [] })
         }
       })
+      await this.readRecentPaths(workspace)
       await this.refreshTree()
       return true
     } catch (error) {
@@ -514,6 +523,14 @@ export class WorkspaceController {
     await this.reconcileActiveDocument()
   }
 
+  /** Another window with the same workspace may have used other documents. */
+  async refreshRecentDocuments(): Promise<void> {
+    const workspace = this.state.workspace
+    if (!workspace) return
+    await this.readRecentPaths(workspace)
+    this.patch({ recentDocuments: this.recentDocumentsIn(this.state.entries) })
+  }
+
   dispose(): void {
     this.unsubscribeEditor()
     this.unsubscribeWatch()
@@ -581,6 +598,7 @@ export class WorkspaceController {
       this.patch({
         entries: snapshot.entries,
         skippedPaths: snapshot.skipped,
+        recentDocuments: this.recentDocumentsIn(snapshot.entries),
         screen: this.state.activePath
           ? this.prepared?.mode === 'read-only-unsupported'
             ? 'document-read-only'
@@ -621,7 +639,10 @@ export class WorkspaceController {
     if (snapshot && this.state.entries.some((entry) => entry.path === path)) {
       this.patch({ screen: 'document-loading', activePath: snapshot.path })
       await this.loadSnapshot(snapshot, false)
-    } else this.patch({ screen: 'workspace-empty', openFailure })
+    } else {
+      this.patch({ screen: 'workspace-empty', openFailure })
+      await this.refreshRecentDocuments()
+    }
   }
 
   private async loadDocument(path: string, focus: boolean): Promise<boolean> {
@@ -709,7 +730,7 @@ export class WorkspaceController {
         conflictDialogOpen: false,
       })
       await this.checkRecoveryDraft(snapshot)
-      await this.storeLastUsedDocument(workspace, snapshot.path)
+      if (!reloaded) await this.storeLastUsedDocument(workspace, snapshot.path)
       if (focus) this.editor.focus()
     } else {
       this.coordinator.deactivate()
@@ -726,7 +747,7 @@ export class WorkspaceController {
         error: loadError,
         openFailure: undefined,
       })
-      await this.storeLastUsedDocument(workspace, snapshot.path)
+      if (!reloaded) await this.storeLastUsedDocument(workspace, snapshot.path)
     }
     await this.window.setTitle(
       `${snapshot.path.slice(snapshot.path.lastIndexOf('/') + 1)} — ${workspace.displayName} — Wordyful`,
@@ -743,6 +764,32 @@ export class WorkspaceController {
     } catch {
       this.patch({ metadataDegraded: true })
     }
+    await this.refreshRecentDocuments()
+  }
+
+  /** Without the database, the list stays as it was. */
+  private async readRecentPaths(workspace: WorkspaceDescriptor): Promise<void> {
+    const request = ++this.recentPathsRequested
+    try {
+      const paths = await this.metadata.listRecentDocuments(workspace.id)
+      // Reads can finish out of order, and a later one knows more.
+      if (request === this.recentPathsRequested) this.recentPaths = paths
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
+  }
+
+  private recentDocumentsIn(entries: TreeEntry[]): TreeEntry[] {
+    const documents = new Map(
+      entries.filter(({ kind }) => kind === 'document').map((entry) => [entry.path, entry]),
+    )
+    const recent = this.recentPaths
+      .flatMap((path) => documents.get(path) ?? [])
+      .slice(0, recentDocumentCount)
+    // Another window may have used that many others since, or the use could not be stored.
+    const open = this.snapshot && documents.get(this.snapshot.path)
+    if (open && !recent.includes(open)) recent.splice(recentDocumentCount - 1, 1, open)
+    return recent
   }
 
   private async checkRecoveryDraft(snapshot: FileSnapshot): Promise<void> {
@@ -786,6 +833,8 @@ export class WorkspaceController {
           this.patch({ activePath: path })
         }
       })
+      // Shown once the tree has the new paths too.
+      await this.readRecentPaths(workspace)
       await this.refreshTree()
       return true
     } catch (error) {

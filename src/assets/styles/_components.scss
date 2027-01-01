@@ -401,8 +401,73 @@
   background: var(--surface-hover);
 }
 
-.tree-region {
+// Scrolls on its own, so that the tree below is always in sight. In a low window it makes room for
+// an open form.
+.recent-documents {
   min-height: 0;
+  max-height: 40vh;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  padding: 0.75rem 0.55rem;
+}
+
+.recent-documents h2 {
+  padding: 0.3rem 0.6rem 0.5rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 650;
+}
+
+.recent-documents p {
+  padding: 0 0.6rem;
+  color: var(--muted);
+  font-size: 0.79rem;
+}
+
+.recent-document {
+  display: grid;
+  width: 100%;
+  align-items: center;
+  column-gap: 0.6rem;
+  grid-template-columns: minmax(0, 1fr) auto;
+  border-radius: 6px;
+  padding: 0.42rem 0.6rem;
+  line-height: 1.35;
+  outline-offset: -2px;
+  text-align: left;
+}
+
+.recent-document:hover {
+  background: var(--surface);
+}
+
+.recent-document[aria-current] {
+  background: var(--primary-soft);
+}
+
+.recent-document-name,
+.recent-document-folder {
+  overflow: hidden;
+  grid-column: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-document-name {
+  font-size: 0.79rem;
+}
+
+.recent-document-folder {
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.recent-document .active-indicator {
+  grid-area: 1 / 2 / span 2;
+}
+
+.tree-region {
+  min-height: 6rem;
   flex: 1;
   overflow: auto;
   border-top: 1px solid var(--line);

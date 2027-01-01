@@ -39,6 +39,10 @@ export class TauriMetadataRepository implements MetadataRepository {
     await command('set_workspace_state', { workspaceId, patch })
   }
 
+  async listRecentDocuments(workspaceId: WorkspaceId): Promise<RelativePath[]> {
+    return command('list_recent_documents', { workspaceId })
+  }
+
   async getDocumentState(
     workspaceId: WorkspaceId,
     path: RelativePath,

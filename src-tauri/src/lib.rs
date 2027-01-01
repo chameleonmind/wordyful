@@ -108,6 +108,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             metadata::migrate_metadata,
             metadata::get_workspace_state,
             metadata::set_workspace_state,
+            metadata::list_recent_documents,
             metadata::get_document_state,
             metadata::upsert_document_state,
             metadata::move_document_state,

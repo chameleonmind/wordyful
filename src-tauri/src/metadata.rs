@@ -21,7 +21,8 @@ use tauri::{
 
 /// What a database holds, and how one from an older version catches up.
 struct Schema {
-    /// Creates the tables that do not exist yet, without the columns that `upgrades` add.
+    /// Creates the tables that do not exist yet, without the columns that `upgrades` add, and fills
+    /// new ones from those that were there before. It runs on every open.
     tables: &'static str,
     /// What each version after the first changes, in order. They run on a new database too.
     upgrades: &'static [&'static str],
@@ -50,6 +51,7 @@ const GLOBAL_SCHEMA: Schema = Schema {
     upgrades: &[],
 };
 
+/// As in `GLOBAL_TABLES`, a new table belongs here and not in `upgrades`.
 const WORKSPACE_TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version       INTEGER PRIMARY KEY,
@@ -82,7 +84,21 @@ CREATE TABLE IF NOT EXISTS recovery_drafts (
   created_at     TEXT NOT NULL,
   updated_at     TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS recent_documents (
+  path           TEXT PRIMARY KEY,
+  last_used_at   TEXT NOT NULL
+);
+-- A database from before this table knows when documents were last opened or saved, which is close.
+INSERT INTO recent_documents(path, last_used_at)
+  SELECT path, last_opened_at FROM documents
+  WHERE NOT EXISTS (SELECT 1 FROM recent_documents);
 "#;
+
+/// The tables with a row for each document, which follow it when it is renamed, moved or trashed.
+const PATH_TABLES: [&str; 3] = ["documents", "recovery_drafts", "recent_documents"];
+
+/// More than the sidebar lists, because some may have been deleted outside Wordyful.
+const RECENT_DOCUMENTS_KEPT: i64 = 50;
 
 /// New tables belong here and not in `upgrades`: every open creates the missing ones. A new version
 /// would make older builds refuse the database, and lose the recent workspaces.
@@ -218,6 +234,17 @@ pub async fn set_workspace_state(
 ) -> Result<(), AppError> {
     with_workspace_db(&manager, &workspace_id, move |connection| {
         patch_workspace_state(connection, &patch)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_recent_documents(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+) -> Result<Vec<String>, AppError> {
+    with_workspace_db(&manager, &workspace_id, |connection| {
+        read_recent_documents(connection)
     })
     .await
 }
@@ -372,10 +399,7 @@ pub async fn delete_entry_state(
     path: String,
 ) -> Result<(), AppError> {
     with_workspace_db(&manager, &workspace_id, move |connection| {
-        let transaction = immediate(connection)?;
-        delete_paths(&transaction, "documents", &path)?;
-        delete_paths(&transaction, "recovery_drafts", &path)?;
-        transaction.commit().map_err(database_error)
+        forget_entry_state(connection, &path)
     })
     .await
 }
@@ -828,15 +852,19 @@ fn read_workspace_state(connection: &Connection) -> Result<WorkspaceStateDto, Ap
         .map_err(database_error)
 }
 
-/// Merges `patch` into the stored state in one statement, so that updates close together, from
-/// this window or another, cannot write back a stale copy of the fields they do not change.
+/// Merges `patch` into the stored state. A last used document in it also becomes the first of the
+/// recent ones.
+///
+/// The state changes in one statement, so that updates close together, from this window or another,
+/// cannot write back a stale copy of the fields they do not change.
 ///
 /// A new row always gets a typewriter value here: a table made by version 1 defaults to off.
 fn patch_workspace_state(
-    connection: &Connection,
+    connection: &mut Connection,
     patch: &WorkspaceStatePatchDto,
 ) -> Result<(), AppError> {
-    connection
+    let transaction = immediate(connection)?;
+    transaction
         .execute(
             "INSERT INTO workspace_state(
                singleton, last_document_path, typewriter_enabled, title_bar_fade_enabled,
@@ -855,7 +883,41 @@ fn patch_workspace_state(
                 now(),
             ],
         )
+        .map_err(database_error)?;
+    if let Some(Some(path)) = &patch.last_document_path {
+        record_recent_document(&transaction, path)?;
+    }
+    transaction.commit().map_err(database_error)
+}
+
+fn record_recent_document(transaction: &Transaction<'_>, path: &str) -> Result<(), AppError> {
+    transaction
+        .execute(
+            "INSERT INTO recent_documents(path, last_used_at) VALUES(?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET last_used_at = excluded.last_used_at",
+            [path, &now()],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM recent_documents WHERE path NOT IN (
+               SELECT path FROM recent_documents ORDER BY last_used_at DESC LIMIT ?1
+             )",
+            [RECENT_DOCUMENTS_KEPT],
+        )
         .map(|_| ())
+        .map_err(database_error)
+}
+
+/// The documents that were open, the last used one first. Some may be gone by now.
+fn read_recent_documents(connection: &Connection) -> Result<Vec<String>, AppError> {
+    connection
+        .prepare("SELECT path FROM recent_documents ORDER BY last_used_at DESC LIMIT ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_map([RECENT_DOCUMENTS_KEPT], |row| row.get(0))?
+                .collect()
+        })
         .map_err(database_error)
 }
 
@@ -927,8 +989,9 @@ fn within(column: &str, parameter: &str) -> String {
 /// Follows the entry `from`, and everything inside it, to `to` in all metadata.
 fn move_entry_state(connection: &mut Connection, from: &str, to: &str) -> Result<(), AppError> {
     let transaction = immediate(connection)?;
-    move_paths(&transaction, "documents", from, to)?;
-    move_paths(&transaction, "recovery_drafts", from, to)?;
+    for table in PATH_TABLES {
+        move_paths(&transaction, table, from, to)?;
+    }
     // As in `move_paths`, a last used document at the destination was something else.
     let last = "last_document_path";
     let (source, destination) = (within(last, "?1"), within(last, "?2"));
@@ -942,6 +1005,15 @@ fn move_entry_state(connection: &mut Connection, from: &str, to: &str) -> Result
             [from, to],
         )
         .map_err(database_error)?;
+    transaction.commit().map_err(database_error)
+}
+
+/// Forgets the entry at `path`, and everything inside it, in all metadata.
+fn forget_entry_state(connection: &mut Connection, path: &str) -> Result<(), AppError> {
+    let transaction = immediate(connection)?;
+    for table in PATH_TABLES {
+        delete_paths(&transaction, table, path)?;
+    }
     transaction.commit().map_err(database_error)
 }
 
@@ -1021,6 +1093,7 @@ mod tests {
             "schema_migrations",
             "workspace_state",
             "documents",
+            "recent_documents",
             "recovery_drafts",
         ] {
             let exists: i64 = connection
@@ -1252,27 +1325,50 @@ mod tests {
     #[test]
     fn a_workspace_state_patch_changes_only_the_fields_it_has() {
         let root = tempfile::tempdir().unwrap();
-        let connection = open_workspace(root.path()).unwrap();
-        let apply = |json| patch_workspace_state(&connection, &patch(json)).unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        let apply = |connection: &mut Connection, json| {
+            patch_workspace_state(connection, &patch(json)).unwrap();
+        };
 
         // Without a row, the defaults apply.
         assert_eq!(workspace_state(&connection), (None, true));
         // The first patch creates the row, with defaults for what it leaves out.
-        apply(serde_json::json!({ "lastDocumentPath": "A.md" }));
+        apply(
+            &mut connection,
+            serde_json::json!({ "lastDocumentPath": "A.md" }),
+        );
         assert_eq!(workspace_state(&connection), (Some("A.md".into()), true));
-        apply(serde_json::json!({ "typewriterEnabled": false }));
+        apply(
+            &mut connection,
+            serde_json::json!({ "typewriterEnabled": false }),
+        );
         assert_eq!(workspace_state(&connection), (Some("A.md".into()), false));
-        apply(serde_json::json!({ "lastDocumentPath": "B.md" }));
+        apply(
+            &mut connection,
+            serde_json::json!({ "lastDocumentPath": "B.md" }),
+        );
         assert_eq!(workspace_state(&connection), (Some("B.md".into()), false));
-        apply(serde_json::json!({}));
+        apply(&mut connection, serde_json::json!({}));
         assert_eq!(workspace_state(&connection), (Some("B.md".into()), false));
-        apply(serde_json::json!({ "lastDocumentPath": null }));
+        apply(
+            &mut connection,
+            serde_json::json!({ "lastDocumentPath": null }),
+        );
         assert_eq!(workspace_state(&connection), (None, false));
-        apply(serde_json::json!({ "typewriterEnabled": true }));
+        apply(
+            &mut connection,
+            serde_json::json!({ "typewriterEnabled": true }),
+        );
         assert_eq!(workspace_state(&connection), (None, true));
         assert!(title_bar_fades(&connection));
-        apply(serde_json::json!({ "titleBarFadeEnabled": false }));
-        apply(serde_json::json!({ "typewriterEnabled": true }));
+        apply(
+            &mut connection,
+            serde_json::json!({ "titleBarFadeEnabled": false }),
+        );
+        apply(
+            &mut connection,
+            serde_json::json!({ "typewriterEnabled": true }),
+        );
         assert_eq!(workspace_state(&connection), (None, true));
         assert!(!title_bar_fades(&connection));
     }
@@ -1308,7 +1404,7 @@ mod tests {
             "INSERT INTO workspace_state VALUES(1, 'Draft.md', 0, 'then', 'then');",
         );
 
-        let connection = open_workspace(root.path()).unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
         assert_eq!(
             workspace_state(&connection),
             (Some("Draft.md".into()), true)
@@ -1316,7 +1412,7 @@ mod tests {
 
         // From here on the value is the user's choice.
         let off = patch(serde_json::json!({ "typewriterEnabled": false }));
-        patch_workspace_state(&connection, &off).unwrap();
+        patch_workspace_state(&mut connection, &off).unwrap();
         drop(connection);
         let connection = open_workspace(root.path()).unwrap();
         assert_eq!(
@@ -1329,10 +1425,10 @@ mod tests {
     fn a_version_1_database_without_state_gets_typewriter_mode_on() {
         let root = tempfile::tempdir().unwrap();
         create_version(1, root.path(), "");
-        let connection = open_workspace(root.path()).unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
         // The table keeps the column default of version 1, which is off.
         let opened = patch(serde_json::json!({ "lastDocumentPath": "Draft.md" }));
-        patch_workspace_state(&connection, &opened).unwrap();
+        patch_workspace_state(&mut connection, &opened).unwrap();
         assert_eq!(
             workspace_state(&connection),
             (Some("Draft.md".into()), true)
@@ -1349,7 +1445,7 @@ mod tests {
                 "INSERT INTO workspace_state VALUES(1, 'Draft.md', 0, 'then', 'then');",
             );
 
-            let connection = open_workspace(root.path()).unwrap();
+            let mut connection = open_workspace(root.path()).unwrap();
             assert!(title_bar_fades(&connection), "version {version}");
             // Only the values of version 1 were not chosen by anyone.
             assert_eq!(
@@ -1358,7 +1454,7 @@ mod tests {
             );
 
             let off = patch(serde_json::json!({ "titleBarFadeEnabled": false }));
-            patch_workspace_state(&connection, &off).unwrap();
+            patch_workspace_state(&mut connection, &off).unwrap();
             drop(connection);
             let connection = open_workspace(root.path()).unwrap();
             assert!(!title_bar_fades(&connection), "version {version}");
@@ -1370,9 +1466,9 @@ mod tests {
         for version in [1, 2] {
             let root = tempfile::tempdir().unwrap();
             create_version(version, root.path(), "");
-            let connection = open_workspace(root.path()).unwrap();
+            let mut connection = open_workspace(root.path()).unwrap();
             let opened = patch(serde_json::json!({ "lastDocumentPath": "Draft.md" }));
-            patch_workspace_state(&connection, &opened).unwrap();
+            patch_workspace_state(&mut connection, &opened).unwrap();
             assert!(title_bar_fades(&connection), "version {version}");
         }
     }
@@ -1460,7 +1556,9 @@ mod tests {
             ]
             .map(|patch| {
                 let root = root.path().to_path_buf();
-                std::thread::spawn(move || patch_workspace_state(&open_workspace(&root)?, &patch))
+                std::thread::spawn(move || {
+                    patch_workspace_state(&mut open_workspace(&root)?, &patch)
+                })
             });
             for worker in workers {
                 worker.join().unwrap().unwrap();
@@ -1572,7 +1670,7 @@ mod tests {
         let mut connection = open_workspace(root.path()).unwrap();
         let mut moved = |last: &str, from: &str, to: &str| {
             let stored = patch(serde_json::json!({ "lastDocumentPath": last }));
-            patch_workspace_state(&connection, &stored).unwrap();
+            patch_workspace_state(&mut connection, &stored).unwrap();
             move_entry_state(&mut connection, from, to).unwrap();
             workspace_state(&connection).0
         };
@@ -1587,6 +1685,147 @@ mod tests {
         assert_eq!(moved("Party/A.md", "Part", "Book"), some("Party/A.md"));
         // It was removed outside Wordyful, and another document takes its place.
         assert_eq!(moved("Gone.md", "Draft.md", "Gone.md"), None);
+    }
+
+    fn use_documents(connection: &mut Connection, paths: &[&str]) {
+        for path in paths {
+            let used = patch(serde_json::json!({ "lastDocumentPath": path }));
+            patch_workspace_state(connection, &used).unwrap();
+        }
+    }
+
+    #[test]
+    fn recent_documents_are_listed_by_their_last_use() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        assert!(read_recent_documents(&connection).unwrap().is_empty());
+
+        use_documents(&mut connection, &["A.md", "Part/B.md", "A.md"]);
+        // Neither of these is a use.
+        for other in [
+            serde_json::json!({ "typewriterEnabled": false }),
+            serde_json::json!({ "lastDocumentPath": null }),
+        ] {
+            patch_workspace_state(&mut connection, &patch(other)).unwrap();
+        }
+        assert_eq!(
+            read_recent_documents(&connection).unwrap(),
+            ["A.md", "Part/B.md"]
+        );
+    }
+
+    #[test]
+    fn only_the_latest_recent_documents_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        let paths: Vec<_> = (1..=60).map(|index| format!("{index}.md")).collect();
+        use_documents(
+            &mut connection,
+            &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let recent = read_recent_documents(&connection).unwrap();
+        assert_eq!(recent.len(), 50);
+        assert_eq!(recent[0], "60.md");
+        assert_eq!(recent[49], "11.md");
+    }
+
+    #[test]
+    fn recent_documents_follow_renames_and_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        use_documents(
+            &mut connection,
+            &[
+                "Gone.md",
+                "Party/C.md",
+                "Part/Sub/B.md",
+                "Part/A.md",
+                "D.md",
+            ],
+        );
+
+        move_entry_state(&mut connection, "Part", "Book").unwrap();
+        assert_eq!(
+            read_recent_documents(&connection).unwrap(),
+            [
+                "D.md",
+                "Book/A.md",
+                "Book/Sub/B.md",
+                "Party/C.md",
+                "Gone.md"
+            ]
+        );
+
+        // It was removed outside Wordyful, and another document takes its place.
+        move_entry_state(&mut connection, "Book/A.md", "Gone.md").unwrap();
+        assert_eq!(
+            read_recent_documents(&connection).unwrap(),
+            ["D.md", "Gone.md", "Book/Sub/B.md", "Party/C.md"]
+        );
+    }
+
+    #[test]
+    fn trashing_an_entry_forgets_everything_about_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        let paths = ["Party/C.md", "Part/Sub/B.md", "Part/A.md", "D.md"];
+        use_documents(&mut connection, &paths);
+        insert_documents(&connection, &paths);
+        for path in paths {
+            insert_draft(&connection, path, "draft");
+        }
+
+        forget_entry_state(&mut connection, "Part").unwrap();
+        forget_entry_state(&mut connection, "D.md").unwrap();
+
+        assert_eq!(read_recent_documents(&connection).unwrap(), ["Party/C.md"]);
+        assert_eq!(document_paths(&connection), ["Party/C.md"]);
+        let drafts: Vec<String> = connection
+            .prepare("SELECT path FROM recovery_drafts")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(drafts, ["Party/C.md"]);
+    }
+
+    /// Version 3 databases were made with and without the table.
+    #[test]
+    fn recent_documents_start_with_those_opened_before_they_were_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let connection = open_workspace(root.path()).unwrap();
+        for (path, opened) in [("Old.md", "01"), ("New.md", "03"), ("Middle.md", "02")] {
+            let mut document = document(path);
+            document.last_opened_at = format!("2026-12-{opened}T10:00:00.000Z");
+            upsert_document(&connection, &document).unwrap();
+        }
+        connection
+            .execute_batch("DROP TABLE recent_documents")
+            .unwrap();
+        drop(connection);
+
+        let mut connection = open_workspace(root.path()).unwrap();
+        assert_eq!(
+            read_recent_documents(&connection).unwrap(),
+            ["New.md", "Middle.md", "Old.md"]
+        );
+
+        // From here on only uses count, and not when a document was saved.
+        use_documents(&mut connection, &["Old.md"]);
+        insert_documents(&connection, &["Middle.md"]);
+        drop(connection);
+        let connection = open_workspace(root.path()).unwrap();
+        assert_eq!(
+            read_recent_documents(&connection).unwrap(),
+            ["Old.md", "New.md", "Middle.md"]
+        );
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 3, "older builds can still open the database");
     }
 
     #[test]

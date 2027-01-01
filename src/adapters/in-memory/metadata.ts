@@ -16,6 +16,8 @@ const key = (workspaceId: WorkspaceId, path: RelativePath) => `${workspaceId}\0$
 
 export class InMemoryMetadataRepository implements MetadataRepository {
   private readonly workspace = new Map<WorkspaceId, WorkspaceState>()
+  /** The last used document first. */
+  private readonly recentDocuments = new Map<WorkspaceId, RelativePath[]>()
   private readonly documents = new Map<string, DocumentMetadata>()
   private readonly drafts = new Map<string, RecoveryDraft>()
   private readonly recent: RecentWorkspace[]
@@ -38,6 +40,18 @@ export class InMemoryMetadataRepository implements MetadataRepository {
 
   async setWorkspaceState(workspaceId: WorkspaceId, patch: Partial<WorkspaceState>): Promise<void> {
     this.workspace.set(workspaceId, { ...this.workspaceState(workspaceId), ...patch })
+    const used = patch.lastDocumentPath
+    if (!used) return
+    const others = this.recentPaths(workspaceId).filter((path) => path !== used)
+    this.recentDocuments.set(workspaceId, [used, ...others])
+  }
+
+  async listRecentDocuments(workspaceId: WorkspaceId): Promise<RelativePath[]> {
+    return [...this.recentPaths(workspaceId)]
+  }
+
+  private recentPaths(workspaceId: WorkspaceId): RelativePath[] {
+    return this.recentDocuments.get(workspaceId) ?? []
   }
 
   private workspaceState(workspaceId: WorkspaceId): WorkspaceState {
@@ -64,6 +78,12 @@ export class InMemoryMetadataRepository implements MetadataRepository {
   ): Promise<void> {
     this.moveRecords(this.documents, workspaceId, from, to)
     this.moveRecords(this.drafts, workspaceId, from, to)
+    this.recentDocuments.set(
+      workspaceId,
+      this.recentPaths(workspaceId)
+        .filter((path) => within(path, from) || !within(path, to))
+        .map((path) => (within(path, from) ? `${to}${path.slice(from.length)}` : path)),
+    )
     const { lastDocumentPath: last } = this.workspaceState(workspaceId)
     if (last && within(last, from))
       await this.setWorkspaceState(workspaceId, {
@@ -104,6 +124,10 @@ export class InMemoryMetadataRepository implements MetadataRepository {
         recordKey.startsWith(`${key(workspaceId, path)}/`)
       )
         this.drafts.delete(recordKey)
+    this.recentDocuments.set(
+      workspaceId,
+      this.recentPaths(workspaceId).filter((recent) => !within(recent, path)),
+    )
   }
 
   async getRecoveryDraft(

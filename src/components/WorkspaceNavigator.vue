@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import RecentDocuments from './RecentDocuments.vue'
+
 import type { ApplicationState, WorkspaceController } from '../application/workspace-controller'
 import type { TreeEntry } from '../domain/contracts'
 
@@ -18,7 +20,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  /** A document was opened from the tree; the editor should take focus. */
+  /** A document was opened from the tree or the recent ones; the editor should take focus. */
   'document-opened': []
   /** The navigator closed and focus should return to its trigger. */
   'restore-focus': []
@@ -83,6 +85,10 @@ watch(
   },
   { immediate: true },
 )
+
+watch(open, (isOpen) => {
+  if (isOpen) void props.controller.refreshRecentDocuments()
+})
 
 function joinPath(parent: string | null, name: string): string {
   return parent ? `${parent}/${name}` : name
@@ -396,6 +402,13 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
         New folder
       </button>
     </div>
+
+    <RecentDocuments
+      :documents="state.recentDocuments"
+      :active-path="state.activePath"
+      :workspace-name="state.workspace?.displayName"
+      @choose="chooseEntry"
+    />
 
     <div class="tree-region">
       <div class="tree-heading">
