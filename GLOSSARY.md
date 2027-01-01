@@ -34,6 +34,18 @@ _Avoid_: Note, page
 The document most recently open in a workspace, read-only ones included. Each workspace has its own.
 _Avoid_: Last edited document
 
+**Automatic name**:
+A name Wordyful gave a document. A new document starts with a temporary name, which the opening words of its text replace once. After that Wordyful does not change the name again.
+_Avoid_: Generated name, default name
+
+**Temporary name**:
+The automatic name of a document whose text has not given it one yet: `Untitled`, or `Untitled-01` if that is taken.
+_Avoid_: Placeholder, draft name
+
+**Chosen name**:
+Any name of a document that Wordyful did not give it, such as one the writer entered. Wordyful never changes it, even if it is `Untitled`.
+_Avoid_: Custom name, manual name
+
 **Unsupported Markdown**:
 Syntax outside the subset Wordyful can edit without changing it. A document that contains any is read-only.
 
