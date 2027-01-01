@@ -11,8 +11,12 @@ One directory the user selected, with everything below it.
 _Avoid_: Folder (a directory inside a workspace), project, vault, library
 
 **Last used workspace**:
-The workspace whose window had focus most recently. Opening a workspace counts as using it.
+The workspace whose window had focus most recently. Opening a workspace counts as using it. After a workspace is closed there is none, until one is used again.
 _Avoid_: Last opened workspace
+
+**Closing a workspace**:
+Taking the workspace out of its window, which stays open and shows the welcome screen. Closing the window or quitting the app does not close the workspace.
+_Avoid_: Leaving, switching or exiting a workspace
 
 **Folder**:
 A directory inside a workspace.
@@ -78,6 +82,10 @@ The small bar next to selected text or the caret with the controls for styles, b
 _Avoid_: Toolbar, formatting strip, bubble menu
 
 ### Window
+
+**Welcome screen**:
+What a window without a workspace shows: a way to open one, and the recent workspaces.
+_Avoid_: Workspace picker, start screen, home
 
 **Title bar**:
 The strip at the top of a window that holds the window's own buttons, the file and settings buttons, the document name and the save status.
