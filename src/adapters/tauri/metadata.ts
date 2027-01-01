@@ -7,6 +7,7 @@ import type {
   RecentWorkspace,
   RecoveryDraft,
   RelativePath,
+  TemporaryName,
   WorkspaceId,
   WorkspaceState,
 } from '../../domain/contracts'
@@ -52,6 +53,21 @@ export class TauriMetadataRepository implements MetadataRepository {
 
   async upsertDocumentState(workspaceId: WorkspaceId, state: DocumentMetadata): Promise<void> {
     await command('upsert_document_state', { workspaceId, state })
+  }
+
+  async getTemporaryName(
+    workspaceId: WorkspaceId,
+    path: RelativePath,
+  ): Promise<TemporaryName | null> {
+    return command('get_temporary_name', { workspaceId, path })
+  }
+
+  async setTemporaryName(
+    workspaceId: WorkspaceId,
+    path: RelativePath,
+    name: TemporaryName | null,
+  ): Promise<void> {
+    await command('set_temporary_name', { workspaceId, path, name })
   }
 
   async moveDocumentState(

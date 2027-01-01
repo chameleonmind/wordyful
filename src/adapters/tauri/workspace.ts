@@ -88,6 +88,10 @@ export class TauriWorkspaceFilesystem implements WorkspaceFilesystem {
     await command('trash_entry', { workspaceId, path })
   }
 
+  async removeEmptyDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
+    await command('remove_empty_document', { workspaceId, path })
+  }
+
   async openInDefaultEditor(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
     await command('open_in_default_editor', { workspaceId, path }, 'PLATFORM_UNAVAILABLE')
   }

@@ -1,5 +1,7 @@
 import { expect } from '@playwright/test'
 
+import { createDocument as createEmptyDocument } from './support'
+
 import type { Page } from '@playwright/test'
 
 export const stageOf = (page: Page) => page.locator('[data-typewriter-scroll-viewport]')
@@ -23,12 +25,7 @@ export const settle = (page: Page) =>
   })
 
 export async function createDocument(page: Page) {
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Fresh scene')
-  await page.getByRole('button', { name: 'Create' }).click()
-  await expect(page.locator('.title-bar-name')).toHaveText('Fresh scene.md')
-  await expect(page.locator('.ProseMirror')).toBeFocused()
+  await createEmptyDocument(page)
   await expect(page.locator('.ProseMirror')).toHaveText('')
   await settle(page)
 }

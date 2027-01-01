@@ -3,10 +3,12 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import RecentDocuments from './RecentDocuments.vue'
 
+import { joinPath, parentOf, validatedName } from '../domain/entry-names'
+
 import type { ApplicationState, WorkspaceController } from '../application/workspace-controller'
 import type { TreeEntry } from '../domain/contracts'
 
-type FileOperation = 'create-document' | 'create-folder' | 'rename' | 'move' | 'trash'
+type FileOperation = 'create-folder' | 'rename' | 'move' | 'trash'
 
 interface VisibleEntry extends TreeEntry {
   level: number
@@ -40,6 +42,7 @@ const operationName = ref('')
 const operationKey = ref(0)
 const operationDestination = ref('root')
 const operationError = ref('')
+const newDocumentError = ref('')
 const newWindowError = ref('')
 
 const selectedEntry = computed(() =>
@@ -77,22 +80,30 @@ const moveDestinations = computed(() => {
     .sort((left, right) => left.name.localeCompare(right.name))
 })
 
-// Select the open document whenever nothing else is selected.
+// Select the open document whenever nothing else is selected. It can get its name at any time.
 watch(
-  () => props.state,
-  (next) => {
-    if (!selectedEntryPath.value) selectedEntryPath.value = next.activePath
+  () => props.state.activePath,
+  (next, previous) => {
+    if (!selectedEntryPath.value || selectedEntryPath.value === previous)
+      selectedEntryPath.value = next
   },
   { immediate: true },
+)
+
+// An entry with another path is another element, and focus would be lost with the one before.
+watch(
+  () => props.state.entries,
+  async () => {
+    const focused = document.activeElement
+    if (!(focused instanceof HTMLElement) || !focused.dataset.entryPath) return
+    await nextTick()
+    if (!focused.isConnected) focusSelectedEntry()
+  },
 )
 
 watch(open, (isOpen) => {
   if (isOpen) void props.controller.refreshRecentDocuments()
 })
-
-function joinPath(parent: string | null, name: string): string {
-  return parent ? `${parent}/${name}` : name
-}
 
 function toggleFolder(path: string) {
   const next = new Set(expandedFolders.value)
@@ -118,6 +129,10 @@ async function chooseEntry(entry: TreeEntry) {
 async function show() {
   open.value = true
   await nextTick()
+  focusSelectedEntry()
+}
+
+function focusSelectedEntry() {
   const path = selectedEntryPath.value ?? props.state.activePath
   const entry = path && `[data-entry-path="${CSS.escape(path)}"]`
   // Nothing may be selected, or it may be in a folder that is not expanded.
@@ -129,6 +144,7 @@ async function show() {
 
 function close(restoreTrigger = true) {
   open.value = false
+  newDocumentError.value = ''
   newWindowError.value = ''
   closeEntryMenu()
   cancelOperation()
@@ -140,9 +156,24 @@ function toggle() {
   else void show()
 }
 
-function startCreateDocument() {
-  open.value = true
-  beginOperation('create-document')
+async function createDocument() {
+  closeEntryMenu()
+  cancelOperation()
+  newDocumentError.value = ''
+  const { controller } = props
+  if (!(await controller.createDocument(selectedParentPath()))) {
+    newDocumentError.value =
+      controller.current.error?.message ?? 'The document could not be created.'
+    return
+  }
+  selectedEntryPath.value = controller.current.activePath
+  expandParentOf(selectedEntryPath.value)
+  close(false)
+}
+
+function expandParentOf(path: string | undefined) {
+  const parent = path && parentOf(path)
+  if (parent) expandedFolders.value = new Set([...expandedFolders.value, parent])
 }
 
 /** Expands the first two top-level folders, as on first launch. */
@@ -177,30 +208,10 @@ function cancelOperation() {
   operationName.value = ''
 }
 
-function validatedName(rawName: string, kind: TreeEntry['kind']): string | null {
-  let name = rawName.trim().normalize('NFC')
-  if (!name) return null
-  const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/iu
-  if (
-    /[\\/:*?"<>|]/u.test(name) ||
-    [...name].some((character) => character.charCodeAt(0) < 32) ||
-    /[. ]$/u.test(name) ||
-    name === '.' ||
-    name === '..' ||
-    reserved.test(name)
-  )
-    return null
-  if (kind === 'document') {
-    if (!name.includes('.')) name += '.md'
-    else if (!/\.md$/iu.test(name)) return null
-  }
-  return name
-}
-
 async function submitNamedOperation() {
-  const operation = activeOperation.value
-  if (!operation || operation === 'move' || operation === 'trash') return
-  const kind: TreeEntry['kind'] = operation === 'create-folder' ? 'directory' : 'document'
+  const renamed = activeOperation.value === 'rename' ? selectedEntry.value : undefined
+  if (activeOperation.value !== 'create-folder' && !renamed) return
+  const kind = renamed?.kind ?? 'directory'
   if (operationName.value.trim().startsWith('.')) {
     operationError.value = 'Names cannot start with a dot, because Wordyful hides those items.'
     return
@@ -211,32 +222,27 @@ async function submitNamedOperation() {
       'Choose a portable name without reserved characters or trailing punctuation.'
     return
   }
-  const parent =
-    operation === 'rename' ? (selectedEntry.value?.parentPath ?? null) : selectedParentPath()
+  const parent = renamed ? renamed.parentPath : selectedParentPath()
   const destination = joinPath(parent, name)
   const collision = props.state.entries.some(
     ({ path }) =>
-      path !== selectedEntry.value?.path &&
+      path !== renamed?.path &&
       path.localeCompare(destination, undefined, { sensitivity: 'accent' }) === 0,
   )
   if (collision) {
     operationError.value = 'An item with this name already exists here.'
     return
   }
-  const succeeded =
-    operation === 'rename' && selectedEntry.value
-      ? await props.controller.renameEntry(selectedEntry.value.path, destination)
-      : kind === 'document'
-        ? await props.controller.createDocument(destination)
-        : await props.controller.createDirectory(destination)
+  const succeeded = renamed
+    ? await props.controller.renameEntry(renamed.path, destination)
+    : await props.controller.createDirectory(destination)
   if (!succeeded) {
     operationError.value = props.state.error?.message ?? 'The operation could not be completed.'
     return
   }
   selectedEntryPath.value = destination
-  if (parent) expandedFolders.value = new Set([...expandedFolders.value, parent])
+  expandParentOf(destination)
   cancelOperation()
-  if (kind === 'document' && operation !== 'rename') close(false)
 }
 
 async function submitMove() {
@@ -249,7 +255,7 @@ async function submitMove() {
     return
   }
   selectedEntryPath.value = destination
-  if (parent) expandedFolders.value = new Set([...expandedFolders.value, parent])
+  expandParentOf(destination)
   cancelOperation()
 }
 
@@ -357,7 +363,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown)
 })
 
-defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
+defineExpose({ show, close, toggle, expandFirstFolders })
 </script>
 
 <template>
@@ -387,7 +393,7 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
     </div>
 
     <div class="create-actions" aria-label="Create">
-      <button type="button" class="primary-action" @click="beginOperation('create-document')">
+      <button type="button" class="primary-action" @click="createDocument">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M6 3.75h8.25L18 7.5v12.75H6V3.75Z" />
           <path d="M14.25 3.75V7.5H18M9 13.5h6m-3-3v6" />
@@ -402,6 +408,7 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
         New folder
       </button>
     </div>
+    <p v-if="newDocumentError" class="new-document-error" role="alert">{{ newDocumentError }}</p>
 
     <RecentDocuments
       :documents="state.recentDocuments"
@@ -482,21 +489,11 @@ defineExpose({ show, close, toggle, startCreateDocument, expandFirstFolders })
     </div>
 
     <form
-      v-if="
-        activeOperation === 'create-document' ||
-        activeOperation === 'create-folder' ||
-        activeOperation === 'rename'
-      "
+      v-if="activeOperation === 'create-folder' || activeOperation === 'rename'"
       class="operation-panel"
       @submit.prevent="submitNamedOperation"
     >
-      <label for="entry-name">{{
-        activeOperation === 'rename'
-          ? 'Rename'
-          : activeOperation === 'create-folder'
-            ? 'New folder'
-            : 'New document'
-      }}</label>
+      <label for="entry-name">{{ activeOperation === 'rename' ? 'Rename' : 'New folder' }}</label>
       <input
         id="entry-name"
         :key="operationKey"

@@ -39,6 +39,7 @@ const navigatorOpen = ref(false)
 const settingsOpen = ref(false)
 const reloadConfirmation = ref(false)
 const defaultEditorError = ref('')
+const newDocumentError = ref('')
 const linkRequest = shallowRef<LinkRequest | null>(null)
 const linkError = ref('')
 const formatting = shallowRef<FormatMenuState>()
@@ -143,6 +144,7 @@ watch(
   () => state.value.activePath,
   () => {
     defaultEditorError.value = ''
+    newDocumentError.value = ''
   },
 )
 
@@ -163,6 +165,13 @@ function focusOpenedDocument() {
   if (!settingsOpen.value && !navigatorOpen.value) port.focus()
 }
 
+async function createDocument() {
+  newDocumentError.value = ''
+  if (!(await controller.createDocument()))
+    newDocumentError.value =
+      controller.current.error?.message ?? 'The document could not be created.'
+}
+
 async function openWorkspace(path?: string) {
   await controller.openWorkspace(path)
   focusOpenedDocument()
@@ -174,12 +183,12 @@ async function retryWorkspace() {
   if (state.value.screen !== 'fatal-workspace-error') focusOpenedDocument()
 }
 
-/** The button in the empty workspace that opened the navigator, if one did. */
+/** The button in the empty workspace that opened the navigator, if it did. */
 let navigatorInvoker: HTMLElement | undefined
 
-function openNavigatorFrom(event: MouseEvent, open: () => void) {
+function browseDocuments(event: MouseEvent) {
   navigatorInvoker = event.currentTarget as HTMLElement
-  open()
+  workspaceNavigator.value?.show()
 }
 
 function restoreNavigatorFocus() {
@@ -297,20 +306,18 @@ onBeforeUnmount(async () => {
           <div v-if="state.openFailure" class="open-failure" role="alert">
             {{ state.openFailure }}
           </div>
+          <div v-if="newDocumentError" class="open-failure" role="alert">
+            {{ newDocumentError }}
+          </div>
           <p v-if="hasDocuments">Open a document, or create one to begin writing.</p>
           <p v-else>Create a Markdown document to begin writing.</p>
           <div class="empty-workspace-actions">
-            <button
-              type="button"
-              @click="openNavigatorFrom($event, () => workspaceNavigator?.startCreateDocument())"
-            >
-              New Document
-            </button>
+            <button type="button" @click="createDocument">New Document</button>
             <button
               v-if="hasDocuments"
               class="browse-documents"
               type="button"
-              @click="openNavigatorFrom($event, () => workspaceNavigator?.show())"
+              @click="browseDocuments"
             >
               Browse Documents
             </button>

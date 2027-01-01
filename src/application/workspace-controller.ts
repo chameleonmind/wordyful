@@ -1,4 +1,6 @@
 import { PersistenceCoordinator } from './persistence-coordinator'
+import { automaticName, numberedName, temporaryName } from '../domain/automatic-name'
+import { joinPath, nameOf, parentOf } from '../domain/entry-names'
 import {
   hashBytes,
   prepareDocument,
@@ -27,6 +29,7 @@ import type {
   WorkspaceState,
 } from '../domain/contracts'
 import type { MarkdownDiagnostic, PreparedDocument } from '../domain/markdown'
+import type { ReconcileResult } from './persistence-coordinator'
 import { defaultWorkspaceSettings, normalizeAppError } from '../domain/contracts'
 
 export type ApplicationScreen =
@@ -85,6 +88,15 @@ interface ControllerOptions {
   autoOpen?: boolean
 }
 
+interface TemporarilyNamed {
+  hadText: boolean
+  /**
+   * Whether the writer changed the document in this window, or the app started with it. A window
+   * that only shows it must not name it, because the writer may be typing in another one.
+   */
+  ours: boolean
+}
+
 /** The screen that shows these already says that the workspace is unavailable. */
 const unavailableReasons = {
   missing: 'The workspace was moved, renamed or deleted, or its drive is not connected.',
@@ -94,6 +106,21 @@ const unavailableReasons = {
 
 function couldNotOpen(name: string, error: AppError): string {
   return `${name} could not be opened. ${error.message}`
+}
+
+/** Tries `name`, then the numbered ones, until `attempt` finds one that is not taken. */
+async function withFreeName<Result>(
+  folder: RelativePath | null,
+  name: string,
+  attempt: (path: RelativePath) => Promise<Result>,
+): Promise<Result> {
+  for (let number = 0; ; number += 1) {
+    try {
+      return await attempt(joinPath(folder, numberedName(name, number)))
+    } catch (error) {
+      if (normalizeAppError(error).code !== 'ALREADY_EXISTS') throw error
+    }
+  }
 }
 
 export class WorkspaceController {
@@ -142,6 +169,11 @@ export class WorkspaceController {
   private scansRequested = 0
   private scanApplied = 0
   private mutationInProgress = false
+  /** Settles when the latest rename, move or trash is done. They run one after another. */
+  private entryChanges: Promise<unknown> = Promise.resolve()
+  private creating?: Promise<boolean>
+  /** Set while the open document has its temporary name. */
+  private unnamed?: TemporarilyNamed
   /** Each settles once the latest change to the setting was stored, or could not be. */
   private readonly settingChanges: Record<keyof WorkspaceSettings, Promise<void>> = {
     typewriterEnabled: Promise.resolve(),
@@ -186,6 +218,7 @@ export class WorkspaceController {
                 : this.state.conflictDialogOpen,
         })
       },
+      onSaved: () => void this.nameDocument({ leaving: false }),
     })
   }
 
@@ -208,11 +241,15 @@ export class WorkspaceController {
       // Editing again gives up the blocked close. The edit may be what lets the text be saved,
       // and the save-error panel must not outlive that.
       if (this.state.closeBlocked) this.patch({ closeBlocked: false })
+      if (this.unnamed) {
+        this.unnamed.ours = true
+        this.unnamed.hadText ||= this.hasText
+      }
       this.coordinator.documentChanged(revision)
     })
     this.unsubscribeBlur = this.window.onBlur(() => void this.coordinator.flush('blur'))
     this.unsubscribeClose = this.window.requestClose(async () => {
-      const saved = await this.coordinator.flush('close')
+      const saved = await this.leaveDocument('close')
       // Saving does not always close the window: another one may keep the app from quitting.
       if (this.state.closeBlocked === saved) this.patch({ closeBlocked: !saved })
       return saved ? 'close' : 'cancel'
@@ -301,23 +338,25 @@ export class WorkspaceController {
 
   async openDocument(path: string, focus = true): Promise<boolean> {
     if (!this.state.workspace) return false
+    // Otherwise both would load at once, and an empty document could stay behind.
+    if (this.creating) await this.creating
     if (this.isShown(path)) {
       // Loading it again would reset the undo history, cursor, and scroll position.
       if (focus) this.editor.focus()
       return true
     }
-    if (this.state.activePath && !(await this.coordinator.flush('switch'))) return false
-    return this.loadDocument(path, focus)
+    if (this.state.activePath && !(await this.leaveDocument('switch'))) return false
+    const { unnamed } = this
+    const left = this.coordinator.activePath
+    const opened = await this.loadDocument(path, focus)
+    if (opened && left && unnamed?.hadText === false) await this.removeUntouched(left)
+    return opened
   }
 
   async manualSave(): Promise<boolean> {
     if (this.coordinator.snapshot.saveState === 'clean' && this.state.activePath) {
       const reconciliation = await this.coordinator.reconcileExternalChange()
-      if (reconciliation.kind === 'reload') {
-        await this.loadSnapshot(reconciliation.snapshot, false)
-        this.patch({ externalReloaded: true })
-        return true
-      }
+      if (await this.followDisk(reconciliation)) return true
       if (reconciliation.kind === 'conflict') return false
     }
     return this.coordinator.flush('manual')
@@ -325,22 +364,21 @@ export class WorkspaceController {
 
   async retrySave(): Promise<boolean> {
     const saved = await this.coordinator.retry()
-    if (saved && this.state.closeBlocked) await this.window.close()
+    if (saved && this.state.closeBlocked) {
+      await this.nameDocument({ leaving: true })
+      await this.window.close()
+    }
     return saved
   }
 
-  async createDocument(path: string): Promise<boolean> {
-    const workspace = this.state.workspace
-    if (!workspace) return false
-    if (this.state.activePath && !(await this.coordinator.flush('switch'))) return false
-    try {
-      const snapshot = await this.filesystem.createDocument(workspace.id, path)
-      await this.refreshTree()
-      return this.loadSnapshot(snapshot, true)
-    } catch (error) {
-      this.patch({ error: normalizeAppError(error) })
-      return false
-    }
+  /**
+   * Creates an empty document and opens it, in `folder`, or next to the open document if there is
+   * none. `null` is the top of the workspace.
+   */
+  async createDocument(folder?: RelativePath | null): Promise<boolean> {
+    // A double click asks twice, and wants one document.
+    this.creating ??= this.startDocument(folder).finally(() => (this.creating = undefined))
+    return this.creating
   }
 
   async createDirectory(path: string): Promise<boolean> {
@@ -357,14 +395,18 @@ export class WorkspaceController {
   }
 
   async renameEntry(from: string, to: string): Promise<boolean> {
-    return this.relocateEntry('rename', from, to)
+    return this.afterEntryChanges(() => this.relocateEntry('rename', from, to))
   }
 
   async moveEntry(from: string, to: string): Promise<boolean> {
-    return this.relocateEntry('move', from, to)
+    return this.afterEntryChanges(() => this.relocateEntry('move', from, to))
   }
 
   async trashEntry(path: string): Promise<boolean> {
+    return this.afterEntryChanges(() => this.moveToTrash(path))
+  }
+
+  private async moveToTrash(path: string): Promise<boolean> {
     const workspace = this.state.workspace
     if (!workspace) return false
     const affectsActive = this.pathContains(path, this.state.activePath)
@@ -379,10 +421,7 @@ export class WorkspaceController {
           this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
         }
         if (affectsActive) {
-          this.coordinator.deactivate()
-          this.prepared = undefined
-          this.snapshot = undefined
-          this.patch({ activePath: undefined, screen: 'workspace-empty', diagnostics: [] })
+          this.closeDocument()
         }
       })
       await this.readRecentPaths(workspace)
@@ -442,7 +481,7 @@ export class WorkspaceController {
       if (!serialized.ok || this.prepared?.mode !== 'editable') return false
       candidate = reassembleDocument(serialized.markdown, this.prepared.envelope)
     }
-    const stem = path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/iu, '')
+    const stem = nameOf(path).replace(/\.md$/iu, '')
     const closing = this.state.closeBlocked
     try {
       const result = await this.filesystem.saveCopy(
@@ -639,9 +678,33 @@ export class WorkspaceController {
     if (snapshot && this.state.entries.some((entry) => entry.path === path)) {
       this.patch({ screen: 'document-loading', activePath: snapshot.path })
       await this.loadSnapshot(snapshot, false)
+      // No other window had it before this one.
+      if (this.autoOpen && this.unnamed) this.unnamed.ours = true
     } else {
       this.patch({ screen: 'workspace-empty', openFailure })
       await this.refreshRecentDocuments()
+    }
+  }
+
+  private async startDocument(folder?: RelativePath | null): Promise<boolean> {
+    const { workspace, activePath } = this.state
+    if (!workspace) return false
+    if (activePath && this.unnamed?.hadText === false && this.isShown(activePath)) {
+      this.editor.focus()
+      return true
+    }
+    if (activePath && !(await this.leaveDocument('switch'))) return false
+    const parent = folder === undefined && activePath ? parentOf(activePath) : (folder ?? null)
+    try {
+      const snapshot = await withFreeName(parent, temporaryName, (path) =>
+        this.filesystem.createDocument(workspace.id, path),
+      )
+      await this.storeTemporaryName(snapshot.path, snapshot, false)
+      await this.refreshTree()
+      return await this.loadSnapshot(snapshot, true, { hadText: false, ours: true })
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+      return false
     }
   }
 
@@ -667,7 +730,11 @@ export class WorkspaceController {
     }
   }
 
-  private async loadSnapshot(snapshot: FileSnapshot, focus: boolean): Promise<boolean> {
+  private async loadSnapshot(
+    snapshot: FileSnapshot,
+    focus: boolean,
+    newDocument?: TemporarilyNamed,
+  ): Promise<boolean> {
     const workspace = this.state.workspace
     if (!workspace) return false
     // A reload of the same document keeps its prompt, so an open dialog does not flash.
@@ -683,6 +750,7 @@ export class WorkspaceController {
     } catch (error) {
       this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
     }
+    const unnamed = newDocument ?? (await this.readTemporaryName(workspace, snapshot))
     let loadError: AppError | undefined
     if (prepared.mode === 'editable') {
       try {
@@ -716,6 +784,7 @@ export class WorkspaceController {
         baseSnapshot: snapshot,
         revision: 0,
       })
+      this.unnamed = unnamed
       // Without a stored position a reload stays where it is, but another document must not start
       // where the previous one was.
       const scrollTop = metadata?.scrollTop ?? (reloaded ? undefined : 0)
@@ -734,6 +803,7 @@ export class WorkspaceController {
       if (focus) this.editor.focus()
     } else {
       this.coordinator.deactivate()
+      this.unnamed = undefined
       await this.editor.load({
         mode: 'read-only-unsupported',
         source: prepared.source,
@@ -749,10 +819,119 @@ export class WorkspaceController {
       })
       if (!reloaded) await this.storeLastUsedDocument(workspace, snapshot.path)
     }
-    await this.window.setTitle(
-      `${snapshot.path.slice(snapshot.path.lastIndexOf('/') + 1)} — ${workspace.displayName} — Wordyful`,
-    )
+    await this.showTitle(workspace, snapshot.path)
     return true
+  }
+
+  private async showTitle(workspace: WorkspaceDescriptor, path: RelativePath): Promise<void> {
+    await this.window.setTitle(`${nameOf(path)} — ${workspace.displayName} — Wordyful`)
+  }
+
+  /** Leaves the window without a document. */
+  private closeDocument(): void {
+    this.coordinator.deactivate()
+    this.prepared = undefined
+    this.snapshot = undefined
+    this.unnamed = undefined
+    this.patch({ activePath: undefined, screen: 'workspace-empty', diagnostics: [] })
+  }
+
+  /** Saves the open document and names it. False if its text could not be saved. */
+  private async leaveDocument(reason: 'switch' | 'close'): Promise<boolean> {
+    if (!(await this.coordinator.flush(reason))) return false
+    await this.nameDocument({ leaving: true })
+    // Text typed during the rename is not saved yet.
+    return this.coordinator.snapshot.saveState === 'clean' || this.coordinator.flush(reason)
+  }
+
+  /** Whether the editor has text, or may have it. */
+  private get hasText(): boolean {
+    const serialized = this.editor.serialize()
+    return !serialized.ok || serialized.markdown.trim() !== ''
+  }
+
+  /**
+   * Replaces the temporary name of the open document with an automatic one, if its opening is
+   * complete or the writer is leaving. A rename that fails is not reported: the document keeps
+   * its temporary name, and the next save tries again.
+   */
+  private async nameDocument({ leaving }: { leaving: boolean }): Promise<void> {
+    await this.afterEntryChanges(async () => {
+      const { unnamed } = this
+      const { workspace, activePath } = this.state
+      const { clean } = this.coordinator
+      if (!workspace || !unnamed?.ours || !clean || clean.path !== activePath) return
+      const opening = automaticName(clean.markdown, this.editor.endsInEmptyBlock())
+      if (opening && (leaving || opening.complete)) {
+        try {
+          await this.relocate(workspace, activePath, () =>
+            withFreeName(parentOf(activePath), opening.name, async (path) => {
+              if (path !== activePath)
+                await this.filesystem.renameEntry(workspace.id, activePath, path)
+              return path
+            }),
+          )
+        } catch {
+          // It keeps its temporary name.
+        }
+      }
+      // Only a save changes the file. Another window may have stored that the document had text.
+      if (!leaving && this.unnamed === unnamed)
+        await this.storeTemporaryName(activePath, clean.snapshot, unnamed.hadText)
+    })
+  }
+
+  /**
+   * Deletes a document that never had text, after another one was opened. Nobody asked for that, so
+   * the file stays whenever something is in the way.
+   */
+  private async removeUntouched(path: RelativePath): Promise<void> {
+    await this.afterEntryChanges(async () => {
+      const workspace = this.state.workspace
+      if (!workspace || path === this.state.activePath) return
+      try {
+        // Another window may have had text in it, or another file may have its path by now.
+        const file = await this.filesystem.readDocument(workspace.id, path)
+        if ((await this.readTemporaryName(workspace, file))?.hadText !== false) return
+        // Text that a window could not save is there.
+        if (await this.metadata.getRecoveryDraft(workspace.id, path)) return
+        await this.filesystem.removeEmptyDocument(workspace.id, path)
+        await this.metadata.deleteEntryState(workspace.id, path)
+      } catch {
+        return
+      }
+      await this.readRecentPaths(workspace)
+      await this.refreshTree()
+    })
+  }
+
+  private async readTemporaryName(
+    workspace: WorkspaceDescriptor,
+    snapshot: FileSnapshot,
+  ): Promise<TemporarilyNamed | undefined> {
+    try {
+      const stored = await this.metadata.getTemporaryName(workspace.id, snapshot.path)
+      // Another file may have taken the path since, and its name is not known to be temporary.
+      if (stored?.contentHash === snapshot.contentHash && stored.modifiedNs === snapshot.modifiedNs)
+        return { hadText: stored.hadText, ours: false }
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
+    return undefined
+  }
+
+  private async storeTemporaryName(
+    path: RelativePath,
+    { contentHash, modifiedNs }: FileSnapshot,
+    hadText: boolean,
+  ): Promise<void> {
+    const workspace = this.state.workspace
+    if (!workspace) return
+    try {
+      await this.metadata.setTemporaryName(workspace.id, path, { contentHash, modifiedNs, hadText })
+    } catch {
+      this.patch({ metadataDegraded: true })
+    }
   }
 
   private async storeLastUsedDocument(
@@ -805,41 +984,72 @@ export class WorkspaceController {
       } else if (this.state.activePath === snapshot.path) {
         // Otherwise another document was opened during the lookup, and must not get this prompt.
         this.patch({ recoveryDraft: draft })
+        if (this.unnamed) this.unnamed.hadText = true
       }
     } catch (error) {
       this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
     }
   }
 
+  /**
+   * Runs `change` once those before it are done, so that it finds the paths they leave. A rename
+   * can come from a save, at any time.
+   */
+  private async afterEntryChanges<Result>(change: () => Promise<Result>): Promise<Result> {
+    const changing = this.entryChanges.then(change)
+    this.entryChanges = changing.catch(() => {})
+    return changing
+  }
+
   private async relocateEntry(kind: 'rename' | 'move', from: string, to: string): Promise<boolean> {
     const workspace = this.state.workspace
     if (!workspace) return false
-    const affectsActive = this.pathContains(from, this.state.activePath)
-    if (affectsActive && !(await this.coordinator.flush(kind))) return false
+    if (this.pathContains(from, this.state.activePath) && !(await this.coordinator.flush(kind)))
+      return false
     try {
-      this.mutationInProgress = true
-      await this.coordinator.changeEntry(async () => {
+      await this.relocate(workspace, from, async () => {
         if (kind === 'rename') await this.filesystem.renameEntry(workspace.id, from, to)
         else await this.filesystem.moveEntry(workspace.id, from, to)
+        return to
+      })
+      return true
+    } catch (error) {
+      this.patch({ error: normalizeAppError(error) })
+      return false
+    }
+  }
+
+  /** Has the open document, the metadata and the tree follow an entry that `move` gives a new path. */
+  private async relocate(
+    workspace: WorkspaceDescriptor,
+    from: RelativePath,
+    move: () => Promise<RelativePath>,
+  ): Promise<void> {
+    this.mutationInProgress = true
+    try {
+      await this.coordinator.changeEntry(async () => {
+        const to = await move()
+        const { activePath } = this.state
+        // The text gave it the name that it already had, or it has another one now.
+        if (from === activePath && (to === from || nameOf(to) !== nameOf(from)))
+          this.unnamed = undefined
         try {
-          await this.metadata.moveDocumentState(workspace.id, from, to)
-        } catch (error) {
-          this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
+          if (to === from) await this.metadata.setTemporaryName(workspace.id, from, null)
+          else await this.metadata.moveDocumentState(workspace.id, from, to)
+        } catch {
+          this.patch({ metadataDegraded: true })
         }
-        if (affectsActive && this.state.activePath) {
-          const path = `${to}${this.state.activePath.slice(from.length)}`
+        if (activePath && this.pathContains(from, activePath)) {
+          const path = `${to}${activePath.slice(from.length)}`
           this.coordinator.updatePath(path)
           if (this.snapshot) this.snapshot.path = path
           this.patch({ activePath: path })
+          await this.showTitle(workspace, path)
         }
       })
       // Shown once the tree has the new paths too.
       await this.readRecentPaths(workspace)
       await this.refreshTree()
-      return true
-    } catch (error) {
-      this.patch({ error: normalizeAppError(error) })
-      return false
     } finally {
       this.mutationInProgress = false
     }
@@ -881,6 +1091,16 @@ export class WorkspaceController {
     )
   }
 
+  /** Shows what is on disk now, if that is another text or nothing. Returns whether it did. */
+  private async followDisk(reconciliation: ReconcileResult): Promise<boolean> {
+    if (reconciliation.kind === 'reload') {
+      await this.loadSnapshot(reconciliation.snapshot, false)
+      this.patch({ externalReloaded: true })
+    } else if (reconciliation.kind === 'gone') this.closeDocument()
+    else return false
+    return true
+  }
+
   private async reconcileActiveDocument(): Promise<void> {
     const workspace = this.state.workspace
     const shown = this.snapshot
@@ -902,11 +1122,7 @@ export class WorkspaceController {
         this.patch({ externalReloaded: true })
         return
       }
-      const reconciliation = await this.coordinator.reconcileExternalChange()
-      if (reconciliation.kind === 'reload') {
-        await this.loadSnapshot(reconciliation.snapshot, false)
-        this.patch({ externalReloaded: true })
-      }
+      await this.followDisk(await this.coordinator.reconcileExternalChange())
     } catch (error) {
       this.patch({ error: normalizeAppError(error) })
     }
@@ -936,9 +1152,20 @@ export class WorkspaceController {
       this.scanQueued = true
       queueMicrotask(() => {
         this.scanQueued = false
-        void this.refreshTree()
+        // In the middle of a rename the tree would already have a path that the document has not.
+        void this.entryChanges
+          .then(() => this.refreshTree())
+          .then(() => this.closeRemovedDocument())
       })
     }
+  }
+
+  /** Another window removes a document that stayed empty while this one may still show it. */
+  private async closeRemovedDocument(): Promise<void> {
+    const { activePath, entries } = this.state
+    const empty = this.coordinator.clean?.snapshot.sizeBytes === 0
+    if (!empty || this.mutationInProgress || this.workspaceUnavailable) return
+    if (!entries.some(({ path }) => path === activePath)) await this.reconcileActiveDocument()
   }
 
   /**

@@ -186,11 +186,19 @@
   color: var(--muted);
 }
 
+.new-document-error,
 .new-window-error {
-  margin: 0.7rem 1rem 0;
   color: var(--warning);
   font-size: 0.73rem;
   line-height: 1.45;
+}
+
+.new-document-error {
+  margin: 0 1rem 1rem;
+}
+
+.new-window-error {
+  margin: 0.7rem 1rem 0;
 }
 
 .modal-dialog::backdrop {

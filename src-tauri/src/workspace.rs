@@ -521,6 +521,17 @@ pub async fn trash_entry(
     .await
 }
 
+/// Deletes an empty document, without the Trash. Fails with `EXTERNAL_CONFLICT` if it has text.
+#[tauri::command]
+pub async fn remove_empty_document(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let root = manager.root(&workspace_id)?;
+    blocking(move || remove_empty(&root, &path)).await
+}
+
 /// Opens a document in the app the system uses for its type.
 ///
 /// The webview names a document in its workspace and has no opener permission of its own, so
@@ -623,7 +634,7 @@ pub async fn watch_workspace(
 /// Orders the commands that change which file sits at a path against everything that relies
 /// on that staying put.
 ///
-/// Commands run concurrently. Renames, moves and trashing take the lock exclusively:
+/// Commands run concurrently. Renames, moves, trashing and removals take the lock exclusively:
 /// `fs::rename` silently replaces an existing destination, so a move must not find a name
 /// free and then lose it to another command, and a save must not find its file renamed away
 /// and something else moved into its place before it replaces it. Saves and creates take it
@@ -698,6 +709,18 @@ fn relocate(root: &Path, from: &str, to: &str) -> Result<(), AppError> {
         .path(to));
     }
     fs::rename(source, destination).map_err(|error| io_error(error, from, ErrorCode::WriteFailed))
+}
+
+/// Deletes the document at `relative` if it is a file of 0 bytes.
+fn remove_empty(root: &Path, relative: &str) -> Result<(), AppError> {
+    // No window can save text in it between the check and the removal.
+    let _exclusive = own_namespace();
+    let absolute = resolve_existing(root, relative, true)?;
+    let failed = |error: io::Error| io_error(error, relative, ErrorCode::WriteFailed);
+    if fs::symlink_metadata(&absolute).map_err(failed)?.len() != 0 {
+        return Err(AppError::from_code(ErrorCode::ExternalConflict).path(relative));
+    }
+    fs::remove_file(&absolute).map_err(failed)
 }
 
 /// Whether `destination` is another spelling of `source`, a canonical path, rather than an
@@ -1787,6 +1810,72 @@ mod tests {
             crate::filesystem_safety::sha256(b"this window").to_string()
         );
         assert_eq!(saved.size_bytes, 11);
+    }
+
+    /// A temporary name is only that of the file it was given to if the time still fits.
+    #[test]
+    fn a_saved_document_keeps_the_modification_time_the_save_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("Untitled.md"), b"").unwrap();
+        let self_writes = SelfWrites::default();
+
+        let saved = save(&root, &self_writes, "Untitled.md", b"", b"text").unwrap();
+        relocate(&root, "Untitled.md", "Draft.md").unwrap();
+
+        let read = snapshot("Draft.md", &root.join("Draft.md"), &self_writes).unwrap();
+        assert_eq!(read.modified_ns, saved.modified_ns);
+        assert_eq!(read.content_hash, saved.content_hash);
+    }
+
+    #[test]
+    fn only_an_empty_document_is_removed_without_the_trash() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = fs::canonicalize(directory.path()).unwrap();
+        let root = parent.join("Workspace");
+        fs::create_dir_all(root.join("Folder.md")).unwrap();
+        fs::create_dir(root.join("Part")).unwrap();
+        for (file, text) in [
+            ("Workspace/Untitled.md", ""),
+            ("Workspace/Part/Untitled.md", ""),
+            ("Workspace/Draft.md", "text"),
+            ("Workspace/empty.txt", ""),
+            ("Outside.md", ""),
+        ] {
+            fs::write(parent.join(file), text).unwrap();
+        }
+
+        remove_empty(&root, "Part/Untitled.md").unwrap();
+        assert!(!root.join("Part/Untitled.md").exists());
+
+        for (path, code) in [
+            ("Part/Untitled.md", ErrorCode::NotFound),
+            ("Draft.md", ErrorCode::ExternalConflict),
+            ("empty.txt", ErrorCode::InvalidPath),
+            ("Folder.md", ErrorCode::InvalidPath),
+            ("../Outside.md", ErrorCode::InvalidPath),
+        ] {
+            assert_eq!(remove_empty(&root, path).unwrap_err().code, code, "{path}");
+        }
+        for path in ["Untitled.md", "Draft.md", "empty.txt", "Folder.md"] {
+            assert!(root.join(path).exists(), "{path}");
+        }
+        assert!(parent.join("Outside.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_to_an_empty_document_is_not_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        fs::write(root.join("Empty.md"), b"").unwrap();
+        std::os::unix::fs::symlink(root.join("Empty.md"), root.join("Untitled.md")).unwrap();
+
+        let error = remove_empty(&root, "Untitled.md").unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+        assert!(root.join("Untitled.md").is_symlink());
+        assert!(root.join("Empty.md").exists());
     }
 
     #[test]

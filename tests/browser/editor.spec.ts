@@ -1,9 +1,9 @@
 import { expect, test } from '@playwright/test'
 
+import { createDocument, openNavigator } from './support'
+
 async function openDocument(page: import('@playwright/test').Page, name: string) {
-  // Typing hid the title bar with this button. The pointer brings it back on its way there.
-  await page.mouse.move(600, 60, { steps: 2 })
-  await page.getByRole('button', { name: 'Browse files' }).click()
+  await openNavigator(page)
   const parent = new Map([
     ['Imported document.md', 'Research'],
     ['Project notes.md', 'Research'],
@@ -269,18 +269,12 @@ test('Command+E turns inline code on and off, and the shortcut for switching win
   await expect(code).toHaveCount(0)
 })
 
-test('navigator creates, renames, and moves a document with keyboard-reachable controls', async ({
-  page,
-}) => {
+test('navigator creates a document and opens it again', async ({ page }) => {
   await page.goto('/')
+  await createDocument(page)
   await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Fresh scene')
-  await page.getByRole('button', { name: 'Create' }).click()
-  await expect(page.locator('.title-bar-name')).toHaveText('Fresh scene.md')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Fresh scene.md' }).click()
-  await expect(page.locator('.ProseMirror')).toBeVisible()
+  await page.getByRole('treeitem', { name: 'Untitled.md' }).click()
+  await expect(page.locator('.ProseMirror')).toBeFocused()
 })
 
 test('navigator rejects names that start with a dot', async ({ page }) => {
@@ -288,9 +282,10 @@ test('navigator rejects names that start with a dot', async ({ page }) => {
   await page.goto('/')
   await page.getByRole('button', { name: 'Browse files' }).click()
 
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('.ideas')
-  await page.getByRole('button', { name: 'Create' }).click()
+  await page.getByRole('button', { name: 'File management options' }).click()
+  await page.getByRole('menuitem', { name: 'Rename' }).click()
+  await page.getByLabel('Rename').fill('.ideas')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(error).toBeVisible()
 
   await page.getByRole('button', { name: 'New folder' }).click()
@@ -308,10 +303,7 @@ test('a new document with an empty paragraph remains editable after reopening', 
   page,
 }) => {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Reopenable draft')
-  await page.getByRole('button', { name: 'Create' }).click()
+  await createDocument(page)
 
   const editor = page.locator('.ProseMirror')
   await editor.click()
@@ -322,7 +314,7 @@ test('a new document with an empty paragraph remains editable after reopening', 
   await expect(page.getByText('Saved', { exact: true })).toBeVisible({ timeout: 3_000 })
 
   await openDocument(page, 'Project notes.md')
-  await openDocument(page, 'Reopenable draft.md')
+  await openDocument(page, 'First paragraph.md')
 
   await expect(page.locator('.unsupported-source')).toHaveCount(0)
   await expect(page.getByText('Raw HTML is not editable.')).toHaveCount(0)
@@ -333,10 +325,7 @@ test('a new document with an empty paragraph remains editable after reopening', 
 
 test('Backspace removes an empty paragraph', async ({ page }) => {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Deletable blank line')
-  await page.getByRole('button', { name: 'Create' }).click()
+  await createDocument(page)
 
   const editor = page.locator('.ProseMirror')
   const paragraphs = editor.locator('p')
@@ -358,10 +347,7 @@ test('Backspace removes an empty paragraph', async ({ page }) => {
 
 test('Backspace removes an empty Markdown heading after reopening', async ({ page }) => {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Deletable empty heading')
-  await page.getByRole('button', { name: 'Create' }).click()
+  await createDocument(page)
 
   const editor = page.locator('.ProseMirror')
   await editor.click()
@@ -375,7 +361,7 @@ test('Backspace removes an empty Markdown heading after reopening', async ({ pag
   await expect(page.getByText('Saved', { exact: true })).toBeVisible({ timeout: 3_000 })
 
   await openDocument(page, 'Project notes.md')
-  await openDocument(page, 'Deletable empty heading.md')
+  await openDocument(page, 'Heading test.md')
   await expect(editor).toContainText('Body paragraph')
   await page.evaluate(() => {
     const editor = document.querySelector<HTMLElement>('.ProseMirror')!
@@ -422,10 +408,7 @@ test('Backspace joins two non-empty paragraphs onto one line', async ({ page }) 
   page.on('pageerror', (error) => pageErrors.push(error.message))
 
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Joinable paragraphs')
-  await page.getByRole('button', { name: 'Create' }).click()
+  await createDocument(page)
 
   const editor = page.locator('.ProseMirror')
   const paragraphs = editor.locator('p')
@@ -448,10 +431,7 @@ test('Delete pulls the following paragraph onto the current line', async ({ page
   page.on('pageerror', (error) => pageErrors.push(error.message))
 
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Forward joinable paragraphs')
-  await page.getByRole('button', { name: 'Create' }).click()
+  await createDocument(page)
 
   const editor = page.locator('.ProseMirror')
   const paragraphs = editor.locator('p')
@@ -475,10 +455,7 @@ test('Backspace at the start of the first list item lifts it out of the list', a
   page.on('pageerror', (error) => pageErrors.push(error.message))
 
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('Liftable list item')
-  await page.getByRole('button', { name: 'Create' }).click()
+  await createDocument(page)
 
   const editor = page.locator('.ProseMirror')
   await editor.click()
@@ -499,10 +476,7 @@ test('list shortcuts switch and turn off a list, and typed ones still start one'
   page,
 }) => {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('button', { name: 'New document' }).click()
-  await page.getByLabel('New document').fill('List shortcuts')
-  await page.getByRole('button', { name: 'Create' }).click()
+  await createDocument(page)
 
   const editor = page.locator('.ProseMirror')
   await editor.click()

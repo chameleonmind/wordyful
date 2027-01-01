@@ -25,7 +25,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 
 ## What it does today
 
-- **Workspaces.** Open any folder as a workspace (or pick a recent one) and browse its `.md` files in a sidebar, which also lists the documents you used last. You can create, rename, move, and trash documents and folders. One workspace per window.
+- **Workspaces.** Open any folder as a workspace (or pick a recent one) and browse its `.md` files in a sidebar, which also lists the documents you used last. You can create, rename, move, and trash documents and folders. A new document opens at once, without asking for a name, and is named after its opening words. One workspace per window.
 - **Prose-first editing.** A custom Milkdown/ProseMirror editor with no block handles, slash menus, or visible Markdown punctuation.
 - **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why and offers to open the file in your default editor, so Wordyful never rewrites syntax it does not understand.
 - **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, the window closes, or you quit the app. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten. On macOS, a file keeps its Finder tags, other extended attributes, access control list, creation date and hidden flag.

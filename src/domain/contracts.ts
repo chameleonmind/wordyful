@@ -94,6 +94,8 @@ export interface WorkspaceFilesystem {
   renameEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
   moveEntry(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
   trashEntry(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
+  /** Deletes a document without the Trash. Rejects unless it is a file of 0 bytes. */
+  removeEmptyDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
   /** False where documents cannot be handed to another app, as in a browser. */
   readonly canOpenInDefaultEditor: boolean
   /** Opens the document as it is on disk in the app the system uses for its type. */
@@ -150,6 +152,17 @@ export interface DocumentMetadata {
   updatedAt: string
 }
 
+/**
+ * That a document still has its temporary name. The hash and the time are those of the file as
+ * Wordyful last wrote it. If the file at the path has others, it may be another document.
+ */
+export interface TemporaryName {
+  contentHash: ContentHash
+  modifiedNs: string
+  /** Whether the document has, or ever had, text. */
+  hadText: boolean
+}
+
 export interface RecoveryDraft {
   path: RelativePath
   baseHash: ContentHash
@@ -178,7 +191,17 @@ export interface MetadataRepository {
   listRecentDocuments(workspaceId: WorkspaceId): Promise<RelativePath[]>
   getDocumentState(workspaceId: WorkspaceId, path: RelativePath): Promise<DocumentMetadata | null>
   upsertDocumentState(workspaceId: WorkspaceId, state: DocumentMetadata): Promise<void>
-  /** Also keeps the last used document, if it is the entry or inside it. */
+  getTemporaryName(workspaceId: WorkspaceId, path: RelativePath): Promise<TemporaryName | null>
+  /** `null` means that the name of the document is not temporary any more. */
+  setTemporaryName(
+    workspaceId: WorkspaceId,
+    path: RelativePath,
+    name: TemporaryName | null,
+  ): Promise<void>
+  /**
+   * Also keeps the last used document, if it is the entry or inside it. A document that gets another
+   * name, and not only another folder, no longer has a temporary one.
+   */
   moveDocumentState(workspaceId: WorkspaceId, from: RelativePath, to: RelativePath): Promise<void>
   deleteEntryState(workspaceId: WorkspaceId, path: RelativePath): Promise<void>
   getRecoveryDraft(workspaceId: WorkspaceId, path: RelativePath): Promise<RecoveryDraft | null>
@@ -377,6 +400,8 @@ export interface EditorPort {
   load(input: EditorLoad): Promise<void>
   /** Never throws: a failure to serialize is returned. */
   serialize(): SerializeResult
+  /** Whether the last block is empty, as after Enter. `serialize` leaves such a block out. */
+  endsInEmptyBlock(): boolean
   focus(): void
   /**
    * The scroll position to store, or 0 without an editable document. It is never negative, and
