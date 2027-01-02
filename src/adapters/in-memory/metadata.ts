@@ -4,10 +4,12 @@ import type {
   RecentWorkspace,
   RecoveryDraft,
   RelativePath,
+  TemporaryName,
   WorkspaceId,
   WorkspaceState,
 } from '../../domain/contracts'
 import { defaultWorkspaceSettings } from '../../domain/contracts'
+import { nameOf } from '../../domain/entry-names'
 
 const within = (path: RelativePath, entry: RelativePath) =>
   path === entry || path.startsWith(`${entry}/`)
@@ -20,6 +22,7 @@ export class InMemoryMetadataRepository implements MetadataRepository {
   private readonly recentDocuments = new Map<WorkspaceId, RelativePath[]>()
   private readonly documents = new Map<string, DocumentMetadata>()
   private readonly drafts = new Map<string, RecoveryDraft>()
+  private readonly temporaryNames = new Map<string, TemporaryName & { path: RelativePath }>()
   private readonly recent: RecentWorkspace[]
 
   constructor(initial?: {
@@ -71,6 +74,25 @@ export class InMemoryMetadataRepository implements MetadataRepository {
     this.documents.set(key(workspaceId, state.path), structuredClone(state))
   }
 
+  async getTemporaryName(
+    workspaceId: WorkspaceId,
+    path: RelativePath,
+  ): Promise<TemporaryName | null> {
+    const stored = this.temporaryNames.get(key(workspaceId, path))
+    if (!stored) return null
+    const { contentHash, modifiedNs, hadText } = stored
+    return { contentHash, modifiedNs, hadText }
+  }
+
+  async setTemporaryName(
+    workspaceId: WorkspaceId,
+    path: RelativePath,
+    name: TemporaryName | null,
+  ): Promise<void> {
+    if (name) this.temporaryNames.set(key(workspaceId, path), { ...name, path })
+    else this.temporaryNames.delete(key(workspaceId, path))
+  }
+
   async moveDocumentState(
     workspaceId: WorkspaceId,
     from: RelativePath,
@@ -78,6 +100,8 @@ export class InMemoryMetadataRepository implements MetadataRepository {
   ): Promise<void> {
     this.moveRecords(this.documents, workspaceId, from, to)
     this.moveRecords(this.drafts, workspaceId, from, to)
+    this.moveRecords(this.temporaryNames, workspaceId, from, to)
+    if (nameOf(from) !== nameOf(to)) this.temporaryNames.delete(key(workspaceId, to))
     this.recentDocuments.set(
       workspaceId,
       this.recentPaths(workspaceId)
@@ -112,18 +136,9 @@ export class InMemoryMetadataRepository implements MetadataRepository {
   }
 
   async deleteEntryState(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
-    for (const recordKey of this.documents.keys())
-      if (
-        recordKey === key(workspaceId, path) ||
-        recordKey.startsWith(`${key(workspaceId, path)}/`)
-      )
-        this.documents.delete(recordKey)
-    for (const recordKey of this.drafts.keys())
-      if (
-        recordKey === key(workspaceId, path) ||
-        recordKey.startsWith(`${key(workspaceId, path)}/`)
-      )
-        this.drafts.delete(recordKey)
+    for (const records of [this.documents, this.drafts, this.temporaryNames])
+      for (const recordKey of records.keys())
+        if (within(recordKey, key(workspaceId, path))) records.delete(recordKey)
     this.recentDocuments.set(
       workspaceId,
       this.recentPaths(workspaceId).filter((recent) => !within(recent, path)),

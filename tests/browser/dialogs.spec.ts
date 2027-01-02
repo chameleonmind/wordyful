@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { conflictOnNextSave } from './support'
+import { conflictOnNextSave, openNavigator } from './support'
 
 import type { Locator, Page } from '@playwright/test'
 
@@ -135,9 +135,7 @@ test('Escape closes a dialog before the navigator behind it', async ({ page }) =
   await editorOf(page).click()
   await conflictOnNextSave(page)
   await page.keyboard.type('LOCAL_WORDS ')
-  // Typing hid the title bar with this button. The pointer brings it back on its way there.
-  await page.mouse.move(600, 60, { steps: 2 })
-  await page.getByRole('button', { name: 'Browse files' }).click()
+  await openNavigator(page)
   await page.getByRole('treeitem', { name: 'Long-form notes.md' }).press('Enter')
   await expect(conflictDialog(page)).toBeVisible({ timeout: 3_000 })
 

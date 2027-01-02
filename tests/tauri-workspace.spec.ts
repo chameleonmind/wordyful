@@ -173,6 +173,20 @@ describe('TauriWorkspaceFilesystem documents', () => {
 
     expect(sentFrame('atomic_write')).toEqual({ metadata: target, bytes })
   })
+
+  it('removes an empty document, and passes on why Rust kept it', async () => {
+    const filesystem = new TauriWorkspaceFilesystem()
+    invoke.mockResolvedValueOnce(undefined)
+    await filesystem.removeEmptyDocument('workspace', 'Untitled.md')
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('remove_empty_document', {
+      workspaceId: 'workspace',
+      path: 'Untitled.md',
+    })
+
+    const kept = { code: 'EXTERNAL_CONFLICT', message: 'The document changed outside Wordyful.' }
+    invoke.mockRejectedValueOnce(kept)
+    await expect(filesystem.removeEmptyDocument('workspace', 'Untitled.md')).rejects.toEqual(kept)
+  })
 })
 
 describe('TauriWorkspaceFilesystem saveCopy', () => {

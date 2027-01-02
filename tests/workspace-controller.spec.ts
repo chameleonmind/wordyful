@@ -5,64 +5,17 @@ import { InMemoryMetadataRepository } from '../src/adapters/in-memory/metadata'
 import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
 import { InMemoryWorkspaceFilesystem } from '../src/adapters/in-memory/workspace'
 import { WorkspaceController } from '../src/application/workspace-controller'
+import { selection, settle, stubEditor, stubWindow } from './application-support'
 
 import type {
   CloseDecision,
   EditorPort,
   RecentWorkspace,
-  TextSelection,
   WindowAdapter,
   WorkspaceFilesystem,
 } from '../src/domain/contracts'
 
 const encoder = new TextEncoder()
-const selection: TextSelection = { anchor: 1, head: 1 }
-
-function stubEditor(): EditorPort {
-  return {
-    mount: async () => {},
-    load: async () => {},
-    serialize: () => ({ ok: true, markdown: '# Draft\n' }),
-    focus: () => {},
-    getScrollTop: () => 0,
-    restoreScrollTop: () => {},
-    setTypewriterMode: () => {},
-    getSelection: () => selection,
-    getSelectionLines: () => undefined,
-    acceptsCommands: () => true,
-    setControlsFocused: () => {},
-    runShortcut: () => false,
-    commandState: () => 'inactive',
-    unavailableReason: () => undefined,
-    execute: () => ({ applied: false }),
-    onChange: () => () => {},
-    onTyping: () => () => {},
-    onPointerSelection: () => () => {},
-    onSelectionDone: () => () => {},
-    onCommandStateChange: () => () => {},
-    requestFormattingBar: () => false,
-    onFormattingBarRequest: () => () => {},
-    requestLink: () => false,
-    onLinkRequest: () => () => {},
-    cancelLinkRequest: () => {},
-    getLinkCoordinates: () => undefined,
-    destroy: async () => {},
-  }
-}
-
-function stubWindow(): WindowAdapter {
-  return {
-    openWorkspaceWindow: async () => {},
-    setTitle: async () => {},
-    close: async () => {},
-    startDragging: async () => {},
-    onControlsInTitleBar: () => () => {},
-    setControlsVisible: async () => {},
-    onBlur: () => () => {},
-    requestClose: () => () => {},
-  }
-}
-
 async function openWorkspace({
   watchAvailable = true,
   editor = stubEditor(),
@@ -93,8 +46,6 @@ async function openWorkspace({
   const scan = vi.spyOn(filesystem, 'scan')
   return { controller, filesystem, scan }
 }
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 interface WorkspaceInput {
   blur: () => void
@@ -488,7 +439,7 @@ describe('WorkspaceController with a last used document', () => {
 
     expect(controller.current.activePath).toBeUndefined()
 
-    await controller.createDocument('New.md')
+    await controller.createDocument()
     expect(controller.current.openFailure).toBeUndefined()
     controller.dispose()
   })
@@ -1528,8 +1479,8 @@ describe('WorkspaceController with an undecided recovery draft', () => {
 
   it('stops asking when a new document is created', async () => {
     const target = await openWithDraft()
-    await target.controller.createDocument('New.md')
-    expect(target.controller.current.activePath).toBe('New.md')
+    await target.controller.createDocument()
+    expect(target.controller.current.activePath).toBe('Untitled.md')
     expect(target.controller.current.recoveryDraft).toBeUndefined()
     target.controller.dispose()
   })

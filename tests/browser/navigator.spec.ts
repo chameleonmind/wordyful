@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import { openNavigator } from './support'
+
 test('the navigator says when a new window cannot be opened', async ({ page }) => {
   await page.goto('/')
   await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
@@ -33,9 +35,7 @@ test('choosing the open document keeps its undo history and cursor', async ({ pa
   await page.keyboard.type('FIRST')
   await expect(page.getByText('Saved', { exact: true })).toBeVisible({ timeout: 3_000 })
 
-  // Typing hid the title bar with this button. The pointer brings it back on its way there.
-  await page.mouse.move(600, 60, { steps: 2 })
-  await page.getByRole('button', { name: 'Browse files' }).click()
+  await openNavigator(page)
   await page.getByRole('treeitem', { name: 'A portable chapter.md' }).click()
   await expect(page.locator('#workspace-navigator')).toHaveCount(0)
   await expect(editor).toBeFocused()
@@ -72,6 +72,18 @@ test('the navigator names a folder that could not be read', async ({ page }) => 
   await expect(skipped.getByRole('listitem')).toHaveText(['Research'])
   await expect(page.getByRole('treeitem', { name: 'Research' })).toBeVisible()
   await expect(page.getByRole('treeitem', { name: 'Long-form notes.md' })).toBeVisible()
+})
+
+test('a folder that gets another name stays a folder', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Browse files' }).click()
+  await page.getByRole('treeitem', { name: 'Research' }).click()
+  await page.getByRole('button', { name: 'File management options' }).click()
+  await page.getByRole('menuitem', { name: 'Rename' }).click()
+  await page.getByRole('textbox', { name: 'Rename' }).fill('Notes')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByRole('textbox', { name: 'Rename' })).toHaveCount(0)
+  await expect(page.getByRole('treeitem', { name: 'Notes', exact: true })).toBeVisible()
 })
 
 test('a long folder name and path stay inside the navigator', async ({ page }) => {

@@ -179,6 +179,13 @@ export class MilkdownEditorAdapter implements EditorPort {
     }
   }
 
+  endsInEmptyBlock(): boolean {
+    if (!this.view || this.mode !== 'editable') return false
+    let last = this.view.state.doc.lastChild
+    while (last && !last.isTextblock) last = last.lastChild
+    return last?.content.size === 0
+  }
+
   focus(): void {
     // ProseMirror asks the browser not to scroll to the caret, but WebKit does.
     this.typewriter.withoutScrolling(() => this.view?.focus())

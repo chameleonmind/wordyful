@@ -1,3 +1,4 @@
+import { nameOf, parentOf } from '../../domain/entry-names'
 import { hashBytes } from '../../domain/markdown'
 
 import type {
@@ -39,15 +40,6 @@ function normalizePath(path: string): RelativePath {
   return path
 }
 
-function parentPath(path: RelativePath): RelativePath | null {
-  const index = path.lastIndexOf('/')
-  return index === -1 ? null : path.slice(0, index)
-}
-
-function nameOf(path: RelativePath): string {
-  return path.slice(path.lastIndexOf('/') + 1)
-}
-
 export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   readonly descriptor: WorkspaceDescriptor
   /** While false, a new watch fails to start, as one can on some volumes. */
@@ -77,10 +69,10 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
     for (const [path, bytes] of Object.entries(input?.documents ?? {})) {
       const normalized = normalizePath(path)
       this.documents.set(normalized, { bytes: cloneBytes(bytes), modifiedNs: this.nextTimestamp() })
-      let parent = parentPath(normalized)
+      let parent = parentOf(normalized)
       while (parent) {
         this.directories.add(parent)
-        parent = parentPath(parent)
+        parent = parentOf(parent)
       }
     }
   }
@@ -103,13 +95,13 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
         path,
         kind: 'directory',
         name: nameOf(path),
-        parentPath: parentPath(path),
+        parentPath: parentOf(path),
       })),
       ...[...this.documents.keys()].map((path): TreeEntry => ({
         path,
         kind: 'document',
         name: nameOf(path),
-        parentPath: parentPath(path),
+        parentPath: parentOf(path),
       })),
     ].filter(readable)
     entries.sort((left, right) => {
@@ -207,6 +199,13 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
     this.changed({ type: 'removed', path: normalized, kind: 'directory' })
   }
 
+  async removeEmptyDocument(workspaceId: WorkspaceId, path: RelativePath): Promise<void> {
+    const { sizeBytes } = await this.readDocument(workspaceId, path)
+    if (sizeBytes !== 0) throw appError('EXTERNAL_CONFLICT', 'The disk version changed.', path)
+    this.documents.delete(path)
+    this.changed({ type: 'removed', path, kind: 'document' })
+  }
+
   async openInDefaultEditor(): Promise<void> {}
 
   async atomicWrite(request: AtomicWriteRequest): Promise<FileSnapshot> {
@@ -278,7 +277,7 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   }
 
   private assertParent(path: RelativePath): void {
-    const parent = parentPath(path)
+    const parent = parentOf(path)
     if (parent && !this.directories.has(parent))
       throw appError('NOT_FOUND', 'The destination folder no longer exists.', parent)
   }

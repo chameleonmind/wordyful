@@ -84,6 +84,12 @@ CREATE TABLE IF NOT EXISTS recovery_drafts (
   created_at     TEXT NOT NULL,
   updated_at     TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS temporary_names (
+  path           TEXT PRIMARY KEY,
+  content_hash   TEXT NOT NULL,
+  modified_ns    TEXT NOT NULL,
+  had_text       INTEGER NOT NULL CHECK (had_text IN (0, 1))
+);
 CREATE TABLE IF NOT EXISTS recent_documents (
   path           TEXT PRIMARY KEY,
   last_used_at   TEXT NOT NULL
@@ -95,7 +101,12 @@ INSERT INTO recent_documents(path, last_used_at)
 "#;
 
 /// The tables with a row for each document, which follow it when it is renamed, moved or trashed.
-const PATH_TABLES: [&str; 3] = ["documents", "recovery_drafts", "recent_documents"];
+const PATH_TABLES: [&str; 4] = [
+    "documents",
+    "recovery_drafts",
+    "recent_documents",
+    "temporary_names",
+];
 
 /// More than the sidebar lists, because some may have been deleted outside Wordyful.
 const RECENT_DOCUMENTS_KEPT: i64 = 50;
@@ -179,6 +190,15 @@ pub struct DocumentMetadataDto {
     pub updated_at: String,
 }
 
+/// The file whose name is temporary, as Wordyful last wrote it. Another one may have its path by now.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemporaryNameDto {
+    pub content_hash: String,
+    pub modified_ns: String,
+    pub had_text: bool,
+}
+
 /// Describes a recovery draft. Its Markdown follows it in the command's `frame`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -245,6 +265,31 @@ pub async fn list_recent_documents(
 ) -> Result<Vec<String>, AppError> {
     with_workspace_db(&manager, &workspace_id, |connection| {
         read_recent_documents(connection)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_temporary_name(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+) -> Result<Option<TemporaryNameDto>, AppError> {
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        read_temporary_name(connection, &path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_temporary_name(
+    manager: State<'_, WorkspaceManager>,
+    workspace_id: String,
+    path: String,
+    name: Option<TemporaryNameDto>,
+) -> Result<(), AppError> {
+    with_workspace_db(&manager, &workspace_id, move |connection| {
+        write_temporary_name(connection, &path, name.as_ref())
     })
     .await
 }
@@ -921,6 +966,48 @@ fn read_recent_documents(connection: &Connection) -> Result<Vec<String>, AppErro
         .map_err(database_error)
 }
 
+fn read_temporary_name(
+    connection: &Connection,
+    path: &str,
+) -> Result<Option<TemporaryNameDto>, AppError> {
+    connection
+        .query_row(
+            "SELECT content_hash, modified_ns, had_text FROM temporary_names WHERE path = ?1",
+            [path],
+            |row| {
+                Ok(TemporaryNameDto {
+                    content_hash: row.get(0)?,
+                    modified_ns: row.get(1)?,
+                    had_text: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(database_error)
+}
+
+/// Without a `name`, the one at `path` is not temporary any more.
+fn write_temporary_name(
+    connection: &Connection,
+    path: &str,
+    name: Option<&TemporaryNameDto>,
+) -> Result<(), AppError> {
+    match name {
+        Some(name) => connection.execute(
+            "INSERT INTO temporary_names(path, content_hash, modified_ns, had_text)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET
+               content_hash = excluded.content_hash,
+               modified_ns = excluded.modified_ns,
+               had_text = excluded.had_text",
+            params![path, name.content_hash, name.modified_ns, name.had_text],
+        ),
+        None => connection.execute("DELETE FROM temporary_names WHERE path = ?1", [path]),
+    }
+    .map(|_| ())
+    .map_err(database_error)
+}
+
 fn upsert_document(connection: &Connection, state: &DocumentMetadataDto) -> Result<(), AppError> {
     connection
         .execute(
@@ -986,11 +1073,15 @@ fn within(column: &str, parameter: &str) -> String {
     )
 }
 
-/// Follows the entry `from`, and everything inside it, to `to` in all metadata.
+/// Follows the entry `from`, and everything inside it, to `to` in all metadata. A document that
+/// gets another name along the way no longer has a temporary one.
 fn move_entry_state(connection: &mut Connection, from: &str, to: &str) -> Result<(), AppError> {
     let transaction = immediate(connection)?;
     for table in PATH_TABLES {
         move_paths(&transaction, table, from, to)?;
+    }
+    if Path::new(from).file_name() != Path::new(to).file_name() {
+        write_temporary_name(&transaction, to, None)?;
     }
     // As in `move_paths`, a last used document at the destination was something else.
     let last = "last_document_path";
@@ -1095,6 +1186,7 @@ mod tests {
             "documents",
             "recent_documents",
             "recovery_drafts",
+            "temporary_names",
         ] {
             let exists: i64 = connection
                 .query_row(
@@ -1773,6 +1865,8 @@ mod tests {
         insert_documents(&connection, &paths);
         for path in paths {
             insert_draft(&connection, path, "draft");
+            let name = temporary_name("empty", false);
+            write_temporary_name(&connection, path, Some(&name)).unwrap();
         }
 
         forget_entry_state(&mut connection, "Part").unwrap();
@@ -1788,6 +1882,79 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(drafts, ["Party/C.md"]);
+        assert_eq!(temporary_names(&connection), ["Party/C.md"]);
+    }
+
+    fn temporary_name(content_hash: &str, had_text: bool) -> TemporaryNameDto {
+        TemporaryNameDto {
+            content_hash: content_hash.into(),
+            modified_ns: "10".into(),
+            had_text,
+        }
+    }
+
+    fn temporary_names(connection: &Connection) -> Vec<String> {
+        connection
+            .prepare("SELECT path FROM temporary_names ORDER BY path")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_temporary_name_is_stored_until_it_is_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let connection = open_workspace(root.path()).unwrap();
+        let read = || read_temporary_name(&connection, "Untitled.md").unwrap();
+        assert_eq!(read(), None);
+
+        for name in [temporary_name("empty", false), temporary_name("text", true)] {
+            write_temporary_name(&connection, "Untitled.md", Some(&name)).unwrap();
+            assert_eq!(read(), Some(name));
+        }
+        assert_eq!(
+            read_temporary_name(&connection, "Part/Untitled.md").unwrap(),
+            None
+        );
+
+        write_temporary_name(&connection, "Untitled.md", None).unwrap();
+        assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn a_temporary_name_stays_when_moved_but_not_when_renamed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        for path in ["Untitled.md", "Part/Untitled.md", "Part/Untitled-01.md"] {
+            let name = temporary_name(path, false);
+            write_temporary_name(&connection, path, Some(&name)).unwrap();
+        }
+
+        move_entry_state(&mut connection, "Part", "Book").unwrap();
+        assert_eq!(
+            temporary_names(&connection),
+            ["Book/Untitled-01.md", "Book/Untitled.md", "Untitled.md"]
+        );
+
+        move_entry_state(&mut connection, "Book/Untitled-01.md", "Untitled-01.md").unwrap();
+        assert_eq!(
+            read_temporary_name(&connection, "Untitled-01.md").unwrap(),
+            Some(temporary_name("Part/Untitled-01.md", false))
+        );
+
+        for (from, to) in [
+            ("Untitled-01.md", "Shopping list.md"),
+            ("Untitled.md", "untitled.md"),
+        ] {
+            move_entry_state(&mut connection, from, to).unwrap();
+        }
+        assert_eq!(temporary_names(&connection), ["Book/Untitled.md"]);
+
+        // It was removed outside Wordyful, and a document with a chosen name takes its place.
+        move_entry_state(&mut connection, "Untitled.md", "Book/Untitled.md").unwrap();
+        assert!(temporary_names(&connection).is_empty());
     }
 
     /// Version 3 databases were made with and without the table.

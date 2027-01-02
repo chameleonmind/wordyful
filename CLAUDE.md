@@ -48,6 +48,7 @@ Rust commands -> filesystem / SQLite / native platform
 - `src/domain/contracts.ts` — all shared types and port interfaces (`WorkspaceFilesystem`, `MetadataRepository`, `WindowAdapter`, `EditorPort`, `AppError`, etc.). No behavior, just the contract. Read this file first to understand the system's vocabulary.
 - `src/domain/formatting.ts` — the formatting commands with the name and shortcut that every control uses for them. The Format menu in Rust has the same list.
 - `src/domain/markdown.ts` — pure Markdown logic: envelope split (BOM, frontmatter, line endings), supported-subset validation and diagnostics, reassembly, and content hashing.
+- `src/domain/automatic-name.ts` — the name that the opening words give a new document, and whether they are complete. `entry-names.ts` has the rules for the names of files and folders, which Rust checks again.
 - `src/application/` — workflow orchestration against the ports (e.g. `persistence-coordinator.ts` implements the 750ms debounced, conflict-aware, hash-verified autosave state machine; `workspace-controller.ts`, `format-menu.ts`, which keeps the macOS Format menu, Undo and Redo in the Edit menu, and the formatting bar up to date with the text, and runs what is chosen there, `runtime.ts`).
 - `src/adapters/tauri/` — real implementations backed by `@tauri-apps/*` IPC calls. **Only this layer (plus bootstrap) may import `@tauri-apps/*`.**
 - `src/adapters/in-memory/` — deterministic fakes of the same ports, used so application/domain logic and browser tests run without Tauri, a filesystem, or a real database.
@@ -58,14 +59,14 @@ Rust commands -> filesystem / SQLite / native platform
 Key invariants (see `docs/04-system-architecture.md` for full requirement IDs like ARCH-001..009):
 
 - **Local-only**: no network requests, no remote editor assets, no telemetry.
-- **Canonical content is the `.md` file itself.** `.wordyful/workspace.db` (SQLite) holds only disposable state (workspace settings, recent documents, cursor position, scroll, recovery drafts, word count) — its loss or corruption must never block recovering the real document.
+- **Canonical content is the `.md` file itself.** `.wordyful/workspace.db` (SQLite) holds only disposable state (workspace settings, recent documents, cursor position, scroll, recovery drafts, word count, which names are temporary) — its loss or corruption must never block recovering the real document.
 - **Conditional atomic writes**: every write carries an `expectedHash`; if disk content has since diverged, the write is rejected with `EXTERNAL_CONFLICT` rather than clobbering it. Timestamps are hints only; content hashes are the authority. Files with hard links are overwritten in place instead of replaced, so their other names keep up (DATA-006).
 - **Typed IPC**: commands use serializable request/response DTOs wrapped in a `Result<T, AppError>`-shaped pattern; errors normalize to one of the stable `AppErrorCode`s in `src/domain/contracts.ts`. Document bytes never travel as JSON: commands that carry them use the binary frame in `src-tauri/src/frame.rs` and `src/adapters/tauri/frame.ts`, which must change together.
 - Components must not call `@tauri-apps/*` directly — go through the adapter/port.
 
 ## Testing model
 
-- `tests/*.spec.ts` (vitest, jsdom) exercise domain/application logic against in-memory adapters — no Tauri, no real filesystem. The two application specs run in the `node` environment, so a browser global in the workspace controller or the autosave coordinator fails them; timers and frames come from the `Scheduler` port.
+- `tests/*.spec.ts` (vitest, jsdom) exercise domain/application logic against in-memory adapters — no Tauri, no real filesystem. The application specs (`workspace-controller`, `new-documents` and `persistence-coordinator`) run in the `node` environment, so a browser global in the workspace controller or the autosave coordinator fails them; timers and frames come from the `Scheduler` port.
 - `tests/browser/*.spec.ts` (Playwright) drive the actual Vite-served app in a browser; same application workflows but through the real editor/DOM. They run in Chromium, except `*.webkit.spec.ts`, which run in WebKit, the desktop app's engine on macOS. CI runs neither them nor the Rust checks: `.githooks/pre-push` does, on every `git push` from macOS, so don't push with `--no-verify`.
 - `tests/fixtures/markdown/` contains supported vs. unsupported Markdown construct fixtures used to validate the editor's safe-editing subset (unsupported syntax must be detected, not silently mangled).
 - `src-tauri/tests/filesystem_safety.rs` covers Rust-side path containment/atomic-write guarantees directly.

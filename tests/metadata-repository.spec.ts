@@ -67,6 +67,50 @@ describe('recent documents', () => {
   })
 })
 
+describe('temporary names', () => {
+  const name = { contentHash: 'empty', modifiedNs: '10', hadText: false }
+
+  it('asks Rust for the one of a document, and sends it a new one or none', async () => {
+    const calls: unknown[] = []
+    mockIPC((command, args) => {
+      calls.push([command, args])
+      return command === 'get_temporary_name' ? name : undefined
+    })
+    const repository = new TauriMetadataRepository()
+
+    await expect(repository.getTemporaryName('workspace', 'Untitled.md')).resolves.toEqual(name)
+    await repository.setTemporaryName('workspace', 'Untitled.md', name)
+    await repository.setTemporaryName('workspace', 'Untitled.md', null)
+
+    const document = { workspaceId: 'workspace', path: 'Untitled.md' }
+    expect(calls).toEqual([
+      ['get_temporary_name', document],
+      ['set_temporary_name', { ...document, name }],
+      ['set_temporary_name', { ...document, name: null }],
+    ])
+  })
+
+  it('stay in memory when a document moves, but not when it is renamed or trashed', async () => {
+    const repository = new InMemoryMetadataRepository()
+    const stored = (path: string) => repository.getTemporaryName('workspace', path)
+    for (const path of ['A/Untitled.md', 'A/Untitled-01.md'])
+      await repository.setTemporaryName('workspace', path, name)
+
+    await repository.moveDocumentState('workspace', 'A', 'B')
+    await expect(stored('A/Untitled.md')).resolves.toBeNull()
+    await repository.moveDocumentState('workspace', 'B/Untitled.md', 'Untitled.md')
+    await expect(stored('Untitled.md')).resolves.toEqual(name)
+
+    await repository.moveDocumentState('workspace', 'Untitled.md', 'Draft.md')
+    await expect(stored('Untitled.md')).resolves.toBeNull()
+    await expect(stored('Draft.md')).resolves.toBeNull()
+
+    await expect(stored('B/Untitled-01.md')).resolves.toEqual(name)
+    await repository.deleteEntryState('workspace', 'B')
+    await expect(stored('B/Untitled-01.md')).resolves.toBeNull()
+  })
+})
+
 describe('recovery drafts over IPC', () => {
   const described = { path: 'Növel.md', baseHash: 'base', createdAt: 'then', updatedAt: 'now' }
   const markdownBytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x00, 0xff])

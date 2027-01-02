@@ -26,6 +26,8 @@ export interface PersistenceViewState {
 export type ReconcileResult =
   | { kind: 'unchanged' | 'self-write' }
   | { kind: 'reload'; snapshot: FileSnapshot }
+  /** The file was deleted, and there is no text to keep. */
+  | { kind: 'gone' }
   | { kind: 'conflict'; snapshot?: FileSnapshot }
 
 interface CoordinatorOptions {
@@ -36,6 +38,8 @@ interface CoordinatorOptions {
   getScrollTop?: () => number
   debounceMs?: number
   onStateChange?: (state: PersistenceViewState) => void
+  /** The text on disk is that of the editor again, after a save. */
+  onSaved?: () => void
 }
 
 export class PersistenceCoordinator {
@@ -46,6 +50,7 @@ export class PersistenceCoordinator {
   private readonly getScrollTop: () => number
   private readonly debounceMs: number
   private readonly onStateChange?: (state: PersistenceViewState) => void
+  private readonly onSaved?: () => void
   private session?: EditableDocumentSession
   private state: PersistenceViewState = { saveState: 'clean', metadataDegraded: false }
   private timerHandle?: unknown
@@ -66,6 +71,7 @@ export class PersistenceCoordinator {
     this.getScrollTop = options.getScrollTop ?? (() => 0)
     this.debounceMs = options.debounceMs ?? 750
     this.onStateChange = options.onStateChange
+    this.onSaved = options.onSaved
   }
 
   get snapshot(): PersistenceViewState {
@@ -74,6 +80,13 @@ export class PersistenceCoordinator {
 
   get activePath(): RelativePath | undefined {
     return this.session?.path
+  }
+
+  /** The open document as it is on disk, if the editor has nothing that is not saved. */
+  get clean(): { path: RelativePath; snapshot: FileSnapshot; markdown: string } | undefined {
+    if (!this.session || this.state.saveState !== 'clean') return undefined
+    const { path, baseSnapshot: snapshot, envelope } = this.session
+    return { path, snapshot, markdown: decodeBody(snapshot.bytes, envelope) }
   }
 
   activate(session: EditableDocumentSession): void {
@@ -148,6 +161,8 @@ export class PersistenceCoordinator {
     } catch (error) {
       const appError = normalizeAppError(error)
       if (appError.code === 'NOT_FOUND') {
+        if (this.state.saveState === 'clean' && session.baseSnapshot.sizeBytes === 0)
+          return { kind: 'gone' }
         this.cancelTimer()
         this.setState({ saveState: 'conflicted', error: appError })
         return { kind: 'conflict' }
@@ -266,7 +281,7 @@ export class PersistenceCoordinator {
       this.setState({ saveState: 'dirty', error: undefined })
       if (this.deadline <= this.scheduler.now()) void this.startSave()
       else this.schedule()
-    }
+    } else if (result && this.session === session) this.onSaved?.()
     return result
   }
 

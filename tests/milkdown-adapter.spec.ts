@@ -53,7 +53,10 @@ function createTestEditor() {
     return saved.markdown
   }
 
-  function press(key: string, modifiers: { shiftKey?: boolean; altKey?: boolean } = {}) {
+  function press(
+    key: string,
+    modifiers: Pick<KeyboardEventInit, 'shiftKey' | 'altKey' | 'metaKey' | 'ctrlKey'> = {},
+  ) {
     const mac = /Mac/.test(navigator.platform)
     const event = new KeyboardEvent('keydown', {
       key,
@@ -69,6 +72,37 @@ function createTestEditor() {
 
   return { adapter, root, load, markdownNow, press }
 }
+
+describe('MilkdownEditorAdapter.endsInEmptyBlock', () => {
+  const editor = createTestEditor()
+  afterEach(() => editor.adapter.destroy())
+
+  it.each([
+    ['', true],
+    ['Text\n', false],
+    ['- Milk\n-\n', true],
+    ['- Milk\n- Eggs\n', false],
+    ['Text\n\n#\n', true],
+    ['Text\n\n---\n', false],
+  ])('says for %j that it is %s', async (markdown, ends) => {
+    await editor.adapter.mount(editor.root)
+    await editor.adapter.load({ mode: 'editable', documentId: 'Draft.md', markdown })
+    expect(editor.adapter.endsInEmptyBlock()).toBe(ends)
+  })
+
+  it('notices a block that the Markdown does not show', async () => {
+    await editor.load('Title|\n')
+    editor.press('Enter', { metaKey: false, ctrlKey: false })
+    expect(editor.markdownNow()).toBe('Title\n')
+    expect(editor.adapter.endsInEmptyBlock()).toBe(true)
+  })
+
+  it('is false without an editable document', async () => {
+    await editor.adapter.mount(editor.root)
+    await editor.adapter.load({ mode: 'read-only-unsupported', source: '', diagnostics: [] })
+    expect(editor.adapter.endsInEmptyBlock()).toBe(false)
+  })
+})
 
 describe('MilkdownEditorAdapter.load', () => {
   const adapter = new MilkdownEditorAdapter()
