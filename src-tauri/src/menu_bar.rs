@@ -18,8 +18,8 @@ use std::{
 use tauri::{ipc::Channel, menu::MenuEvent, AppHandle, Manager, State, Window, WindowEvent};
 
 /// An item of the menu.
-struct FormattingItem {
-    /// The `FormatMenuItemId` of the page.
+struct OwnItem {
+    /// The `MenuItemId` of the page.
     id: &'static str,
     name: &'static str,
     /// Only shown here: the page gets every key press first and handles these itself.
@@ -27,17 +27,13 @@ struct FormattingItem {
     shortcut: Option<&'static str>,
 }
 
-const fn item(
-    id: &'static str,
-    name: &'static str,
-    shortcut: Option<&'static str>,
-) -> FormattingItem {
-    FormattingItem { id, name, shortcut }
+const fn item(id: &'static str, name: &'static str, shortcut: Option<&'static str>) -> OwnItem {
+    OwnItem { id, name, shortcut }
 }
 
 /// The items, with a line between the groups. They are the same as `formattingItems` in
 /// `src/domain/formatting.ts`, followed by `formattingBarItem`.
-const GROUPS: [&[FormattingItem]; 5] = [
+const GROUPS: [&[OwnItem]; 5] = [
     &[
         item("paragraph", "Paragraph", Some("Cmd+Alt+0")),
         item("heading-1", "Heading 1", Some("Cmd+Alt+1")),
@@ -65,12 +61,12 @@ const GROUPS: [&[FormattingItem]; 5] = [
 ];
 
 /// Take the place of the system's own in the Edit menu.
-const HISTORY: [FormattingItem; 2] = [
+const HISTORY: [OwnItem; 2] = [
     item("undo", "Undo", Some("Cmd+Z")),
     item("redo", "Redo", Some("Cmd+Shift+Z")),
 ];
 
-fn format_items() -> impl Iterator<Item = &'static FormattingItem> {
+fn format_items() -> impl Iterator<Item = &'static OwnItem> {
     GROUPS.into_iter().flatten()
 }
 
@@ -86,18 +82,18 @@ enum FormattingState {
 
 /// How an item looks. By default it is dimmed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-pub struct FormatMenuItem {
+pub struct MenuItemLook {
     enabled: bool,
     state: FormattingState,
     tooltip: Option<String>,
 }
 
 /// How the items look, by the id of each.
-type FormatMenuState = HashMap<String, FormatMenuItem>;
+type MenuState = HashMap<String, MenuItemLook>;
 
 /// What the pages of the open windows want of the menu.
 #[derive(Default)]
-pub struct FormatMenuManager(Mutex<Pages>);
+pub struct MenuManager(Mutex<Pages>);
 
 #[derive(Default)]
 struct Pages {
@@ -109,7 +105,7 @@ struct Pages {
 
 #[derive(Default)]
 struct Page {
-    menu: FormatMenuState,
+    menu: MenuState,
     on_choose: Option<Channel<String>>,
 }
 
@@ -118,7 +114,7 @@ impl Pages {
         self.pages.entry(window_label.to_owned()).or_default()
     }
 
-    fn set_menu(&mut self, window_label: &str, menu: FormatMenuState) {
+    fn set_menu(&mut self, window_label: &str, menu: MenuState) {
         self.page(window_label).menu = menu;
     }
 
@@ -146,12 +142,12 @@ impl Pages {
 
     /// How the menu looks now. Items that are not in here are dimmed.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    fn menu(&self) -> FormatMenuState {
+    fn menu(&self) -> MenuState {
         if self.focused.is_none() {
             // A system dialog may be in front, and does not say whether it has something to undo.
-            let available = FormatMenuItem {
+            let available = MenuItemLook {
                 enabled: true,
-                ..FormatMenuItem::default()
+                ..MenuItemLook::default()
             };
             return HISTORY
                 .iter()
@@ -164,7 +160,7 @@ impl Pages {
     }
 }
 
-impl FormatMenuManager {
+impl MenuManager {
     fn pages(&self) -> MutexGuard<'_, Pages> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -175,10 +171,10 @@ impl FormatMenuManager {
 /// Neither command is `async`, so both run on the main thread, in order with the events on which
 /// a window is released.
 #[tauri::command]
-pub fn set_format_menu_items(
+pub fn set_menu_items(
     window: Window,
-    manager: State<'_, FormatMenuManager>,
-    items: FormatMenuState,
+    manager: State<'_, MenuManager>,
+    items: MenuState,
 ) -> Result<(), AppError> {
     manager.pages().set_menu(window.label(), items);
     refresh(window.app_handle());
@@ -187,9 +183,9 @@ pub fn set_format_menu_items(
 
 /// Has the window's page told which item was chosen while the window is in front.
 #[tauri::command]
-pub fn register_format_menu_handler(
+pub fn register_menu_handler(
     window: Window,
-    manager: State<'_, FormatMenuManager>,
+    manager: State<'_, MenuManager>,
     on_choose: Channel<String>,
 ) -> Result<(), AppError> {
     manager.pages().register(window.label(), on_choose);
@@ -199,7 +195,7 @@ pub fn register_format_menu_handler(
 /// Shows the state of another window when it comes to the front.
 pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
     if let WindowEvent::Focused(focused) = event {
-        let manager = window.state::<FormatMenuManager>();
+        let manager = window.state::<MenuManager>();
         manager.pages().focus(window.label(), *focused);
         refresh(window.app_handle());
     }
@@ -213,7 +209,7 @@ pub(crate) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
     else {
         return;
     };
-    let manager = app.state::<FormatMenuManager>();
+    let manager = app.state::<MenuManager>();
     let (no_window, on_choose) = {
         let pages = manager.pages();
         let on_choose = pages.in_front().and_then(|page| page.on_choose.clone());
@@ -229,9 +225,7 @@ pub(crate) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
 
 /// Forgets a window that closed or whose page is gone.
 pub(crate) fn release_window(app: &AppHandle, window_label: &str) {
-    app.state::<FormatMenuManager>()
-        .pages()
-        .release(window_label);
+    app.state::<MenuManager>().pages().release(window_label);
     refresh(app);
 }
 
@@ -240,17 +234,14 @@ pub(crate) fn release_window(app: &AppHandle, window_label: &str) {
 fn refresh(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
-        let menu = app.state::<FormatMenuManager>().pages().menu();
+        let menu = app.state::<MenuManager>().pages().menu();
         macos::show(&menu);
     }
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos {
-    use super::{
-        format_items, FormatMenuItem, FormatMenuState, FormattingItem, FormattingState, GROUPS,
-        HISTORY,
-    };
+    use super::{format_items, FormattingState, MenuItemLook, MenuState, OwnItem, GROUPS, HISTORY};
     use objc2::{rc::Retained, runtime::Sel, sel, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSAccessibility, NSApplication, NSControlStateValueMixed, NSControlStateValueOff,
@@ -266,14 +257,14 @@ pub(crate) mod macos {
     const EDIT_TITLE: &str = "Edit";
 
     /// An item that is dimmed until a page says how it looks.
-    fn menu_item(app: &AppHandle, item: &FormattingItem) -> tauri::Result<MenuItem<Wry>> {
+    fn menu_item(app: &AppHandle, item: &OwnItem) -> tauri::Result<MenuItem<Wry>> {
         // Not a `CheckMenuItem`: it flips its own check mark when it is chosen, and has no dash.
         MenuItem::with_id(app, item.id, item.name, false, item.shortcut)
     }
 
     /// The menu bar that Tauri gives an app without one, with the Format menu after Edit, and with
     /// Undo and Redo of our own.
-    pub(crate) fn menu_bar(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         let format = Submenu::new(app, TITLE, true)?;
         for (index, group) in GROUPS.iter().enumerate() {
             if index > 0 {
@@ -300,7 +291,7 @@ pub(crate) mod macos {
     }
 
     /// Puts an item of our own where the menu has the system's item of the same name.
-    fn replace(menu: &Submenu<Wry>, item: &FormattingItem) -> tauri::Result<()> {
+    fn replace(menu: &Submenu<Wry>, item: &OwnItem) -> tauri::Result<()> {
         let is_same = |entry: &MenuItemKind<Wry>| {
             entry
                 .as_predefined_menuitem()
@@ -368,7 +359,7 @@ pub(crate) mod macos {
     }
 
     /// Changes the items through AppKit, because Tauri has neither the dash nor tooltips.
-    pub(super) fn show(state: &FormatMenuState) {
+    pub(super) fn show(state: &MenuState) {
         let Some(main_thread) = MainThreadMarker::new() else {
             return;
         };
@@ -382,7 +373,7 @@ pub(crate) mod macos {
         }
     }
 
-    fn show_item(menu: &NSMenu, item: &FormattingItem, look: Option<&FormatMenuItem>) {
+    fn show_item(menu: &NSMenu, item: &OwnItem, look: Option<&MenuItemLook>) {
         let Some(menu_item) = menu.itemWithTitle(&NSString::from_str(item.name)) else {
             return;
         };
@@ -405,8 +396,8 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    fn bold(state: FormattingState) -> FormatMenuState {
-        let look = FormatMenuItem {
+    fn bold(state: FormattingState) -> MenuState {
+        let look = MenuItemLook {
             enabled: true,
             state,
             tooltip: None,
@@ -459,7 +450,7 @@ mod tests {
         pages.set_menu("main", bold(FormattingState::Active));
         pages.focus("main", true);
         pages.release("main");
-        assert_eq!(pages.menu(), FormatMenuState::default());
+        assert_eq!(pages.menu(), MenuState::default());
 
         // After a reload, the window is still in front when its new page reports.
         pages.set_menu("main", bold(FormattingState::Mixed));
@@ -512,7 +503,7 @@ mod tests {
             "bold": { "enabled": true, "state": "mixed", "tooltip": null },
             "quote": { "enabled": false, "state": "inactive", "tooltip": "Turn the list off." },
         });
-        let read: FormatMenuState = serde_json::from_value(sent).unwrap();
+        let read: MenuState = serde_json::from_value(sent).unwrap();
         assert_eq!(read["bold"], bold(FormattingState::Mixed)["bold"]);
         assert_eq!(read["quote"].tooltip.as_deref(), Some("Turn the list off."));
     }

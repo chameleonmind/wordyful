@@ -14,7 +14,7 @@ export interface FormattingItem {
 
 /**
  * All of them, in the order of the Format menu. That menu is built in Rust, before there is a page.
- * A test in `src-tauri/src/format_menu.rs` fails if its items are not the same.
+ * A test in `src-tauri/src/menu_bar.rs` fails if its items are not the same.
  */
 export const formattingItems: readonly FormattingItem[] = [
   {

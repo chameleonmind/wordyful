@@ -5,14 +5,14 @@ import { formattingItems, shortcutLabel, styleOf } from '../domain/formatting'
 import { GAP, placeBeside, useFollowText, WINDOW_MARGIN } from './beside-text'
 import { focusVisibly, moveFocus } from './move-focus'
 
-import type { EditorPort, FormatMenuState, FormattingId, Unsubscribe } from '../domain/contracts'
+import type { EditorPort, MenuState, FormattingId, Unsubscribe } from '../domain/contracts'
 import type { FormattingItem } from '../domain/formatting'
 
 /** The controls for the text, next to it. Render it with `v-if`. */
 const props = defineProps<{
   editor: EditorPort
   /** How the controls look. They are the same as in the Format menu. */
-  items: FormatMenuState
+  items: MenuState
   /** Where the title bar ends in the window. */
   getTop: () => number
 }>()

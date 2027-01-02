@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { choose, menu } from './format-menu-support'
+import { choose, menu } from './menu-bar-support'
 import {
   barOf,
   boxOf,

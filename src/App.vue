@@ -11,7 +11,7 @@ import {
 } from 'vue'
 
 import { MilkdownEditorAdapter } from './adapters/milkdown/milkdown-adapter'
-import { connectFormatMenu } from './application/format-menu'
+import { connectMenuBar } from './application/menu-bar'
 import { createApplicationRuntime } from './application/runtime'
 import { WorkspaceController } from './application/workspace-controller'
 import ConflictDialog from './components/ConflictDialog.vue'
@@ -29,7 +29,7 @@ import { useTitleBarFade } from './components/title-bar-fade'
 import { useDragBehindOverlay, useWindowControls } from './components/title-bar-window'
 
 import type { ApplicationState } from './application/workspace-controller'
-import type { FormatMenuState, LinkRequest } from './domain/contracts'
+import type { MenuState, LinkRequest } from './domain/contracts'
 
 const editorRoot = ref<HTMLElement>()
 const titleBar = ref<InstanceType<typeof TitleBar>>()
@@ -42,7 +42,7 @@ const defaultEditorError = ref('')
 const newDocumentError = ref('')
 const linkRequest = shallowRef<LinkRequest | null>(null)
 const linkError = ref('')
-const formatting = shallowRef<FormatMenuState>()
+const formatting = shallowRef<MenuState>()
 
 const port = new MilkdownEditorAdapter()
 const runtime = createApplicationRuntime()
@@ -57,10 +57,10 @@ const controller = markRaw(
   }),
 )
 const state = ref<ApplicationState>(controller.current)
-const formatMenu = connectFormatMenu({
+const menuBar = connectMenuBar({
   editor: port,
   fieldHistory: runtime.fieldHistory,
-  menu: runtime.formatMenu,
+  menu: runtime.menuBar,
   scheduler: runtime.scheduler,
   readOnly: () => state.value.screen === 'document-read-only',
   onShow: (items) => {
@@ -109,7 +109,7 @@ const { shown: formattingBarShown, close: closeFormattingBar } = useFormattingBa
   editor: port,
   bar: formattingBar,
   allowed: () => !navigatorOpen.value && !settingsOpen.value && !modalOpen.value,
-  refresh: formatMenu.refresh,
+  refresh: menuBar.refresh,
 })
 
 const hasWindowControls = useWindowControls(runtime.window, {
@@ -118,7 +118,7 @@ const hasWindowControls = useWindowControls(runtime.window, {
 })
 useDragBehindOverlay(runtime.window, () => titleBar.value?.bottom() ?? 0)
 
-watch(() => state.value.screen, formatMenu.update)
+watch(() => state.value.screen, menuBar.update)
 
 // The editor cannot take focus while a modal is open, so it does once the last one is gone.
 // With a drawer open, focus goes back to the control in it that had it.
@@ -267,7 +267,7 @@ onMounted(async () => {
 onBeforeUnmount(async () => {
   unsubscribeState()
   unsubscribeLinkRequest()
-  formatMenu.dispose()
+  menuBar.dispose()
   controller.dispose()
   window.removeEventListener('keydown', onWindowKeydown)
   await port.destroy()
@@ -397,7 +397,7 @@ onBeforeUnmount(async () => {
         :editor="port"
         :items="formatting"
         :get-top="() => titleBar?.bottom() ?? 0"
-        @choose="formatMenu.choose"
+        @choose="menuBar.choose"
         @close="closeFormattingBar"
       />
       <LinkPopover

@@ -1,8 +1,8 @@
 pub mod error;
 mod file_metadata;
 pub mod filesystem_safety;
-mod format_menu;
 mod frame;
+mod menu_bar;
 pub mod metadata;
 mod quit;
 mod window_controls;
@@ -45,23 +45,23 @@ pub fn context() -> tauri::Context {
 pub fn builder() -> tauri::Builder<tauri::Wry> {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(format_menu::macos::menu_bar);
+    let builder = builder.menu(menu_bar::macos::build);
     builder
-        .manage(format_menu::FormatMenuManager::default())
+        .manage(menu_bar::MenuManager::default())
         .manage(workspace::WorkspaceManager::default())
         .manage(quit::QuitManager::default())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             {
                 quit::macos::intercept(app.handle());
-                format_menu::macos::add_icons();
+                menu_bar::macos::add_icons();
             }
             windows::start(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| {
             windows::on_window_event(window, event);
-            format_menu::on_window_event(window, event);
+            menu_bar::on_window_event(window, event);
             let manager = window.state::<workspace::WorkspaceManager>();
             match event {
                 WindowEvent::Destroyed => release_window(window.app_handle(), window.label()),
@@ -73,7 +73,7 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
                 _ => {}
             }
         })
-        .on_menu_event(|app, event| format_menu::on_menu_event(app, &event))
+        .on_menu_event(|app, event| menu_bar::on_menu_event(app, &event))
         // A page that starts loading replaces the one that knew the window's session.
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Started {
@@ -122,8 +122,8 @@ pub fn builder() -> tauri::Builder<tauri::Wry> {
             metadata::discard_recovery_draft,
             metadata::list_recent_workspaces,
             metadata::forget_recent_workspace,
-            format_menu::set_format_menu_items,
-            format_menu::register_format_menu_handler,
+            menu_bar::set_menu_items,
+            menu_bar::register_menu_handler,
             quit::register_quit_handler,
             quit::answer_quit,
             window_controls::set_window_controls_visible,
@@ -136,7 +136,7 @@ fn release_window(app: &AppHandle, window_label: &str) {
     app.state::<workspace::WorkspaceManager>()
         .release_window(window_label);
     quit::release_window(app, window_label);
-    format_menu::release_window(app, window_label);
+    menu_bar::release_window(app, window_label);
 }
 
 #[cfg(test)]

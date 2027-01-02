@@ -4,43 +4,43 @@ import type {
   EditorCommand,
   EditorPort,
   FieldHistory,
-  FormatMenu,
-  FormatMenuItem,
-  FormatMenuItemId,
-  FormatMenuState,
+  MenuBar,
+  MenuItemLook,
+  MenuItemId,
+  MenuState,
   FormattingId,
   HistoryId,
   Scheduler,
 } from '../domain/contracts'
 
-interface FormatMenuOptions {
+interface MenuBarOptions {
   editor: EditorPort
   /** Undo and Redo go here while a text field outside the document has the focus. */
   fieldHistory: FieldHistory
-  menu: FormatMenu
+  menu: MenuBar
   scheduler: Scheduler
   /** Whether the open document cannot be edited. Call `update` when this changes. */
   readOnly: () => boolean
   /** Hears how the menu looks, for other controls that offer the same. */
-  onShow: (state: FormatMenuState) => void
+  onShow: (state: MenuState) => void
 }
 
-const isHistoryId = (id: FormatMenuItemId): id is HistoryId => id === 'undo' || id === 'redo'
+const isHistoryId = (id: MenuItemId): id is HistoryId => id === 'undo' || id === 'redo'
 
 /**
  * Keeps the Format menu, and Undo and Redo in the Edit menu, up to date with the text, and runs what
  * the writer chooses there.
  */
-export function connectFormatMenu({
+export function connectMenuBar({
   editor,
   fieldHistory,
   menu,
   scheduler,
   readOnly,
   onShow,
-}: FormatMenuOptions): {
+}: MenuBarOptions): {
   /** Runs an item for the text, as if the writer chose it in the menu. */
-  choose: (id: FormatMenuItemId) => void
+  choose: (id: MenuItemId) => void
   /** Has the next frame look at everything again. */
   update: () => void
   /** Does so now. */
@@ -51,7 +51,7 @@ export function connectFormatMenu({
   let waiting = false
   let disposed = false
 
-  function itemFor(command: EditorCommand): FormatMenuItem {
+  function itemFor(command: EditorCommand): MenuItemLook {
     const accepts = editor.acceptsCommands()
     // Where there is no text to edit, a reason would only be in the way.
     const reason = accepts || readOnly() ? editor.unavailableReason(command) : undefined
@@ -62,7 +62,7 @@ export function connectFormatMenu({
     }
   }
 
-  function historyItemFor(id: HistoryId): FormatMenuItem {
+  function historyItemFor(id: HistoryId): MenuItemLook {
     const enabled = editor.acceptsCommands()
       ? editor.unavailableReason({ type: id }) === undefined
       : fieldHistory.can(id)
@@ -75,9 +75,9 @@ export function connectFormatMenu({
     if (disposed) return
     const formatting = Object.fromEntries(
       formattingItems.map(({ id, command }) => [id, itemFor(command)]),
-    ) as Record<FormattingId, FormatMenuItem>
+    ) as Record<FormattingId, MenuItemLook>
     const accepts = editor.acceptsCommands()
-    const state: FormatMenuState = {
+    const state: MenuState = {
       ...formatting,
       // Without text to edit, the reason is the same for everything.
       'formatting-bar': {
@@ -102,7 +102,7 @@ export function connectFormatMenu({
     scheduler.nextFrame(refresh)
   }
 
-  function choose(id: FormatMenuItemId) {
+  function choose(id: MenuItemId) {
     // The controls can be a moment behind the text.
     if (!editor.acceptsCommands()) {
       if (isHistoryId(id)) fieldHistory.run(id)

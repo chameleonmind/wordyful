@@ -1,14 +1,14 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { InMemoryFormatMenu } from '../src/adapters/in-memory/format-menu'
+import { InMemoryMenuBar } from '../src/adapters/in-memory/menu-bar'
 import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
-import { connectFormatMenu } from '../src/application/format-menu'
+import { connectMenuBar } from '../src/application/menu-bar'
 
 import type { EditorPort, FieldHistory } from '../src/domain/contracts'
 
-/** `format-menu.spec.ts` has the menu with the real editor. This one runs without a browser. */
-describe('connectFormatMenu without a page', () => {
+/** `menu-bar.spec.ts` has the menu with the real editor. This one runs without a browser. */
+describe('connectMenuBar without a page', () => {
   const editor = {
     acceptsCommands: vi.fn(() => true),
     commandState: vi.fn<EditorPort['commandState']>(() => 'inactive'),
@@ -22,15 +22,15 @@ describe('connectFormatMenu without a page', () => {
     run: vi.fn<FieldHistory['run']>(),
     onChange: vi.fn<FieldHistory['onChange']>(() => () => undefined),
   }
-  let menu: InMemoryFormatMenu
+  let menu: InMemoryMenuBar
   let scheduler: InMemoryScheduler
-  let connection: ReturnType<typeof connectFormatMenu>
+  let connection: ReturnType<typeof connectMenuBar>
 
   beforeEach(() => {
     vi.clearAllMocks()
-    menu = new InMemoryFormatMenu()
+    menu = new InMemoryMenuBar()
     scheduler = new InMemoryScheduler()
-    connection = connectFormatMenu({
+    connection = connectMenuBar({
       editor: editor as unknown as EditorPort,
       fieldHistory,
       menu,

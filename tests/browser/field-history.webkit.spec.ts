@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { choose, expectHistory, openWithMenu } from './format-menu-support'
+import { choose, expectHistory, openWithMenu } from './menu-bar-support'
 
 import type { Page } from '@playwright/test'
 
