@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { openNavigator, serveWith } from './support'
+import { conflictOnNextSave, openNavigator, serveWith } from './support'
 
 import type { Page } from '@playwright/test'
 
@@ -19,6 +19,17 @@ async function startDocument(page: Page) {
   await page.getByRole('button', { name: 'New document' }).click()
   await expect(nameOf(page)).toHaveText('Untitled.md')
 }
+
+const refusal = 'Wordyful no longer has permission to access this item.'
+/** No document can be created until the page has `window.allowed`. */
+const refuseDocuments = (page: Page) =>
+  serveWith(page, '/src/adapters/in-memory/workspace.ts', (source) =>
+    source.replace(
+      /async createDocument\(workspaceId, path\) \{/,
+      (found) =>
+        `${found} if (!window.allowed) throw { code: 'PERMISSION_DENIED', message: '${refusal}' };`,
+    ),
+  )
 
 test('a new document opens without asking for a name, in the selected folder', async ({ page }) => {
   await startDocument(page)
@@ -86,6 +97,202 @@ test('a new document that stays empty goes when another one opens', async ({ pag
   await expect(entry(page, 'Drafts/Untitled.md')).toHaveCount(0)
 })
 
+test.describe('the shortcut', () => {
+  async function start(page: Page) {
+    await page.goto('/')
+    await expect(editorOf(page)).toBeFocused()
+  }
+
+  test('creates a document next to the open one, once', async ({ page }) => {
+    await start(page)
+    await page.keyboard.press('Meta+n')
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(editorOf(page)).toBeFocused()
+    await expect(editorOf(page)).toHaveText('')
+    // This one is still empty, so it only keeps the caret.
+    await page.keyboard.press('Meta+n')
+    await page.keyboard.type('Ideas')
+    await expect(editorOf(page)).toHaveText('Ideas')
+    await openNavigator(page)
+    await expect(entry(page, 'Drafts/Untitled.md')).toBeVisible()
+    await expect(page.locator('[data-entry-path*="Untitled"]')).toHaveCount(1)
+  })
+
+  test('uses the folder that is selected in the open navigator', async ({ page }) => {
+    await start(page)
+    await openNavigator(page)
+    await entry(page, 'Research').click()
+    await page.keyboard.press('Meta+n')
+    await expect(navigator(page)).toHaveCount(0)
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(editorOf(page)).toBeFocused()
+    await openNavigator(page)
+    await expect(selected(page)).toHaveAttribute('data-entry-path', 'Research/Untitled.md')
+  })
+
+  test('goes from the workspace settings to the new document', async ({ page }) => {
+    await start(page)
+    const settings = page.getByRole('complementary', { name: 'Workspace settings' })
+    await page.keyboard.press('Meta+,')
+    await expect(settings).toBeVisible()
+    await page.keyboard.press('Meta+n')
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(settings).toHaveCount(0)
+    await expect(editorOf(page)).toBeFocused()
+  })
+
+  test('goes from the link popover to the new document', async ({ page }) => {
+    await start(page)
+    const word = editorOf(page).locator('p').first()
+    await word.dblclick({ position: { x: 5, y: 10 } })
+    await expect(page.getByRole('toolbar', { name: 'Formatting bar' })).toBeVisible()
+    await page.keyboard.press('Meta+k')
+    await expect(page.getByLabel('Link destination')).toBeFocused()
+    await page.keyboard.press('Meta+n')
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(page.getByRole('dialog', { name: 'Link' })).toHaveCount(0)
+    await expect(editorOf(page)).toBeFocused()
+  })
+
+  test('works in a read-only document', async ({ page }) => {
+    await serveWith(page, '/src/application/runtime.ts', (source) =>
+      source.replace(
+        /lastDocumentPath: "[^"]*"/,
+        'lastDocumentPath: "Research/Imported document.md"',
+      ),
+    )
+    await page.goto('/')
+    await expect(page.getByRole('heading', { name: 'This document is protected' })).toBeVisible()
+    await page.keyboard.press('Meta+n')
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(editorOf(page)).toBeFocused()
+    await openNavigator(page)
+    await entry(page, 'Research').click()
+    await expect(entry(page, 'Research/Untitled.md')).toBeVisible()
+  })
+
+  test('says in the navigator why it could not create one', async ({ page }) => {
+    await refuseDocuments(page)
+    await start(page)
+    await page.keyboard.press('Meta+n')
+    await expect(navigator(page).getByRole('alert')).toHaveText(refusal)
+    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+  })
+
+  test('takes the key of each system, on every keyboard layout', async ({ page }) => {
+    await start(page)
+    type Keys = Record<string, string | number | boolean>
+    /** Whether the page took the key. */
+    const press = (keys: Keys) =>
+      editorOf(page).evaluate((editor, init: Keys) => {
+        const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })
+        return !editor.dispatchEvent(event)
+      }, keys)
+    // On a Mac, this moves the caret down a line.
+    expect(await press({ key: 'n', keyCode: 78, ctrlKey: true })).toBe(false)
+    expect(await press({ key: 'n', keyCode: 78, metaKey: true, shiftKey: true })).toBe(false)
+    expect(await press({ key: 'n', keyCode: 78, metaKey: true, altKey: true })).toBe(false)
+    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+    expect(await press({ key: 'т', keyCode: 78, metaKey: true })).toBe(true)
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+
+    await page.addInitScript(() =>
+      Object.defineProperty(navigator, 'platform', { get: () => 'Win32' }),
+    )
+    await start(page)
+    expect(await press({ key: 'n', keyCode: 78, metaKey: true })).toBe(false)
+    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+    expect(await press({ key: 'n', keyCode: 78, ctrlKey: true })).toBe(true)
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+  })
+
+  test('does nothing on the welcome screen', async ({ page }) => {
+    await serveWith(page, '/src/application/runtime.ts', (source) =>
+      source.replace(/autoOpen: true/, 'autoOpen: false'),
+    )
+    const errors: Error[] = []
+    page.on('pageerror', (error) => errors.push(error))
+    await page.goto('/')
+    const heading = page.getByRole('heading', { name: 'Your words, in your folder.' })
+    await expect(heading).toBeVisible()
+    await page.keyboard.press('Meta+n')
+    await page.waitForTimeout(200)
+    await expect(heading).toBeVisible()
+    await expect(editorOf(page)).toHaveCount(0)
+    expect(errors).toEqual([])
+  })
+
+  test('does nothing while a dialog is open', async ({ page }) => {
+    await serveWith(page, '/src/adapters/in-memory/metadata.ts', (source) =>
+      source.replace(
+        /async getRecoveryDraft\(_?workspaceId, path\) \{/,
+        (found) =>
+          `${found} if (path.startsWith('Drafts/A')) return { path, baseHash: '', markdownBytes: new TextEncoder().encode('Recovered'), createdAt: '', updatedAt: '' };`,
+      ),
+    )
+    await page.goto('/')
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+    await page.keyboard.press('Meta+n')
+    await page.waitForTimeout(200)
+    await expect(dialog).toBeVisible()
+    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+  })
+
+  test('leaves the dialog of a document that was still loading to the writer', async ({ page }) => {
+    await serveWith(page, '/src/adapters/in-memory/metadata.ts', (source) =>
+      source.replace(
+        /async getRecoveryDraft\(_?workspaceId, path\) \{/,
+        (found) =>
+          `${found} if (path.startsWith('Drafts/A')) { await new Promise((resolve) => (window.goOn = resolve)); return { path, baseHash: '', markdownBytes: new TextEncoder().encode('Recovered'), createdAt: '', updatedAt: '' }; }`,
+      ),
+    )
+    await page.goto('/')
+    await page.waitForFunction(() => 'goOn' in window)
+    await page.keyboard.press('Meta+n')
+    await page.evaluate(() => (window as unknown as { goOn: () => void }).goOn())
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+    await page.waitForTimeout(200)
+    await expect(dialog).toBeVisible()
+    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+    await expect(navigator(page)).toHaveCount(0)
+  })
+
+  test('keeps what is typed while the new document is created', async ({ page }) => {
+    await serveWith(page, '/src/adapters/in-memory/workspace.ts', (source) =>
+      source.replace(
+        /async createDocument\(workspaceId, path\) \{/,
+        (found) => `${found} await new Promise((resolve) => (window.goOn = resolve));`,
+      ),
+    )
+    await start(page)
+    await page.keyboard.press('Meta+n')
+    await page.waitForFunction(() => 'goOn' in window)
+    await page.keyboard.type('TYPED_ON ')
+    await page.evaluate(() => (window as unknown as { goOn: () => void }).goOn())
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await openNavigator(page)
+    await entry(page, 'Drafts/A portable chapter.md').click()
+    await expect(editorOf(page)).toContainText('TYPED_ON')
+  })
+
+  test('asks about an unresolved conflict again', async ({ page }) => {
+    await start(page)
+    await conflictOnNextSave(page)
+    await page.keyboard.type('LOCAL_WORDS ')
+    const dialog = page.getByRole('dialog', { name: 'This document changed on disk' })
+    await expect(dialog).toBeVisible({ timeout: 3_000 })
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+
+    await page.keyboard.press('Meta+n')
+    await expect(dialog).toBeVisible()
+    await expect(navigator(page)).toHaveCount(0)
+    await expect(editorOf(page)).toContainText('LOCAL_WORDS')
+  })
+})
+
 test.describe('without an open document', () => {
   test.beforeEach(({ page }) =>
     serveWith(page, '/src/application/runtime.ts', (source) =>
@@ -104,23 +311,25 @@ test.describe('without an open document', () => {
     await expect(entry(page, 'Untitled.md')).toHaveAttribute('aria-selected', 'true')
   })
 
+  test('the shortcut creates one at the top, too', async ({ page }) => {
+    await page.goto('/')
+    await expect(create(page)).toBeVisible()
+    await page.keyboard.press('Meta+n')
+    await expect(editorOf(page)).toBeFocused()
+    await openNavigator(page)
+    await expect(entry(page, 'Untitled.md')).toBeVisible()
+  })
+
   test('both places say why one could not be created', async ({ page }) => {
-    const message = 'Wordyful no longer has permission to access this item.'
-    await serveWith(page, '/src/adapters/in-memory/workspace.ts', (source) =>
-      source.replace(
-        /async createDocument\(workspaceId, path\) \{/,
-        (found) =>
-          `${found} if (!window.allowed) throw { code: 'PERMISSION_DENIED', message: '${message}' };`,
-      ),
-    )
+    await refuseDocuments(page)
     await page.goto('/')
     await create(page).click()
-    await expect(page.getByRole('alert')).toHaveText(message)
+    await expect(page.getByRole('alert')).toHaveText(refusal)
     await expect(create(page)).toBeFocused()
 
     await openNavigator(page)
     await page.getByRole('button', { name: 'New document', exact: true }).click()
-    await expect(navigator(page).getByRole('alert')).toHaveText(message)
+    await expect(navigator(page).getByRole('alert')).toHaveText(refusal)
 
     await page.evaluate(() => Object.assign(window, { allowed: true }))
     await page.getByRole('button', { name: 'New document', exact: true }).click()

@@ -239,7 +239,7 @@ export interface WindowAdapter {
 }
 
 /** How an item of the menu looks, or the control for the same command in the formatting bar. */
-export interface FormatMenuItem {
+export interface MenuItemLook {
   enabled: boolean
   /** A check mark for `active`, a dash for `mixed`. */
   state: FormattingState
@@ -250,20 +250,20 @@ export interface FormatMenuItem {
 /** Undo and Redo. The system lists them in the Edit menu, so `formattingItems` has neither. */
 export type HistoryId = 'undo' | 'redo'
 
-/** `formatting-bar` shows the formatting bar. It is not a command for the text. */
-export type FormatMenuItemId = FormattingId | HistoryId | 'formatting-bar'
+/** `formatting-bar` shows the formatting bar. Neither that nor `new-document` is for the text. */
+export type MenuItemId = FormattingId | HistoryId | 'formatting-bar' | 'new-document'
 
-export type FormatMenuState = Record<FormatMenuItemId, FormatMenuItem>
+export type MenuState = Record<MenuItemId, MenuItemLook>
 
 /**
- * The menu of the system that lists the formatting commands, with Undo and Redo from the Edit menu.
- * Only macOS has one.
+ * The items of our own in the menu bar of the system: the Format menu, Undo and Redo in the Edit
+ * menu, and New Document in the File menu. Only macOS has one.
  */
-export interface FormatMenu {
-  /** Has the menu look like this whenever this window is in front. Until then it is dimmed. */
-  show(state: FormatMenuState): Promise<void>
+export interface MenuBar {
+  /** Has the items look like this whenever this window is in front. Until then they are dimmed. */
+  show(state: MenuState): Promise<void>
   /** Runs `handler` when the writer chooses an item while this window is in front. */
-  onChoose(handler: (id: FormatMenuItemId) => void): Unsubscribe
+  onChoose(handler: (id: MenuItemId) => void): Unsubscribe
 }
 
 /**

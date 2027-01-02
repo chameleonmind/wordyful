@@ -1,10 +1,10 @@
 import { BrowserFieldHistory } from '../adapters/browser-field-history'
 import { BrowserScheduler } from '../adapters/browser-scheduler'
 import { BrowserWindowAdapter } from '../adapters/browser-window'
-import { InMemoryFormatMenu } from '../adapters/in-memory/format-menu'
+import { InMemoryMenuBar } from '../adapters/in-memory/menu-bar'
 import { InMemoryMetadataRepository } from '../adapters/in-memory/metadata'
 import { InMemoryWorkspaceFilesystem } from '../adapters/in-memory/workspace'
-import { TauriFormatMenu } from '../adapters/tauri/format-menu'
+import { TauriMenuBar } from '../adapters/tauri/menu-bar'
 import { TauriMetadataRepository } from '../adapters/tauri/metadata'
 import { TauriWindowAdapter } from '../adapters/tauri/window'
 import { TauriWorkspaceFilesystem } from '../adapters/tauri/workspace'
@@ -13,7 +13,7 @@ import { defaultWorkspaceSettings } from '../domain/contracts'
 
 import type {
   FieldHistory,
-  FormatMenu,
+  MenuBar,
   MetadataRepository,
   Scheduler,
   WindowAdapter,
@@ -24,7 +24,7 @@ export interface ApplicationRuntime {
   filesystem: WorkspaceFilesystem
   metadata: MetadataRepository
   window: WindowAdapter
-  formatMenu: FormatMenu
+  menuBar: MenuBar
   fieldHistory: FieldHistory
   scheduler: Scheduler
   /** Whether this window starts with the last used workspace. */
@@ -43,7 +43,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
       filesystem: new TauriWorkspaceFilesystem(),
       metadata: new TauriMetadataRepository(),
       window,
-      formatMenu: new TauriFormatMenu(),
+      menuBar: new TauriMenuBar(),
       fieldHistory: new BrowserFieldHistory(),
       scheduler: new BrowserScheduler(),
       autoOpen: window.openedAtLaunch,
@@ -78,7 +78,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
       ],
     }),
     window: new BrowserWindowAdapter(),
-    formatMenu: new InMemoryFormatMenu(),
+    menuBar: new InMemoryMenuBar(),
     fieldHistory: new BrowserFieldHistory(),
     scheduler: new BrowserScheduler(),
     autoOpen: true,

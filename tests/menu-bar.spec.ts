@@ -1,17 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { InMemoryFormatMenu } from '../src/adapters/in-memory/format-menu'
+import { InMemoryMenuBar } from '../src/adapters/in-memory/menu-bar'
 import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
 import { MilkdownEditorAdapter } from '../src/adapters/milkdown/milkdown-adapter'
-import { connectFormatMenu } from '../src/application/format-menu'
+import { connectMenuBar } from '../src/application/menu-bar'
 import { formattingItems, styleOf } from '../src/domain/formatting'
 
-import type {
-  FieldHistory,
-  FormatMenuItemId,
-  FormatMenuState,
-  FormattingId,
-} from '../src/domain/contracts'
+import type { FieldHistory, MenuItemId, MenuState, FormattingId } from '../src/domain/contracts'
 
 // With the focus the editor scrolls to the selection and draws the caret. jsdom has no layout.
 Object.assign(Range.prototype, {
@@ -20,7 +15,7 @@ Object.assign(Range.prototype, {
 })
 HTMLCanvasElement.prototype.getContext = () => null
 
-describe('connectFormatMenu', () => {
+describe('connectMenuBar', () => {
   const root = document.createElement('div')
   const field = document.createElement('input')
   const fieldHistory = {
@@ -28,12 +23,12 @@ describe('connectFormatMenu', () => {
     run: vi.fn<FieldHistory['run']>(),
     onChange: () => () => undefined,
   }
-  const onShow = vi.fn<(state: FormatMenuState) => void>()
+  const onShow = vi.fn<(state: MenuState) => void>()
   let readOnly = false
   let editor: MilkdownEditorAdapter
-  let menu: InMemoryFormatMenu
+  let menu: InMemoryMenuBar
   let scheduler: InMemoryScheduler
-  let connection: ReturnType<typeof connectFormatMenu>
+  let connection: ReturnType<typeof connectMenuBar>
 
   beforeEach(async () => {
     document.body.append(root, field)
@@ -41,14 +36,16 @@ describe('connectFormatMenu', () => {
     fieldHistory.can.mockReset().mockReturnValue(false)
     fieldHistory.run.mockReset()
     editor = new MilkdownEditorAdapter()
-    menu = new InMemoryFormatMenu()
+    menu = new InMemoryMenuBar()
     scheduler = new InMemoryScheduler()
-    connection = connectFormatMenu({
+    connection = connectMenuBar({
       editor,
       fieldHistory,
       menu,
       scheduler,
       readOnly: () => readOnly,
+      canCreateDocument: () => false,
+      createDocument: () => {},
       onShow,
     })
     await editor.mount(root)
@@ -76,7 +73,7 @@ describe('connectFormatMenu', () => {
     const saved = editor.serialize()
     return saved.ok ? saved.markdown : saved.reason
   }
-  const item = (id: FormatMenuItemId) => menu.shown.at(-1)![id]
+  const item = (id: MenuItemId) => menu.shown.at(-1)![id]
   const enabled = () =>
     Object.entries(menu.shown.at(-1)!)
       .filter(([, { enabled }]) => enabled)

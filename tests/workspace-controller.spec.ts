@@ -167,6 +167,65 @@ describe('WorkspaceController starting the app', () => {
     controller.dispose()
   })
 
+  /** Asks for a new document while the last used one is loading. */
+  async function createWhileLoading({ controller, metadata }: ReturnType<typeof launch>) {
+    const { getDocumentState } = metadata
+    let goOn = () => {}
+    const load = vi.spyOn(metadata, 'getDocumentState')
+    load.mockImplementationOnce(async (...document) => {
+      await new Promise<void>((resolve) => (goOn = resolve))
+      return getDocumentState.apply(metadata, document)
+    })
+    const started = controller.start()
+    await vi.waitFor(() => expect(load).toHaveBeenCalled())
+    expect(controller.current.screen).toBe('document-loading')
+    const created = controller.createDocument()
+    // Long enough to create one, if it does not wait.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    goOn()
+    await started
+    return created
+  }
+
+  it('creates a new document after the last used one has loaded, not in the middle', async () => {
+    const launched = launch()
+    expect(await createWhileLoading(launched)).toBe(true)
+    expect(launched.controller.current.activePath).toBe('Part/Untitled.md')
+    launched.controller.dispose()
+  })
+
+  it('creates none when the last used document turns out to have a recovery draft', async () => {
+    const launched = launch()
+    const { controller, filesystem, metadata } = launched
+    await metadata.upsertRecoveryDraft(filesystem.descriptor.id, {
+      path: 'Part/Draft.md',
+      baseHash: '',
+      markdownBytes: encoder.encode('Recovered\n'),
+      createdAt: '',
+      updatedAt: '',
+    })
+    expect(await createWhileLoading(launched)).toBe(false)
+    expect(controller.current.activePath).toBe('Part/Draft.md')
+    expect(controller.current.recoveryDraft).toBeDefined()
+    expect(paths(controller)).not.toContain('Part/Untitled.md')
+    controller.dispose()
+  })
+
+  it('goes on saying why the workspace is unavailable when a new document is asked for', async () => {
+    const { controller, filesystem } = launch({ lastDocumentPath: null })
+    await controller.start()
+    const reason = { code: 'NOT_FOUND', message: 'The workspace was moved.' } as const
+    vi.spyOn(filesystem, 'scan').mockRejectedValue(reason)
+    await controller.refreshTree()
+    vi.spyOn(filesystem, 'createDocument').mockRejectedValue({
+      code: 'NOT_FOUND',
+      message: 'Gone.',
+    })
+    expect(await controller.createDocument()).toBe(false)
+    expect(controller.current).toMatchObject({ screen: 'fatal-workspace-error', error: reason })
+    controller.dispose()
+  })
+
   it('shows the welcome screen when no workspace was used yet', async () => {
     const { controller } = launch({ recent: [] })
     const screens = screensOf(controller)
@@ -914,6 +973,29 @@ describe('WorkspaceController failed saves', () => {
     input.blur()
     await vi.waitFor(() => expect(controller.current.saveState).toBe('clean'))
     expect(controller.current.saveFailed).toBe(false)
+    controller.dispose()
+  })
+
+  it('keeps saying why after something else changes in the workspace', async () => {
+    const { controller, filesystem, input } = await openWithInput()
+    const error = { code: 'WRITE_FAILED', message: 'The disk is full.' } as const
+    filesystem.atomicWrite = () => Promise.reject(error)
+    input.edit()
+    input.blur()
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('failed'))
+
+    await filesystem.createDocument('memory-workspace', 'From elsewhere.md')
+    await controller.refreshTree()
+    expect(paths(controller)).toContain('From elsewhere.md')
+    expect(controller.current).toMatchObject({ saveState: 'failed', error })
+
+    // Once the workspace is back, its own error is gone, but this one is not.
+    const scan = vi.spyOn(filesystem, 'scan')
+    scan.mockRejectedValueOnce({ code: 'NOT_FOUND', message: 'The workspace was moved.' })
+    await controller.refreshTree()
+    expect(controller.current.error?.code).toBe('NOT_FOUND')
+    await controller.refreshTree()
+    expect(controller.current).toMatchObject({ saveState: 'failed', error })
     controller.dispose()
   })
 })

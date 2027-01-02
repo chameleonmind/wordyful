@@ -172,6 +172,8 @@ export class WorkspaceController {
   /** Settles when the latest rename, move or trash is done. They run one after another. */
   private entryChanges: Promise<unknown> = Promise.resolve()
   private creating?: Promise<boolean>
+  /** Settles when every document that was opened is there, or could not be loaded. */
+  private documentLoad: Promise<unknown> = Promise.resolve()
   /** Set while the open document has its temporary name. */
   private unnamed?: TemporarilyNamed
   /** Each settles once the latest change to the setting was stored, or could not be. */
@@ -340,6 +342,13 @@ export class WorkspaceController {
     if (!this.state.workspace) return false
     // Otherwise both would load at once, and an empty document could stay behind.
     if (this.creating) await this.creating
+    const opened = this.switchDocument(path, focus)
+    // A later one can be there first.
+    this.documentLoad = Promise.allSettled([this.documentLoad, opened])
+    return opened
+  }
+
+  private async switchDocument(path: string, focus: boolean): Promise<boolean> {
     if (this.isShown(path)) {
       // Loading it again would reset the undo history, cursor, and scroll position.
       if (focus) this.editor.focus()
@@ -635,6 +644,7 @@ export class WorkspaceController {
       const snapshot = await this.filesystem.scan(workspace.id)
       if (request < this.scanApplied) return
       this.scanApplied = request
+      const { saveState, error } = this.coordinator.snapshot
       this.patch({
         entries: snapshot.entries,
         skippedPaths: snapshot.skipped,
@@ -646,7 +656,8 @@ export class WorkspaceController {
           : this.workspaceLoad === 'done'
             ? 'workspace-empty'
             : 'workspace-opening',
-        error: undefined,
+        // The tree says nothing about why the text could not be saved.
+        error: saveState === 'failed' || saveState === 'conflicted' ? error : undefined,
       })
     } catch (error) {
       if (request < this.scanApplied) return
@@ -678,7 +689,9 @@ export class WorkspaceController {
     // name may only differ in letter case now, which many volumes ignore.
     if (snapshot && this.state.entries.some((entry) => entry.path === path)) {
       this.patch({ screen: 'document-loading', activePath: snapshot.path })
-      await this.loadSnapshot(snapshot, false)
+      const loaded = this.loadSnapshot(snapshot, false)
+      this.documentLoad = Promise.allSettled([loaded])
+      await loaded
       // No other window had it before this one.
       if (this.autoOpen && this.unnamed) this.unnamed.ours = true
     } else {
@@ -688,8 +701,13 @@ export class WorkspaceController {
   }
 
   private async startDocument(folder?: RelativePath | null): Promise<boolean> {
-    const { workspace, activePath } = this.state
+    const { recoveryDraft: known } = this.state
+    // One that is still loading would take the place of the new one, with what is typed there.
+    await this.documentLoad
+    const { workspace, activePath, recoveryDraft } = this.state
     if (!workspace) return false
+    // It came with the document that was loading, and the writer has to decide about it first.
+    if (recoveryDraft && recoveryDraft !== known) return false
     if (activePath && this.unnamed?.hadText === false && this.isShown(activePath)) {
       this.editor.focus()
       return true
@@ -702,11 +720,13 @@ export class WorkspaceController {
       )
       await this.storeTemporaryName(snapshot.path, snapshot, false)
       await this.refreshTree()
-      return await this.loadSnapshot(snapshot, true, { hadText: false, ours: true })
+      if (await this.loadSnapshot(snapshot, true, { hadText: false, ours: true })) return true
+      await this.removeUntouched(snapshot.path)
     } catch (error) {
-      this.patch({ error: normalizeAppError(error) })
-      return false
+      // That screen already says what is wrong with the workspace.
+      if (!this.workspaceUnavailable) this.patch({ error: normalizeAppError(error) })
     }
+    return false
   }
 
   private async loadDocument(path: string, focus: boolean): Promise<boolean> {
@@ -742,12 +762,15 @@ export class WorkspaceController {
     if (this.state.recoveryDraft && this.state.recoveryDraft.path !== snapshot.path)
       this.patch({ recoveryDraft: undefined })
     let prepared = await prepareDocument(snapshot.bytes)
+    // The writer may have typed on in the open document while the new one was created. From here on
+    // nothing may come between this and the editor getting the new one.
+    if (newDocument && !(await this.coordinator.flush('switch'))) return false
     const reloaded = this.snapshot?.path === snapshot.path
     this.snapshot = snapshot
     this.prepared = prepared
     let metadata: DocumentMetadata | null | undefined
     try {
-      metadata = await this.metadata.getDocumentState(workspace.id, snapshot.path)
+      if (!newDocument) metadata = await this.metadata.getDocumentState(workspace.id, snapshot.path)
     } catch (error) {
       this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
     }

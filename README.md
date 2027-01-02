@@ -57,6 +57,7 @@ On Windows and Linux, use Ctrl in place of ⌘.
 
 | Shortcut  | Action                                         |
 | --------- | ---------------------------------------------- |
+| ⌘N        | New document                                   |
 | ⌘S        | Save now (and check the file on disk)          |
 | ⌘⇧O       | Open or close the sidebar (Esc closes)         |
 | ⌘,        | Open or close workspace settings (Esc closes)  |

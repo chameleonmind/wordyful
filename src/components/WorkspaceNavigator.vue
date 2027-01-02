@@ -171,6 +171,12 @@ async function createDocument() {
   close(false)
 }
 
+/** Opens the navigator to say why a document could not be created from elsewhere. */
+function showNewDocumentError(message: string) {
+  newDocumentError.value = message
+  void show()
+}
+
 function expandParentOf(path: string | undefined) {
   const parent = path && parentOf(path)
   if (parent) expandedFolders.value = new Set([...expandedFolders.value, parent])
@@ -363,7 +369,14 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown)
 })
 
-defineExpose({ show, close, toggle, expandFirstFolders })
+defineExpose({
+  show,
+  close,
+  toggle,
+  createDocument,
+  showNewDocumentError,
+  expandFirstFolders,
+})
 </script>
 
 <template>

@@ -3,16 +3,17 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { formattingItems, shortcutLabel, styleOf } from '../domain/formatting'
 import { GAP, placeBeside, useFollowText, WINDOW_MARGIN } from './beside-text'
+import { onMac } from './keyboard'
 import { focusVisibly, moveFocus } from './move-focus'
 
-import type { EditorPort, FormatMenuState, FormattingId, Unsubscribe } from '../domain/contracts'
+import type { EditorPort, FormattingId, MenuState, Unsubscribe } from '../domain/contracts'
 import type { FormattingItem } from '../domain/formatting'
 
 /** The controls for the text, next to it. Render it with `v-if`. */
 const props = defineProps<{
   editor: EditorPort
   /** How the controls look. They are the same as in the Format menu. */
-  items: FormatMenuState
+  items: MenuState
   /** Where the title bar ends in the window. */
   getTop: () => number
 }>()
@@ -32,7 +33,6 @@ const icons: Partial<Record<FormattingId, string>> = {
 const marks = { active: 'm5.25 12.75 4.5 4.5 9-10.5', mixed: 'M6.75 12h10.5', inactive: '' }
 const pressed = { active: 'true', mixed: 'mixed', inactive: 'false' } as const
 
-const onMac = /Mac/.test(navigator.platform)
 const formats = formattingItems.filter(({ kind }) => kind === 'format')
 
 const bar = ref<HTMLElement>()

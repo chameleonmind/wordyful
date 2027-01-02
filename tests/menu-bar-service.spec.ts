@@ -1,14 +1,14 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { InMemoryFormatMenu } from '../src/adapters/in-memory/format-menu'
+import { InMemoryMenuBar } from '../src/adapters/in-memory/menu-bar'
 import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
-import { connectFormatMenu } from '../src/application/format-menu'
+import { connectMenuBar } from '../src/application/menu-bar'
 
 import type { EditorPort, FieldHistory } from '../src/domain/contracts'
 
-/** `format-menu.spec.ts` has the menu with the real editor. This one runs without a browser. */
-describe('connectFormatMenu without a page', () => {
+/** `menu-bar.spec.ts` has the menu with the real editor. This one runs without a browser. */
+describe('connectMenuBar without a page', () => {
   const editor = {
     acceptsCommands: vi.fn(() => true),
     commandState: vi.fn<EditorPort['commandState']>(() => 'inactive'),
@@ -22,20 +22,24 @@ describe('connectFormatMenu without a page', () => {
     run: vi.fn<FieldHistory['run']>(),
     onChange: vi.fn<FieldHistory['onChange']>(() => () => undefined),
   }
-  let menu: InMemoryFormatMenu
+  const canCreateDocument = vi.fn(() => true)
+  const createDocument = vi.fn()
+  let menu: InMemoryMenuBar
   let scheduler: InMemoryScheduler
-  let connection: ReturnType<typeof connectFormatMenu>
+  let connection: ReturnType<typeof connectMenuBar>
 
   beforeEach(() => {
     vi.clearAllMocks()
-    menu = new InMemoryFormatMenu()
+    menu = new InMemoryMenuBar()
     scheduler = new InMemoryScheduler()
-    connection = connectFormatMenu({
+    connection = connectMenuBar({
       editor: editor as unknown as EditorPort,
       fieldHistory,
       menu,
       scheduler,
       readOnly: () => false,
+      canCreateDocument,
+      createDocument,
       onShow: () => {},
     })
   })
@@ -90,5 +94,26 @@ describe('connectFormatMenu without a page', () => {
     expect(menu.shown.at(-1)!.undo).toEqual({ enabled: true, state: 'inactive', tooltip: null })
     expect(menu.shown.at(-1)!.redo.enabled).toBe(false)
     expect(menu.shown.at(-1)!.bold.enabled).toBe(false)
+  })
+
+  it('offers a new document also without the focus in the text', () => {
+    editor.acceptsCommands.mockReturnValue(false)
+    connection.update()
+    scheduler.runFrame()
+    expect(menu.shown.at(-1)!['new-document']).toEqual({
+      enabled: true,
+      state: 'inactive',
+      tooltip: null,
+    })
+    menu.choose('new-document')
+    expect(createDocument).toHaveBeenCalledOnce()
+
+    canCreateDocument.mockReturnValue(false)
+    connection.update()
+    scheduler.runFrame()
+    expect(menu.shown.at(-1)!['new-document'].enabled).toBe(false)
+    // The menu can be a moment behind.
+    menu.choose('new-document')
+    expect(createDocument).toHaveBeenCalledOnce()
   })
 })

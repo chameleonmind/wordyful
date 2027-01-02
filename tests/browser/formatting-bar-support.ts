@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test'
 
-import { openWithMenu } from './format-menu-support'
+import { openWithMenu } from './menu-bar-support'
 import { drawFrames } from './typewriter-support'
 
 import type { Page } from '@playwright/test'
