@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { conflictOnNextSave, serveWith } from './support'
+import { conflictOnNextSave, openDocumentsScreen, serveWith } from './support'
 
 import type { Page } from '@playwright/test'
 
@@ -11,13 +11,14 @@ const editorOf = (page: Page) => page.locator('.ProseMirror')
 const titleBar = (page: Page) => page.locator('.title-bar')
 const nameOf = (page: Page) => page.locator('.title-bar-name')
 const saveStatus = (page: Page) => page.locator('.save-status')
-const browseButton = (page: Page) => page.getByRole('button', { name: 'Browse files' })
+const sidebarButton = (page: Page) => page.getByRole('button', { name: 'Sidebar', exact: true })
+const documentsButton = (page: Page) => page.getByRole('button', { name: 'Documents', exact: true })
 const settingsButton = (page: Page) =>
   page.getByRole('button', { name: 'Workspace settings', exact: true })
 
 async function start(page: Page) {
   await page.goto('/')
-  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter — Manuscript — Wordyful')
 }
 
 /** Changes the open document on disk while it has unsaved text, and leaves the conflict open. */
@@ -32,23 +33,26 @@ async function causeConflict(page: Page) {
 test('the title bar holds the buttons, the document name and the save status', async ({ page }) => {
   await start(page)
   expect(await titleBar(page).boundingBox()).toEqual({ x: 0, y: 0, width: 800, height: 44 })
-  await expect(nameOf(page)).toHaveText('A portable chapter.md')
+  await expect(nameOf(page)).toHaveText('A portable chapter')
   await expect(nameOf(page)).toHaveAttribute('title', 'Manuscript')
   await expect(saveStatus(page)).toHaveText('Saved')
-  await expect(browseButton(page)).toHaveText('')
+  for (const button of [sidebarButton(page), documentsButton(page), settingsButton(page)])
+    await expect(button).toHaveText('')
 
   const middle = async (locator: ReturnType<typeof titleBar>) => {
     const { x, y, width, height } = (await locator.boundingBox())!
     return { x: x + width / 2, y: y + height / 2 }
   }
-  const [browse, settings, name, status] = [
-    await middle(browseButton(page)),
+  const [sidebar, documents, settings, name, status] = [
+    await middle(sidebarButton(page)),
+    await middle(documentsButton(page)),
     await middle(settingsButton(page)),
     await middle(nameOf(page)),
     await middle(saveStatus(page)),
   ]
-  for (const { y } of [browse, settings, name, status]) expect(y).toBeCloseTo(22, 0)
-  expect(browse.x).toBeLessThan(settings.x)
+  for (const { y } of [sidebar, documents, settings, name, status]) expect(y).toBeCloseTo(22, 0)
+  expect(sidebar.x).toBeLessThan(documents.x)
+  expect(documents.x).toBeLessThan(settings.x)
   expect(settings.x).toBeLessThan(120)
   expect(name.x).toBeCloseTo(400, 0)
   expect(status.x).toBeGreaterThan(720)
@@ -58,11 +62,13 @@ test('the title bar holds the buttons, the document name and the save status', a
 
 test('without an open document the title bar shows the workspace name', async ({ page }) => {
   await start(page)
-  await browseButton(page).click()
-  await page.getByRole('button', { name: 'File management options' }).click()
+  await openDocumentsScreen(page)
+  await page.getByRole('button', { name: 'Actions for “A portable chapter”' }).click()
   await page.getByRole('menuitem', { name: 'Move to Trash' }).click()
   await page.getByRole('button', { name: 'Move to Trash' }).click()
+  await expect(page).toHaveTitle('Manuscript — Wordyful')
   await expect(nameOf(page)).toHaveText('Manuscript')
+  await expect(saveStatus(page)).toBeHidden()
 })
 
 test('the title bar is empty on the welcome screen', async ({ page }) => {
@@ -81,9 +87,9 @@ test('the title bar is empty on the welcome screen', async ({ page }) => {
 })
 
 test('a long name is cut off and stays in the middle, also beside a conflict', async ({ page }) => {
-  const name = `${'A chapter with a name that goes on '.repeat(4)}.md`
+  const name = 'A chapter with a name that goes on '.repeat(4).trim()
   await serveWith(page, '/src/application/runtime.ts', (source) =>
-    source.replace(/A portable chapter\.md/g, name),
+    source.replace(/A portable chapter\.md/g, `${name}.md`),
   )
   await page.setViewportSize({ width: 640, height: 480 })
   await page.goto('/')
@@ -97,7 +103,7 @@ test('a long name is cut off and stays in the middle, also beside a conflict', a
   expect(box.x + box.width / 2).toBeCloseTo(320, 0)
   expect(box.x).toBeGreaterThan(settings.x + settings.width)
   expect(box.x + box.width).toBeLessThan(status.x)
-  expect(box.width).toBeGreaterThan(250)
+  expect(box.width).toBeGreaterThan(230)
   await expect(nameOf(page)).toHaveCSS('text-overflow', 'ellipsis')
   await expect(page.getByRole('button', { name: 'Resolve' })).toBeInViewport({ ratio: 1 })
 })
@@ -134,7 +140,7 @@ const left = async (locator: ReturnType<typeof titleBar>) => (await locator.boun
 
 test('the macOS buttons fade with the title bar and have room beside its own', async ({ page }) => {
   await startInMacWindow(page)
-  expect(await left(browseButton(page))).toBeGreaterThan(76)
+  expect(await left(sidebarButton(page))).toBeGreaterThan(76)
   await requests(page)
 
   await editorOf(page).click()
@@ -143,8 +149,8 @@ test('the macOS buttons fade with the title bar and have room beside its own', a
   await page.mouse.move(300, 90, { steps: 2 })
   await expect.poll(() => requests(page)).toEqual(['true 150'])
 
-  await browseButton(page).click()
-  expect(await left(page.locator('#workspace-navigator .workspace-identity'))).toBeGreaterThan(76)
+  await sidebarButton(page).click()
+  expect(await left(page.locator('#workspace-sidebar .workspace-identity'))).toBeGreaterThan(76)
   await page.keyboard.press('Meta+,')
   expect(await left(page.locator('#workspace-settings h2'))).toBeGreaterThan(76)
 })
@@ -162,7 +168,7 @@ test('in full screen the macOS buttons are left alone, and their room is not kep
   await expect.poll(async () => (await requests(page)).at(-1)).toMatch(/^true/)
   await page.mouse.move(300, 90, { steps: 2 })
   await expect(titleBar(page)).toHaveCSS('opacity', '1')
-  expect(await left(browseButton(page))).toBeLessThan(20)
+  expect(await left(sidebarButton(page))).toBeLessThan(20)
   await requests(page)
   await page.keyboard.type('x')
   await expect(titleBar(page)).toHaveCSS('opacity', '0')
@@ -185,8 +191,8 @@ test('Tauri moves the window by the title bar and by the top of a drawer', async
   await start(page)
   for (const region of [titleBar(page), saveStatus(page)])
     await expect(region).toHaveAttribute('data-tauri-drag-region', 'deep')
-  await browseButton(page).click()
-  await expect(page.locator('#workspace-navigator .drawer-heading')).toHaveAttribute(
+  await sidebarButton(page).click()
+  await expect(page.locator('#workspace-sidebar .drawer-heading')).toHaveAttribute(
     'data-tauri-drag-region',
     'deep',
   )
@@ -201,8 +207,8 @@ test('beside an open drawer, dragging moves the window and a click closes the dr
   page,
 }) => {
   await startInMacWindow(page)
-  await browseButton(page).click()
-  const drawer = page.locator('#workspace-navigator')
+  await sidebarButton(page).click()
+  const drawer = page.locator('#workspace-sidebar')
   await expect(drawer).toBeVisible()
   await requests(page)
 
@@ -222,7 +228,7 @@ test('beside an open drawer, dragging moves the window and a click closes the dr
   await page.mouse.up()
   await expect(drawer).toHaveCount(0)
 
-  await browseButton(page).click()
+  await sidebarButton(page).click()
   await expect(drawer).toBeVisible()
   await page.mouse.click(600, 20)
   await expect(drawer).toHaveCount(0)

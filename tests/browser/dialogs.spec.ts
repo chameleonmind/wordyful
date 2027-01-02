@@ -1,6 +1,12 @@
 import { expect, test } from '@playwright/test'
 
-import { conflictOnNextSave, openNavigator } from './support'
+import {
+  conflictOnNextSave,
+  documentsScreen,
+  itemAt,
+  openDocument,
+  openDocumentsScreen,
+} from './support'
 
 import type { Locator, Page } from '@playwright/test'
 
@@ -23,7 +29,7 @@ async function openConflict(page: Page) {
 async function openRecovery(page: Page) {
   await page.goto('/')
   // The last step of startup. Any sooner and the first document could pick up the draft.
-  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter — Manuscript — Wordyful')
   await page.evaluate(async (module) => {
     const { InMemoryMetadataRepository } = await import(module)
     const { prototype } = InMemoryMetadataRepository
@@ -41,8 +47,7 @@ async function openRecovery(page: Page) {
       return upsertDocumentState.apply(this, args)
     }
   }, '/src/adapters/in-memory/metadata.ts')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
+  await openDocument(page, 'Drafts/Long-form notes.md')
   await expect(recoveryDialog(page)).toBeVisible()
   await page.evaluate(() => delete document.documentElement.dataset.stateWrites)
 }
@@ -79,12 +84,14 @@ test('app shortcuts do nothing while a dialog is open', async ({ page }) => {
 
   await page.keyboard.press('Meta+s')
   await page.keyboard.press('Meta+Shift+o')
+  await page.keyboard.press('Meta+Control+s')
   await page.keyboard.press('Meta+,')
   await page.waitForTimeout(100)
 
   // Even with nothing to save, ⌘S would store the document's state.
   expect(await stateWrites(page)).toBe(0)
-  await expect(page.locator('#workspace-navigator')).toHaveCount(0)
+  await expect(documentsScreen(page)).toHaveCount(0)
+  await expect(page.locator('#workspace-sidebar')).toHaveCount(0)
   await expect(page.locator('#workspace-settings')).toHaveCount(0)
   await expect(recoveryDialog(page)).toBeVisible()
 
@@ -93,7 +100,7 @@ test('app shortcuts do nothing while a dialog is open', async ({ page }) => {
   await page.keyboard.press('Meta+s')
   await expect.poll(() => stateWrites(page)).toBe(1)
   await page.keyboard.press('Meta+Shift+o')
-  await expect(page.locator('#workspace-navigator')).toBeVisible()
+  await expect(documentsScreen(page)).toBeVisible()
 })
 
 test('Escape keeps editing, with the conflict still unresolved', async ({ page }) => {
@@ -130,22 +137,22 @@ test('Escape in the reload confirmation returns to the conflict dialog', async (
   await expect(editorOf(page)).toBeFocused()
 })
 
-test('Escape closes a dialog before the navigator behind it', async ({ page }) => {
+test('Escape closes a dialog before it leaves the documents screen behind it', async ({ page }) => {
   await page.goto('/')
   await editorOf(page).click()
   await conflictOnNextSave(page)
   await page.keyboard.type('LOCAL_WORDS ')
-  await openNavigator(page)
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).press('Enter')
+  await openDocumentsScreen(page)
   await expect(conflictDialog(page)).toBeVisible({ timeout: 3_000 })
 
   await page.keyboard.press('Escape')
   await expect(conflictDialog(page)).toHaveCount(0)
-  await expect(page.locator('#workspace-navigator')).toBeVisible()
-  await expect(page.getByRole('treeitem', { name: 'Long-form notes.md' })).toBeFocused()
+  await expect(documentsScreen(page)).toBeVisible()
+  await expect(itemAt(page, 'Drafts/A portable chapter.md')).toBeFocused()
 
   await page.keyboard.press('Escape')
-  await expect(page.locator('#workspace-navigator')).toHaveCount(0)
+  await expect(documentsScreen(page)).toHaveCount(0)
+  await expect(editorOf(page)).toBeFocused()
 })
 
 test('Escape closes a dialog before the settings behind it', async ({ page }) => {

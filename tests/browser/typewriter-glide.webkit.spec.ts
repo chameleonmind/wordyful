@@ -1,13 +1,12 @@
 import { expect, test } from '@playwright/test'
 
-import { serveWith } from './support'
+import { openDocument, serveWith } from './support'
 import {
   createDocument,
   dragTo,
   drawFrames,
   expectNoJump,
   framesOf,
-  openAnother,
   openLongDocument,
   paragraphsOf,
   recordLine,
@@ -398,8 +397,8 @@ test.describe('during a glide', () => {
 
   test('the position to come back to is the one the text was going to', async ({ page }) => {
     await startGlide(page)
-    await openAnother(page, 'A portable chapter.md')
-    await openAnother(page, 'Long-form notes.md')
+    await openDocument(page, 'Drafts/A portable chapter.md')
+    await openDocument(page, 'Drafts/Long-form notes.md')
     await expect(paragraphsOf(page)).toHaveCount(38)
     await settle(page)
     const { y } = (await paragraphsOf(page).nth(20).boundingBox())!

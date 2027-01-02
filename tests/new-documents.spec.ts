@@ -105,6 +105,7 @@ async function openWindow(disk: Partial<Disk> & { files?: string[] } = {}, launc
     editor,
     window,
     write,
+    saved,
     pause,
     close: () => requestClose(),
     blur: async () => {
@@ -295,7 +296,7 @@ describe('naming a new document', () => {
       saveState: 'clean',
       error: undefined,
     })
-    expect(window.setTitle).toHaveBeenLastCalledWith('Mr. Smith arrived.md — Manuscript — Wordyful')
+    expect(window.setTitle).toHaveBeenLastCalledWith('Mr. Smith arrived — Manuscript — Wordyful')
     controller.dispose()
   })
 
@@ -552,6 +553,16 @@ describe('leaving a new document', () => {
     again.controller.dispose()
   })
 
+  it('does not happen by opening the documents screen, which only saves it', async () => {
+    const { controller, write, saved, textOf } = await startDocument()
+    write('Shopping list')
+    expect(await controller.saveForDocumentsScreen()).toBe(true)
+    await saved()
+    expect(controller.current.activePath).toBe('Untitled.md')
+    expect(await textOf('Untitled.md')).toBe('Shopping list\n')
+    controller.dispose()
+  })
+
   it('does not happen by switching to another app or saving', async () => {
     const { controller, write, blur } = await startDocument()
     write('Shopping list')
@@ -651,13 +662,43 @@ describe('a new document that stays empty', () => {
     const { controller, editor, write, pause, documents } = await startDocument()
     const focus = vi.spyOn(editor, 'focus')
     const load = vi.spyOn(editor, 'load')
-    expect(await controller.createDocument('Part')).toBe(true)
+    expect(await controller.createDocument(null)).toBe(true)
     // Enter alone is no text.
     write('⏎')
     await pause()
     expect(await controller.createDocument()).toBe(true)
     expect(focus).toHaveBeenCalledTimes(2)
     expect(load).not.toHaveBeenCalled()
+    expect(await documents()).toEqual(['Other.md', 'Untitled.md'])
+    controller.dispose()
+  })
+
+  it('is removed when another new one is asked for in another folder', async () => {
+    const { controller, metadata, filesystem, documents } = await startDocument({
+      files: ['Other.md', 'Part/Draft.md'],
+    })
+    expect(await controller.createDocument('Part')).toBe(true)
+    expect(controller.current.activePath).toBe('Part/Untitled.md')
+    expect(await documents()).toEqual(['Other.md', 'Part/Draft.md', 'Part/Untitled.md'])
+    expect(await metadata.getTemporaryName(filesystem.descriptor.id, 'Untitled.md')).toBeNull()
+
+    // This one is in the folder now, so it only gets the caret.
+    expect(await controller.createDocument('Part')).toBe(true)
+    expect(await controller.createDocument()).toBe(true)
+    expect(await documents()).toEqual(['Other.md', 'Part/Draft.md', 'Part/Untitled.md'])
+
+    expect(await controller.createDocument(null)).toBe(true)
+    expect(await documents()).toEqual(['Other.md', 'Untitled.md', 'Part/Draft.md'])
+    controller.dispose()
+  })
+
+  it('stays when the new one in another folder cannot be created', async () => {
+    const { controller, documents } = await startDocument()
+    expect(await controller.createDocument('Gone')).toBe(false)
+    expect(controller.current).toMatchObject({
+      activePath: 'Untitled.md',
+      error: { code: 'NOT_FOUND' },
+    })
     expect(await documents()).toEqual(['Other.md', 'Untitled.md'])
     controller.dispose()
   })

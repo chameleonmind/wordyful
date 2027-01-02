@@ -35,7 +35,8 @@
   pointer-events: none;
 }
 
-.navigator-trigger,
+.sidebar-trigger,
+.documents-trigger,
 .settings-trigger {
   display: grid;
   width: 2rem;
@@ -48,10 +49,11 @@
     background-color 160ms ease;
 }
 
-.navigator-trigger:hover,
-.navigator-trigger[aria-expanded='true'],
-.settings-trigger:hover,
-.settings-trigger[aria-expanded='true'] {
+:is(.sidebar-trigger, .documents-trigger, .settings-trigger):is(
+  :hover,
+  [aria-expanded='true'],
+  [aria-pressed='true']
+) {
   color: var(--ink);
   background: var(--surface);
 }
@@ -60,9 +62,9 @@
 // as the wider one can need, so that the name never moves when the save status changes.
 .title-bar-name {
   position: absolute;
-  inset-inline: 10.5rem;
+  inset-inline: 12.5rem;
   width: fit-content;
-  max-width: calc(100% - 21rem);
+  max-width: calc(100% - 25rem);
   margin-inline: auto;
   overflow: hidden;
   font-size: 0.79rem;
@@ -113,7 +115,7 @@
 }
 
 .live-updates-status button,
-.tree-notice button {
+.documents-notice button {
   min-height: 1.75rem;
   border-radius: 6px;
   padding: 0.25rem 0.5rem;
@@ -133,8 +135,7 @@
   font-weight: 700;
 }
 
-.welcome-action,
-.empty-workspace button {
+.welcome-action {
   min-height: 2.5rem;
   margin-top: 1.4rem;
   border-radius: 8px;
@@ -145,18 +146,8 @@
   font-weight: 700;
 }
 
-.welcome-action:hover,
-.empty-workspace button:hover {
+.welcome-action:hover {
   background: oklch(0.25 0.085 140);
-}
-
-.empty-workspace .browse-documents {
-  color: var(--ink);
-  background: var(--surface);
-}
-
-.empty-workspace .browse-documents:hover {
-  background: var(--surface-hover);
 }
 
 // Names what did not open.
@@ -182,7 +173,7 @@
 }
 
 .new-workspace-window {
-  margin: 0.7rem 1rem 0;
+  width: 100%;
   color: var(--muted);
 }
 
@@ -194,11 +185,11 @@
 }
 
 .new-document-error {
-  margin: 0 1rem 1rem;
+  margin-bottom: 1rem;
 }
 
 .new-window-error {
-  margin: 0.7rem 1rem 0;
+  margin-bottom: 0.7rem;
 }
 
 .modal-dialog::backdrop {
@@ -228,6 +219,28 @@
   color: var(--muted);
   font-size: 0.82rem;
   line-height: 1.55;
+}
+
+.modal-dialog input,
+.modal-dialog select {
+  width: 100%;
+  min-height: 2.35rem;
+  margin-top: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 0.48rem 0.58rem;
+  color: var(--ink);
+  background: var(--paper);
+  font-size: 0.84rem;
+}
+
+// A name can be one long word.
+.modal-dialog h2 {
+  overflow-wrap: anywhere;
+}
+
+.modal-dialog .dialog-problem {
+  color: var(--warning);
 }
 
 .dialog-actions {
@@ -371,13 +384,13 @@
 .more-button:hover,
 .more-button[aria-expanded='true'] {
   color: var(--ink);
-  background: var(--surface);
+  background: var(--surface-hover);
 }
 
 .create-actions {
   display: flex;
+  flex: none;
   gap: 0.45rem;
-  padding: 0.25rem 1rem 1rem;
 }
 
 .create-actions button {
@@ -409,11 +422,9 @@
   background: var(--surface-hover);
 }
 
-// Scrolls on its own, so that the tree below is always in sight. In a low window it makes room for
-// an open form.
+// Scrolls on its own, so that what is below it is always in sight.
 .recent-documents {
   min-height: 0;
-  max-height: 40vh;
   overflow: auto;
   border-top: 1px solid var(--line);
   padding: 0.75rem 0.55rem;
@@ -474,119 +485,251 @@
   grid-area: 1 / 2 / span 2;
 }
 
-.tree-region {
-  min-height: 6rem;
-  flex: 1;
-  overflow: auto;
-  border-top: 1px solid var(--line);
-  padding: 0.75rem 0.55rem 1rem;
-}
-
-.tree-heading {
+.all-documents {
   display: flex;
-  min-height: 2rem;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 0.45rem 0 0.6rem;
-  color: var(--muted);
-  font-size: 0.72rem;
-  font-weight: 650;
-}
-
-.more-button {
-  letter-spacing: 0.06em;
-}
-
-.tree-notice {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  margin: 0.25rem 0.45rem 0.5rem 0.6rem;
-  color: var(--warning);
-  font-size: 0.72rem;
-  line-height: 1.4;
-}
-
-.tree-notice button {
+  min-height: 2.25rem;
   flex: none;
-}
-
-.skipped-notice {
-  display: block;
-}
-
-.skipped-notice ul {
-  margin: 0.25rem 0 0;
-  padding-left: 1rem;
-}
-
-.skipped-notice li {
-  overflow-wrap: anywhere;
-}
-
-.tree-entry {
-  display: flex;
-  width: 100%;
-  min-height: 2.15rem;
   align-items: center;
-  gap: 0.42rem;
+  gap: 0.55rem;
+  margin: 0 0.55rem;
   border-radius: 6px;
-  padding: 0.38rem 0.55rem;
-  padding-left: calc(0.35rem + (var(--entry-level) - 1) * 1.05rem);
-  color: oklch(0.31 0.016 140);
+  padding: 0.42rem 0.6rem;
   font-size: 0.79rem;
-  text-align: left;
+  font-weight: 600;
+  outline-offset: -2px;
 }
 
-.tree-entry:hover {
+.all-documents:hover {
   background: var(--surface);
 }
 
-.tree-entry.is-selected {
-  color: var(--ink);
-  background: var(--primary-soft);
+.all-documents svg {
+  color: var(--muted);
 }
 
-.tree-entry > svg {
+.all-documents kbd {
+  margin-left: auto;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.7rem;
+  font-weight: 400;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  padding: 1rem;
+}
+
+.documents-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+  margin-bottom: 1.1rem;
+  border-radius: 8px;
+  padding: 0.6rem 0.8rem;
+  color: var(--warning);
+  background: var(--warning-soft);
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+
+.documents-notice button {
+  background: var(--paper);
+}
+
+.documents-notice ul {
+  width: 100%;
+  margin: 0;
+  padding-left: 1rem;
+}
+
+.documents-notice li {
+  overflow-wrap: anywhere;
+}
+
+.documents-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.8rem 1.5rem;
+  margin-bottom: 1.1rem;
+}
+
+.documents-place {
+  min-width: 0;
+}
+
+.documents-path {
+  display: flex;
+  min-height: 1.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.documents-path button {
+  max-width: 16rem;
+  min-height: 1.5rem;
+  overflow: hidden;
+  border-radius: 5px;
+  padding: 0.15rem 0.35rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+// Its text, not its background, is in line with the heading.
+.documents-path button:first-child {
+  margin-left: -0.35rem;
+}
+
+.documents-path button:hover {
+  color: var(--ink);
+  background: var(--surface);
+}
+
+.documents-heading h1 {
+  display: -webkit-box;
+  overflow: hidden;
+  font-family: var(--font-ui);
+  font-size: 1.75rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.documents-count {
+  margin-top: 0.3rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.documents-columns,
+.document-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8rem 2.2rem;
+}
+
+.documents-columns {
+  margin-bottom: 0.3rem;
+  border-bottom: 1px solid var(--line);
+  padding: 0 0.5rem 0.3rem;
+}
+
+.documents-columns button {
+  min-height: 1.5rem;
+  justify-self: start;
+  border-radius: 5px;
+  color: var(--muted);
+  font-size: 0.73rem;
+  font-weight: 600;
+}
+
+.documents-columns button:is(:hover, [aria-pressed='true']) {
+  color: var(--ink);
+}
+
+.documents-list li {
+  position: relative;
+}
+
+.document-row {
+  width: 100%;
+  min-height: 2.1rem;
+  align-items: center;
+  border-radius: 6px;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.82rem;
+  outline-offset: -2px;
+  text-align: left;
+}
+
+.documents-list li:hover .document-row,
+.documents-list li:has([aria-expanded='true']) .document-row {
+  background: var(--surface);
+}
+
+.document-row-name {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.document-row-name svg {
   width: 1rem;
   height: 1rem;
   flex: none;
   color: var(--muted);
 }
 
-.tree-entry > span:not(.entry-chevron, .active-indicator) {
+.document-row-name span:not(.active-indicator) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.entry-chevron {
-  display: grid;
-  width: 0.65rem;
-  height: 1rem;
-  flex: none;
-  place-items: center;
+.document-row-detail {
   color: var(--muted);
-  font-size: 1rem;
-  line-height: 1;
-  transform-origin: center;
-  transition: transform 160ms ease;
+  font-size: 0.75rem;
+  white-space: nowrap;
 }
 
-.entry-chevron.is-expanded {
-  transform: rotate(90deg);
+// Only transparent, so that Tab still reaches it.
+.documents-list .more-button {
+  position: absolute;
+  top: 0.05rem;
+  right: 0.2rem;
+  opacity: 0;
+  font-size: 0.7rem;
+}
+
+.documents-list li:is(:hover, :focus-within) .more-button,
+.documents-list .more-button[aria-expanded='true'] {
+  opacity: 1;
+}
+
+.documents-empty {
+  padding-block: 12vh 2rem;
+  text-align: center;
+}
+
+.documents-empty h2 {
+  font-size: 1.1rem;
+  font-weight: 650;
+}
+
+.documents-empty p {
+  margin-top: 0.4rem;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.documents-empty .create-actions {
+  justify-content: center;
+  margin-top: 1.2rem;
 }
 
 .active-indicator {
   width: 0.34rem;
   height: 0.34rem;
   flex: none;
-  margin-left: auto;
   border-radius: 50%;
   background: var(--primary);
 }
 
-.entry-actions-menu {
+.entry-menu-backdrop {
+  position: fixed;
+  z-index: 12;
+  inset: 0;
+}
+
+.entry-menu {
   position: fixed;
   z-index: 12;
   display: flex;
@@ -606,16 +749,7 @@
   }
 }
 
-.entry-actions-menu p {
-  overflow: hidden;
-  padding: 0.4rem 0.5rem 0.5rem;
-  color: var(--muted);
-  font-size: 0.71rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.entry-actions-menu button {
+.entry-menu button {
   width: 100%;
   min-height: 2.25rem;
   border-radius: 6px;
@@ -625,53 +759,15 @@
   text-align: left;
 }
 
-.entry-actions-menu button:hover,
-.entry-actions-menu button:focus-visible {
+.entry-menu button:hover,
+.entry-menu button:focus-visible {
   background: var(--surface);
 }
 
-.entry-actions-menu .danger-action {
+.entry-menu .danger-action {
   margin-top: 0.2rem;
   border-top: 1px solid var(--line);
   border-radius: 0 0 6px 6px;
-  color: var(--warning);
-}
-
-.operation-panel {
-  border-top: 1px solid var(--line);
-  padding: 0.9rem 1rem 1rem;
-  background: var(--surface);
-}
-
-.operation-panel label,
-.operation-panel h2 {
-  display: block;
-  color: var(--ink);
-  font-size: 0.79rem;
-  font-weight: 680;
-}
-
-.operation-panel > p {
-  margin-top: 0.35rem;
-  color: var(--muted);
-  font-size: 0.73rem;
-  line-height: 1.45;
-}
-
-.operation-panel input,
-.operation-panel select {
-  width: 100%;
-  min-height: 2.35rem;
-  margin-top: 0.55rem;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  padding: 0.48rem 0.58rem;
-  color: var(--ink);
-  background: var(--paper);
-  font-size: 0.8rem;
-}
-
-.operation-panel .operation-error {
   color: var(--warning);
 }
 
@@ -701,15 +797,6 @@
 
 .operation-buttons .confirm-action:hover {
   background: oklch(0.25 0.085 140);
-}
-
-.operation-buttons .trash-confirm {
-  color: var(--paper);
-  background: var(--warning);
-}
-
-.operation-buttons .trash-confirm:hover {
-  background: oklch(0.41 0.14 38);
 }
 
 .formatting-bar {

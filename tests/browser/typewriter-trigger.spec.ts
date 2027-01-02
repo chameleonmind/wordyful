@@ -1,9 +1,10 @@
 import { expect, test } from '@playwright/test'
 
+import { openDocument } from './support'
+
 async function openLongDocument(page: import('@playwright/test').Page) {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
+  await openDocument(page, 'Drafts/Long-form notes.md')
   const stage = page.locator('[data-typewriter-scroll-viewport]')
   const editor = page.locator('.ProseMirror')
   const paragraphs = editor.locator('p')

@@ -1,13 +1,16 @@
 import { expect, test } from '@playwright/test'
 
+import { goToFolder, itemAt, openDocumentsScreen } from './support'
+
 test('large document opens, edits, and autosaves within the MVP interaction budget', async ({
   page,
 }) => {
   test.setTimeout(30_000)
   await page.goto('/')
+  await openDocumentsScreen(page)
+  await goToFolder(page, 'Archive')
   const started = Date.now()
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Full manuscript.md' }).click()
+  await itemAt(page, 'Archive/Full manuscript.md').click()
   const editor = page.locator('.ProseMirror')
   await expect(editor).toContainText('Large document benchmark', { timeout: 10_000 })
   const loadMs = Date.now() - started

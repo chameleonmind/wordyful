@@ -166,13 +166,13 @@ test('the link gets the destination that undo brought back', async ({ page }) =>
   )
 })
 
-test('each use of the name field in the navigator starts a history of its own', async ({
+test('each use of a name field on the documents screen starts a history of its own', async ({
   page,
 }) => {
   await start(page)
   await page.keyboard.press('Meta+Shift+o')
   await page.getByRole('button', { name: 'New folder' }).click()
-  const folderName = page.getByRole('textbox', { name: 'New folder' })
+  const folderName = page.getByRole('textbox', { name: 'Folder name' })
   await expect(folderName).toBeFocused()
   await expectHistory(page, false, false)
   await page.keyboard.type('Chapter')
@@ -181,6 +181,8 @@ test('each use of the name field in the navigator starts a history of its own', 
   await expect(folderName).toHaveValue('')
   await byShortcut.redo(page)
   await expect(folderName).toHaveValue('Chapter')
+  await page.keyboard.press('Escape')
+  await expectHistory(page, false, false)
 
   await page.getByRole('button', { name: 'New folder' }).click()
   await expect(folderName).toBeFocused()
@@ -195,12 +197,13 @@ test('redo does not bring a name from another use of the name field', async ({ p
   await start(page)
   await page.keyboard.press('Meta+Shift+o')
   await page.getByRole('button', { name: 'New folder' }).click()
-  const folderName = page.getByRole('textbox', { name: 'New folder' })
+  const folderName = page.getByRole('textbox', { name: 'Folder name' })
   await expect(folderName).toBeFocused()
   await page.keyboard.type('Chapter')
   await byShortcut.undo(page)
   await expect(folderName).toHaveValue('')
   await expectHistory(page, false, true)
+  await page.keyboard.press('Escape')
 
   await page.getByRole('button', { name: 'New folder' }).click()
   await expect(folderName).toBeFocused()

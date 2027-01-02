@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 
+import { itemAt, openDocument, openDocumentsScreen } from './support'
 import { settle } from './typewriter-support'
 
 import type { Page } from '@playwright/test'
@@ -7,28 +8,18 @@ import type { Page } from '@playwright/test'
 const editorOf = (page: Page) => page.locator('.ProseMirror')
 const stageOf = (page: Page) => page.locator('[data-typewriter-scroll-viewport]')
 const drawer = (page: Page) => page.getByRole('complementary', { name: 'Workspace settings' })
-const navigator = (page: Page) => page.getByRole('complementary', { name: 'Files and folders' })
 const settingsButton = (page: Page) =>
   page.getByRole('button', { name: 'Workspace settings', exact: true })
-const browseButton = (page: Page) => page.getByRole('button', { name: 'Browse files' })
 const typewriterSwitch = (page: Page) => page.getByRole('switch', { name: 'Typewriter mode' })
 
-async function openDocument(page: Page, name: string) {
-  await page.goto('/')
-  await browseButton(page).click()
-  // The one folder that is not expanded on launch.
-  await page.getByRole('treeitem', { name: 'Research' }).click()
-  await page.getByRole('treeitem', { name }).click()
-  await expect(navigator(page)).toHaveCount(0)
-}
-
-/** Starts on the welcome screen, with a workspace to open that has folders but no documents. */
+/** Starts on the welcome screen, with a workspace to open that has nothing in it. */
 async function startWithoutDocuments(page: Page) {
   // The dev server adds a query to a module that changed while it runs.
   await page.route(/\/src\/application\/runtime\.ts/, async (route) => {
     const response = await route.fetch()
     const body = (await response.text())
       .replace(/documents: \{[^}]*\}/, 'documents: {}')
+      .replace(/directories: \[[^\]]*\]/, 'directories: []')
       .replace('autoOpen: true', 'autoOpen: false')
     await route.fulfill({ response, body })
   })
@@ -38,7 +29,8 @@ async function startWithoutDocuments(page: Page) {
 test('a writer turns typewriter mode off from the keyboard and goes on writing', async ({
   page,
 }) => {
-  await openDocument(page, 'Long-form notes.md')
+  await page.goto('/')
+  await openDocument(page, 'Drafts/Long-form notes.md')
   const paragraph = editorOf(page).locator('p').nth(20)
   await paragraph.click()
   await page.keyboard.type('BEFORE')
@@ -75,7 +67,7 @@ test('a writer turns typewriter mode off from the keyboard and goes on writing',
 })
 
 // Commented out because it fails at random (CHA-374).
-// test('the drawer closes like the navigator, and only one of them is open', async ({ page }) => {
+// test('the drawer closes like the sidebar, and only one of them is open', async ({ page }) => {
 //   await page.goto('/')
 //   await editorOf(page).click()
 //   await settingsButton(page).click()
@@ -92,19 +84,20 @@ test('a writer turns typewriter mode off from the keyboard and goes on writing',
 //   await expect(editorOf(page)).toBeFocused()
 //
 //   await page.keyboard.press('Meta+,')
-//   await page.keyboard.press('Meta+Shift+o')
+//   await page.keyboard.press('Meta+Control+s')
 //   await expect(drawer(page)).toHaveCount(0)
-//   await expect(navigator(page)).toBeVisible()
-//   expect((await navigator(page).boundingBox())!.width).toBe(width)
-//   await expect(page.getByRole('treeitem', { name: 'A portable chapter.md' })).toBeFocused()
+//   await expect(page.locator('#workspace-sidebar')).toBeVisible()
+//   expect((await page.locator('#workspace-sidebar').boundingBox())!.width).toBe(width)
+//   await expect(page.locator('#workspace-sidebar').getByRole('button', { name: 'A portable chapter' })).toBeFocused()
 //
 //   await page.keyboard.press('Meta+,')
-//   await expect(navigator(page)).toHaveCount(0)
+//   await expect(page.locator('#workspace-sidebar')).toHaveCount(0)
 //   await expect(typewriterSwitch(page)).toBeFocused()
 // })
 
 test('the settings are there for a read-only document', async ({ page }) => {
-  await openDocument(page, 'Imported document.md')
+  await page.goto('/')
+  await openDocument(page, 'Research/Imported document.md')
   await expect(page.getByText('This document is protected')).toBeVisible()
   await page.keyboard.press('Meta+,')
   await page.keyboard.press('Space')
@@ -125,7 +118,7 @@ test('the settings are there in an empty workspace, but not on the welcome scree
   await page.keyboard.press('Meta+,')
 
   await openWorkspace.click()
-  await expect(page.getByRole('heading', { name: 'This workspace is ready.' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'This workspace is empty' })).toBeVisible()
   await expect(drawer(page)).toHaveCount(0)
   await page.keyboard.press('Meta+,')
   await expect(typewriterSwitch(page)).toBeChecked()
@@ -135,7 +128,7 @@ test('the settings are there in an empty workspace, but not on the welcome scree
 
 test('a change that cannot be stored still works, and the status says so', async ({ page }) => {
   await page.goto('/')
-  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter — Manuscript — Wordyful')
   await page.evaluate(async (module) => {
     const { InMemoryMetadataRepository } = await import(module)
     InMemoryMetadataRepository.prototype.setWorkspaceState = () =>
@@ -152,11 +145,11 @@ test('after the open document was moved to Trash, closing the drawer does not fo
   page,
 }) => {
   await page.goto('/')
-  await browseButton(page).click()
-  await page.getByRole('button', { name: 'File management options' }).click()
+  await openDocumentsScreen(page)
+  await page.getByRole('button', { name: 'Actions for “A portable chapter”' }).click()
   await page.getByRole('menuitem', { name: 'Move to Trash' }).click()
   await page.getByRole('button', { name: 'Move to Trash' }).click()
-  await expect(page.getByRole('heading', { name: 'This workspace is ready.' })).toBeVisible()
+  await expect(itemAt(page, 'Drafts/A portable chapter.md')).toHaveCount(0)
 
   await page.keyboard.press('Meta+,')
   await page.keyboard.press('Escape')
@@ -165,7 +158,7 @@ test('after the open document was moved to Trash, closing the drawer does not fo
 
 test('a document that finishes loading leaves focus in the drawer', async ({ page }) => {
   await page.goto('/')
-  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter — Manuscript — Wordyful')
   await page.evaluate(async (module) => {
     const { InMemoryWorkspaceFilesystem } = await import(module)
     const { prototype } = InMemoryWorkspaceFilesystem
@@ -175,9 +168,9 @@ test('a document that finishes loading leaves focus in the drawer', async ({ pag
       return readDocument.apply(this, args)
     }
   }, '/src/adapters/in-memory/workspace.ts')
-  await browseButton(page).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
-  await expect(page.getByText('Opening…')).toBeVisible()
+  await openDocumentsScreen(page)
+  await itemAt(page, 'Drafts/Long-form notes.md').click()
+  await page.waitForFunction(() => 'finishReading' in window)
   await page.keyboard.press('Meta+,')
   await expect(typewriterSwitch(page)).toBeFocused()
 

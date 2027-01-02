@@ -51,7 +51,8 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   private readonly documents = new Map<RelativePath, MemoryDocument>()
   private readonly directories = new Set<RelativePath>()
   private readonly listeners = new Set<(event: WorkspaceEvent) => void>()
-  private clock = 1
+  /** The time of the last change, in nanoseconds. Each change is later than the one before. */
+  private clock = 0n
 
   constructor(input?: {
     id?: string
@@ -96,12 +97,14 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
         kind: 'directory',
         name: nameOf(path),
         parentPath: parentOf(path),
+        modifiedNs: null,
       })),
-      ...[...this.documents.keys()].map((path): TreeEntry => ({
+      ...[...this.documents].map(([path, { modifiedNs }]): TreeEntry => ({
         path,
         kind: 'document',
         name: nameOf(path),
         parentPath: parentOf(path),
+        modifiedNs,
       })),
     ].filter(readable)
     entries.sort((left, right) => {
@@ -293,7 +296,9 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   }
 
   private nextTimestamp(): string {
-    return String(this.clock++)
+    const now = BigInt(Date.now()) * 1_000_000n
+    this.clock = now > this.clock ? now : this.clock + 1n
+    return String(this.clock)
   }
 
   private changed(event: WorkspaceEvent): void {

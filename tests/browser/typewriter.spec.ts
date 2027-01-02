@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 
+import { openDocument } from './support'
 import { settle } from './typewriter-support'
 
 import type { Locator, Page } from '@playwright/test'
@@ -16,8 +17,7 @@ test.afterAll(() => {
 
 async function openTypewriterDocument(page: Page) {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
+  await openDocument(page, 'Drafts/Long-form notes.md')
   const stage = page.locator(stageSelector)
   const editor = page.locator('.ProseMirror')
   const paragraphs = editor.locator('p')

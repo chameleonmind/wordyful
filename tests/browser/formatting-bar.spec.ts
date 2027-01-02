@@ -20,15 +20,8 @@ import {
   styleItem,
   waitForNothing,
 } from './formatting-bar-support'
-import { conflictOnNextSave } from './support'
-import {
-  drawFrames,
-  openAnother,
-  paste,
-  scrollTop,
-  settle,
-  typeInLongDocument,
-} from './typewriter-support'
+import { conflictOnNextSave, openDocument as openAnother } from './support'
+import { drawFrames, paste, scrollTop, settle, typeInLongDocument } from './typewriter-support'
 
 import type { Locator, Page } from '@playwright/test'
 
@@ -167,7 +160,8 @@ test.describe('goes when the writer', () => {
     ['selects everything', (page) => page.keyboard.press('Meta+a')],
     ['cuts', (page) => page.keyboard.press('Meta+x')],
     ['pastes', (page) => paste(page, '<p>pasted</p>')],
-    ['opens the navigator', (page) => page.keyboard.press('Meta+Shift+o')],
+    ['opens the documents screen', (page) => page.keyboard.press('Meta+Shift+o')],
+    ['opens the sidebar', (page) => page.keyboard.press('Meta+Control+s')],
     ['opens the settings', (page) => page.keyboard.press('Meta+,')],
   ]
   for (const [name, action] of actions)
@@ -197,7 +191,7 @@ test('goes when another document or version is loaded, or a dialog opens', async
     .click()
   await expect(editorOf(page)).toHaveText('Text from disk')
   await openAtCaret(page, 'disk')
-  await openAnother(page, 'Early fragment.md')
+  await openAnother(page, 'Archive/Early fragment.md')
   await expect(barOf(page)).toHaveCount(0)
 })
 

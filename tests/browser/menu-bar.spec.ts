@@ -64,8 +64,13 @@ test('says that a document is read-only', async ({ page }) => {
   await expectDimmed(page, { except: ['new-document'], tooltip: 'Document is read-only.' })
 })
 
-test('is dimmed while a dialog or a drawer is open', async ({ page }) => {
+test('is dimmed while a dialog, a drawer or the documents screen is open', async ({ page }) => {
   await start(page)
+  await page.keyboard.press('Meta+Shift+o')
+  await expectDimmed(page, { except: ['new-document'] })
+  await page.keyboard.press('Escape')
+  await expectAvailable(page)
+
   await page.keyboard.press('Meta+,')
   await expectDimmed(page, { except: ['new-document'] })
   await page.keyboard.press('Escape')
@@ -129,7 +134,7 @@ test('New Document does the same as its shortcut', async ({ page }) => {
   await page.keyboard.press('Meta+,')
   await expectDimmed(page, { except: ['new-document'] })
   await choose(page, 'new-document')
-  await expect(page.locator('.title-bar-name')).toHaveText('Untitled.md')
+  await expect(page.locator('.title-bar-name')).toHaveText('Untitled')
   await expect(editorOf(page)).toBeFocused()
   await expectAvailable(page)
 })

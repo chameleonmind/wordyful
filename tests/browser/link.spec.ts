@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import { itemAt } from './support'
+
 import type { Page } from '@playwright/test'
 
 const editorOf = (page: Page) => page.locator('.ProseMirror')
@@ -146,7 +148,7 @@ test('the popover closes when the writer goes on somewhere else', async ({ page 
   await openPopover()
   await page.keyboard.press('Meta+Shift+o')
   await expect(popoverOf(page)).toHaveCount(0)
-  await expect(page.getByRole('treeitem', { name: 'A portable chapter.md' })).toBeFocused()
+  await expect(itemAt(page, 'Drafts/A portable chapter.md')).toBeFocused()
   await page.keyboard.press('Escape')
 
   // A version changed by another app is loaded, and with the old one goes the text to link.

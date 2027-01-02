@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import { openDocument } from './support'
+
 import type { Page } from '@playwright/test'
 
 // Where the caret is drawn is tested in caret.webkit.spec.ts.
@@ -139,8 +141,7 @@ test('the caret is neither in the document nor in copied text', async ({ page })
 
 test('only the caret of the open document is left after opening another one', async ({ page }) => {
   const { caret } = await open(page)
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
+  await openDocument(page, 'Drafts/Long-form notes.md')
   const paragraphs = page.locator('.ProseMirror p')
   await expect(paragraphs).toHaveCount(38)
   await paragraphs.nth(3).click()

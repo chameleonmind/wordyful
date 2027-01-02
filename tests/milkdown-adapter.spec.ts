@@ -478,6 +478,17 @@ describe('MilkdownEditorAdapter commands from outside', () => {
     expect(adapter.acceptsCommands()).toBe(false)
   })
 
+  it('does not take the focus while something covers the text', async () => {
+    await load('a|\n')
+    root.toggleAttribute('inert', true)
+    field.focus()
+    adapter.focus()
+    expect(document.activeElement).toBe(field)
+    root.toggleAttribute('inert', false)
+    adapter.focus()
+    expect(document.activeElement).toBe(editor())
+  })
+
   it('accepts them while the controls for the text have the focus', async () => {
     await load('a |b| c\n')
     field.focus()

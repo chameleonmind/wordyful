@@ -1,21 +1,21 @@
 import { expect, test } from '@playwright/test'
 
+import { openDocument as open } from './support'
 import { paragraphsOf, settle, stageOf } from './typewriter-support'
 
 import type { Locator, Page } from '@playwright/test'
 
 test.describe.configure({ mode: 'parallel' })
 
-async function openDocument(page: Page, name: string, paragraphs: number) {
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name }).click()
+async function openDocument(page: Page, path: string, paragraphs: number) {
+  await open(page, path)
   await expect(paragraphsOf(page)).toHaveCount(paragraphs)
   await settle(page)
 }
 
 async function openLongDocument(page: Page) {
   await page.goto('/')
-  await openDocument(page, 'Long-form notes.md', 38)
+  await openDocument(page, 'Drafts/Long-form notes.md', 38)
 }
 
 /** Clicks a block and waits for the editor to take over the browser's selection. */
@@ -160,10 +160,10 @@ for (const { name, scrollTop } of [
     await settle(page)
     const before = await blockTops(page)
     const reopenAfterToggle = async () => {
-      await openDocument(page, 'A portable chapter.md', 6)
+      await openDocument(page, 'Drafts/A portable chapter.md', 6)
       await toggle(page)
       await closeDrawer(page)
-      await openDocument(page, 'Long-form notes.md', 38)
+      await openDocument(page, 'Drafts/Long-form notes.md', 38)
     }
 
     await reopenAfterToggle()
@@ -189,9 +189,9 @@ for (const mode of ['on', 'off'])
       await stageOf(page).evaluate((element, value) => (element.scrollTop = value), scrollTop)
       await settle(page)
       const before = await blockTops(page)
-      await openDocument(page, 'A portable chapter.md', 6)
+      await openDocument(page, 'Drafts/A portable chapter.md', 6)
       await page.setViewportSize({ width: 1200, height: 600 })
-      await openDocument(page, 'Long-form notes.md', 38)
+      await openDocument(page, 'Drafts/Long-form notes.md', 38)
       if (scrollTop) expectSamePlaces(await blockTops(page), before)
       else expect(await stageOf(page).evaluate((element) => element.scrollTop)).toBe(0)
       await page.setViewportSize({ width: 1200, height: 1000 })

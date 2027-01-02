@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { displayName } from '../domain/entry-names'
+
 import type { TreeEntry } from '../domain/contracts'
 
 defineProps<{
@@ -23,7 +25,7 @@ const emit = defineEmits<{ choose: [document: TreeEntry] }>()
           :aria-current="document.path === activePath || undefined"
           @click="emit('choose', document)"
         >
-          <span class="recent-document-name">{{ document.name }}</span>
+          <span class="recent-document-name">{{ displayName(document) }}</span>
           <span class="recent-document-folder">{{ document.parentPath ?? workspaceName }}</span>
           <span v-if="document.path === activePath" class="active-indicator" aria-hidden="true" />
         </button>

@@ -13,29 +13,24 @@
   height: 100%;
 }
 
-.empty-workspace {
-  width: min(100%, 34rem);
-  margin: 18vh auto 0;
-  text-align: center;
+// Nothing in it may be seen or pressed, but it keeps its layout, and with it the scroll position.
+.writing-stage[inert] {
+  visibility: hidden;
 }
 
-.empty-workspace h1 {
-  font-family: var(--font-ui);
-  font-size: 1.65rem;
-  font-weight: 650;
+// Like the text, it scrolls behind the title bar.
+.documents-screen {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  overflow: auto;
+  padding: calc(var(--title-bar-height) + 1.4rem) clamp(1.25rem, 5vw, 4rem) 6rem;
+  scroll-padding-block: calc(var(--title-bar-height) + 0.75rem) 1rem;
 }
 
-.empty-workspace p {
-  margin-top: 0.55rem;
-  color: var(--muted);
-  font-size: 0.88rem;
-}
-
-.empty-workspace-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  column-gap: 0.5rem;
+.documents-page {
+  max-width: 74rem;
+  margin-inline: auto;
 }
 
 .reload-notice {

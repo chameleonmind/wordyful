@@ -15,7 +15,15 @@ import type {
 import { normalizeAppError } from '../domain/contracts'
 
 export type FlushReason =
-  'autosave' | 'manual' | 'switch' | 'rename' | 'move' | 'trash' | 'blur' | 'close'
+  | 'autosave'
+  | 'manual'
+  | 'switch'
+  | 'documents-screen'
+  | 'rename'
+  | 'move'
+  | 'trash'
+  | 'blur'
+  | 'close'
 
 export interface PersistenceViewState {
   saveState: SaveState

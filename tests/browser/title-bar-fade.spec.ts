@@ -35,7 +35,7 @@ const pageBackground = (page: Page) =>
 /** Opens the document with the pointer resting on the text in the lower part of the window. */
 async function start(page: Page) {
   await page.goto('/')
-  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter — Manuscript — Wordyful')
   await paragraphsOf(page).first().click()
   await page.mouse.move(400, 500)
   await page.mouse.move(401, 500)
@@ -164,14 +164,14 @@ test('it comes back for keyboard focus, a drawer, and a window in the background
   page,
 }) => {
   await startHidden(page)
-  await page.getByRole('button', { name: 'Browse files' }).focus()
+  await page.getByRole('button', { name: 'Sidebar' }).focus()
   await expectShown(page)
 
   await paragraphsOf(page).first().click()
   await page.mouse.move(401, 500)
   await page.keyboard.type('x')
   await expectHidden(page)
-  await page.keyboard.press('Meta+Shift+o')
+  await page.keyboard.press('Meta+Control+s')
   await expectShown(page)
   await page.keyboard.press('Escape')
 
