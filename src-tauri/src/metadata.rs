@@ -64,6 +64,11 @@ CREATE TABLE IF NOT EXISTS workspace_state (
   created_at             TEXT NOT NULL,
   updated_at             TEXT NOT NULL
 );
+-- What the writer chose on the documents screen.
+CREATE TABLE IF NOT EXISTS documents_screen (
+  singleton      INTEGER PRIMARY KEY CHECK (singleton = 1),
+  document_sort  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS documents (
   path                  TEXT PRIMARY KEY,
   cursor_anchor         INTEGER NOT NULL DEFAULT 0 CHECK (cursor_anchor >= 0),
@@ -142,6 +147,34 @@ pub struct WorkspaceStateDto {
     pub last_document_path: Option<String>,
     pub typewriter_enabled: bool,
     pub title_bar_fade_enabled: bool,
+    pub document_sort: DocumentSort,
+}
+
+/// How the documents screen sorts the documents in a folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DocumentSort {
+    #[default]
+    Name,
+    /// The last changed one first.
+    Changed,
+}
+
+impl DocumentSort {
+    fn stored(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Changed => "changed",
+        }
+    }
+
+    /// The default for one that only a later version knows.
+    fn from_stored(stored: &str) -> Self {
+        [Self::Name, Self::Changed]
+            .into_iter()
+            .find(|sort| sort.stored() == stored)
+            .unwrap_or_default()
+    }
 }
 
 impl Default for WorkspaceStateDto {
@@ -150,6 +183,7 @@ impl Default for WorkspaceStateDto {
             last_document_path: None,
             typewriter_enabled: true,
             title_bar_fade_enabled: true,
+            document_sort: DocumentSort::default(),
         }
     }
 }
@@ -163,6 +197,7 @@ pub struct WorkspaceStatePatchDto {
     pub last_document_path: Option<Option<String>>,
     pub typewriter_enabled: Option<bool>,
     pub title_bar_fade_enabled: Option<bool>,
+    pub document_sort: Option<DocumentSort>,
 }
 
 /// Wraps a field that is in the input, so that `null` is told apart from an absent field.
@@ -879,7 +914,17 @@ fn open_global(app: &AppHandle) -> Result<Connection, AppError> {
 }
 
 fn read_workspace_state(connection: &Connection) -> Result<WorkspaceStateDto, AppError> {
-    connection
+    let document_sort = connection
+        .query_row(
+            "SELECT document_sort FROM documents_screen WHERE singleton = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(database_error)?
+        .map(|stored| DocumentSort::from_stored(&stored))
+        .unwrap_or_default();
+    let state = connection
         .query_row(
             "SELECT last_document_path, typewriter_enabled, title_bar_fade_enabled
              FROM workspace_state WHERE singleton = 1",
@@ -889,18 +934,22 @@ fn read_workspace_state(connection: &Connection) -> Result<WorkspaceStateDto, Ap
                     last_document_path: row.get(0)?,
                     typewriter_enabled: row.get::<_, i64>(1)? != 0,
                     title_bar_fade_enabled: row.get::<_, i64>(2)? != 0,
+                    document_sort,
                 })
             },
         )
         .optional()
-        .map(|state| state.unwrap_or_default())
-        .map_err(database_error)
+        .map_err(database_error)?;
+    Ok(state.unwrap_or(WorkspaceStateDto {
+        document_sort,
+        ..WorkspaceStateDto::default()
+    }))
 }
 
 /// Merges `patch` into the stored state. A last used document in it also becomes the first of the
 /// recent ones.
 ///
-/// The state changes in one statement, so that updates close together, from this window or another,
+/// Each table changes in one statement, so that updates close together, from this window or another,
 /// cannot write back a stale copy of the fields they do not change.
 ///
 /// A new row always gets a typewriter value here: a table made by version 1 defaults to off.
@@ -929,6 +978,15 @@ fn patch_workspace_state(
             ],
         )
         .map_err(database_error)?;
+    if let Some(sort) = patch.document_sort {
+        transaction
+            .execute(
+                "INSERT INTO documents_screen(singleton, document_sort) VALUES(1, ?1)
+                 ON CONFLICT(singleton) DO UPDATE SET document_sort = excluded.document_sort",
+                [sort.stored()],
+            )
+            .map_err(database_error)?;
+    }
     if let Some(Some(path)) = &patch.last_document_path {
         record_recent_document(&transaction, path)?;
     }
@@ -1183,6 +1241,7 @@ mod tests {
         for table in [
             "schema_migrations",
             "workspace_state",
+            "documents_screen",
             "documents",
             "recent_documents",
             "recovery_drafts",
@@ -1463,6 +1522,59 @@ mod tests {
         );
         assert_eq!(workspace_state(&connection), (None, true));
         assert!(!title_bar_fades(&connection));
+    }
+
+    #[test]
+    fn documents_are_sorted_by_name_until_the_writer_chooses_otherwise() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        let sort = |connection: &Connection| {
+            serde_json::to_value(read_workspace_state(connection).unwrap()).unwrap()["documentSort"]
+                .clone()
+        };
+        assert_eq!(sort(&connection), "name");
+
+        let by_change = patch(serde_json::json!({ "documentSort": "changed" }));
+        patch_workspace_state(&mut connection, &by_change).unwrap();
+        // Nothing else changes it, and nothing else changes with it.
+        let opened = patch(serde_json::json!({ "lastDocumentPath": "Draft.md" }));
+        patch_workspace_state(&mut connection, &opened).unwrap();
+        drop(connection);
+
+        let connection = open_workspace(root.path()).unwrap();
+        assert_eq!(sort(&connection), "changed");
+        assert_eq!(
+            workspace_state(&connection),
+            (Some("Draft.md".into()), true)
+        );
+    }
+
+    #[test]
+    fn a_sorting_of_a_later_version_does_not_hide_the_rest_of_the_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut connection = open_workspace(root.path()).unwrap();
+        let off = patch(serde_json::json!({ "typewriterEnabled": false }));
+        patch_workspace_state(&mut connection, &off).unwrap();
+        connection
+            .execute_batch("INSERT INTO documents_screen VALUES(1, 'by-length')")
+            .unwrap();
+        assert_eq!(workspace_state(&connection), (None, false));
+        assert_eq!(
+            read_workspace_state(&connection).unwrap().document_sort,
+            DocumentSort::Name
+        );
+    }
+
+    #[test]
+    fn the_sorting_does_not_make_older_builds_refuse_the_database() {
+        let root = tempfile::tempdir().unwrap();
+        let connection = open_workspace(root.path()).unwrap();
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 3);
     }
 
     /// Creates the workspace database as an earlier version did, and runs `rows` in it.

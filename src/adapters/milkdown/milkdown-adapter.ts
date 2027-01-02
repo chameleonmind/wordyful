@@ -187,6 +187,8 @@ export class MilkdownEditorAdapter implements EditorPort {
   }
 
   focus(): void {
+    // Something is in front of the text. WebKit may give it the focus even so.
+    if (this.root?.closest('[inert]')) return
     // ProseMirror asks the browser not to scroll to the caret, but WebKit does.
     this.typewriter.withoutScrolling(() => this.view?.focus())
   }

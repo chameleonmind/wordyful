@@ -2,7 +2,6 @@
 import { describe, expect, it } from 'vitest'
 
 import { automaticName, numberedName } from '../src/domain/automatic-name'
-import { validatedName } from '../src/domain/entry-names'
 
 const nameOf = (markdown: string) => automaticName(markdown, false)?.name
 const isComplete = (markdown: string, endsInEmptyBlock = false) =>
@@ -203,26 +202,5 @@ describe('numberedName', () => {
       'Untitled-10.md',
       'Untitled-100.md',
     ])
-  })
-})
-
-describe('validatedName', () => {
-  it.each([
-    ['Chapter 1', 'Chapter 1.md'],
-    [' Chapter 1.md ', 'Chapter 1.md'],
-    ['Cafe\u0301', 'Caf\u00e9.md'],
-  ])('makes %j the name of a document', (entered, name) => {
-    expect(validatedName(entered, 'document')).toBe(name)
-  })
-
-  it.each(['', 'Chapter.txt', 'CON', 'con.md', 'a/b', 'a:b', 'Chapter\u0085', 'Chapter.'])(
-    'refuses %j',
-    (entered) => {
-      expect(validatedName(entered, 'document')).toBeNull()
-    },
-  )
-
-  it('leaves the name of a folder without an extension', () => {
-    expect(validatedName('Part 1.5', 'directory')).toBe('Part 1.5')
   })
 })

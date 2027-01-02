@@ -25,7 +25,7 @@ Against the [delivery roadmap](docs/02-delivery-roadmap.md):
 
 ## What it does today
 
-- **Workspaces.** Open any folder as a workspace (or pick a recent one) and browse its `.md` files in a sidebar, which also lists the documents you used last. You can create, rename, move, and trash documents and folders. A new document opens at once, without asking for a name, and is named after its opening words. One workspace per window.
+- **Workspaces.** Open any folder as a workspace (or pick a recent one). The documents screen shows its folders and `.md` files, one folder at a time, sorted by name or by last change. You can create, rename, move, and trash documents and folders there. The sidebar lists the documents you used last. A new document opens at once, without asking for a name, and is named after its opening words. One workspace per window.
 - **Prose-first editing.** A custom Milkdown/ProseMirror editor with no block handles, slash menus, or visible Markdown punctuation.
 - **Safe-by-default Markdown.** A file is editable only if every construct in it round-trips safely. Anything else opens as a protected, read-only source view that explains why and offers to open the file in your default editor, so Wordyful never rewrites syntax it does not understand.
 - **Durable autosave.** Saves 750 ms after you stop typing, and also when you switch documents, the window loses focus, the window closes, or you quit the app. Every write is atomic (temp file, fsync, rename) and conditional on the file's content hash, so external edits are never overwritten. On macOS, a file keeps its Finder tags, other extended attributes, access control list, creation date and hidden flag.
@@ -55,19 +55,20 @@ A UTF-8 byte-order mark and the file's line-ending style (LF or CRLF) are also p
 
 On Windows and Linux, use Ctrl in place of ⌘.
 
-| Shortcut  | Action                                         |
-| --------- | ---------------------------------------------- |
-| ⌘N        | New document                                   |
-| ⌘S        | Save now (and check the file on disk)          |
-| ⌘⇧O       | Open or close the sidebar (Esc closes)         |
-| ⌘,        | Open or close workspace settings (Esc closes)  |
-| ⌘B / ⌘I   | Bold / italic                                  |
-| ⌘E        | Inline code                                    |
-| ⌘K        | Link the selected text, or edit the link there |
-| ⌘⇧7 / ⌘⇧8 | Numbered list / bullet list                    |
-| ⌘⌥0       | Paragraph                                      |
-| ⌘⌥1–3     | Heading 1–3                                    |
-| ⌃⇧P       | Open or close the formatting bar (Esc closes)  |
+| Shortcut  | Action                                             |
+| --------- | -------------------------------------------------- |
+| ⌘N        | New document                                       |
+| ⌘S        | Save now (and check the file on disk)              |
+| ⌘⇧O       | Open or close the documents screen (Esc closes)    |
+| ⌃⌘S       | Open or close the sidebar (macOS only, Esc closes) |
+| ⌘,        | Open or close workspace settings (Esc closes)      |
+| ⌘B / ⌘I   | Bold / italic                                      |
+| ⌘E        | Inline code                                        |
+| ⌘K        | Link the selected text, or edit the link there     |
+| ⌘⇧7 / ⌘⇧8 | Numbered list / bullet list                        |
+| ⌘⌥0       | Paragraph                                          |
+| ⌘⌥1–3     | Heading 1–3                                        |
+| ⌃⇧P       | Open or close the formatting bar (Esc closes)      |
 
 Markdown input rules also work as you type: `# `–`### `, `> `, `- `, `1. `, ` ``` `, `---`, `*italic*`, `**bold**`, and `` `code` ``.
 
@@ -148,7 +149,7 @@ Rust commands ──► filesystem / SQLite / native platform
 ```
 src/
 ├── App.vue                    Shell: wires components to the workspace controller, global shortcuts
-├── components/                Navigator, workspace settings, dialogs, status, welcome screen
+├── components/                Documents screen, sidebar, workspace settings, dialogs, status, welcome screen
 ├── application/               Workflow orchestration: workspace controller, autosave coordinator, runtime wiring
 ├── domain/
 │   ├── contracts.ts           Shared types and port interfaces, including EditorPort (read this first)

@@ -1,6 +1,14 @@
 import { expect, test } from '@playwright/test'
 
-import { conflictOnNextSave, openNavigator, serveWith } from './support'
+import {
+  conflictOnNextSave,
+  documentsScreen,
+  goToFolder,
+  itemAt,
+  openDocument,
+  openDocumentsScreen,
+  serveWith,
+} from './support'
 
 import type { Page } from '@playwright/test'
 
@@ -8,16 +16,14 @@ test.describe.configure({ mode: 'parallel' })
 
 const editorOf = (page: Page) => page.locator('.ProseMirror')
 const nameOf = (page: Page) => page.locator('.title-bar-name')
-const navigator = (page: Page) => page.locator('#workspace-navigator')
-const entry = (page: Page, path: string) => page.locator(`[data-entry-path="${path}"]`)
-const selected = (page: Page) => page.locator('.tree-entry.is-selected')
+const newDocument = (page: Page) => page.getByRole('button', { name: 'New document' })
 
 async function startDocument(page: Page) {
   await page.goto('/')
-  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
-  await openNavigator(page)
-  await page.getByRole('button', { name: 'New document' }).click()
-  await expect(nameOf(page)).toHaveText('Untitled.md')
+  await expect(page).toHaveTitle('A portable chapter — Manuscript — Wordyful')
+  await openDocumentsScreen(page)
+  await newDocument(page).click()
+  await expect(nameOf(page)).toHaveText('Untitled')
 }
 
 const refusal = 'Wordyful no longer has permission to access this item.'
@@ -31,28 +37,46 @@ const refuseDocuments = (page: Page) =>
     ),
   )
 
-test('a new document opens without asking for a name, in the selected folder', async ({ page }) => {
+test('a new document opens without asking for a name, in the folder that is shown', async ({
+  page,
+}) => {
   await startDocument(page)
-  await expect(navigator(page)).toHaveCount(0)
+  await expect(documentsScreen(page)).toHaveCount(0)
   await expect(editorOf(page)).toBeFocused()
   await expect(editorOf(page)).toHaveText('')
 
-  await openNavigator(page)
-  await expect(selected(page)).toHaveAttribute('data-entry-path', 'Drafts/Untitled.md')
-  await entry(page, 'Research').click()
-  // The open one is still empty, so it only gets the caret back.
-  await page.getByRole('button', { name: 'New document' }).click()
-  await expect(navigator(page)).toHaveCount(0)
+  await openDocumentsScreen(page)
+  await expect(itemAt(page, 'Drafts/Untitled.md')).toBeFocused()
+  // It is still empty, so it only gets the caret back.
+  await newDocument(page).click()
+  await expect(documentsScreen(page)).toHaveCount(0)
   await expect(editorOf(page)).toBeFocused()
   await page.keyboard.type('Ideas')
 
-  await openNavigator(page)
-  await entry(page, 'Research').click()
-  await page.getByRole('button', { name: 'New document' }).click()
+  await openDocumentsScreen(page)
+  await expect(page.locator('[data-entry-path*="Untitled"]')).toHaveCount(1)
+  await goToFolder(page, 'Research')
+  await newDocument(page).click()
   await expect(editorOf(page)).toHaveText('')
-  await openNavigator(page)
-  await expect(selected(page)).toHaveAttribute('data-entry-path', 'Research/Untitled.md')
-  await expect(entry(page, 'Drafts/Ideas.md')).toBeVisible()
+  await openDocumentsScreen(page)
+  await expect(itemAt(page, 'Research/Untitled.md')).toHaveAttribute('aria-current', 'true')
+  await goToFolder(page, 'Drafts')
+  await expect(itemAt(page, 'Drafts/Ideas.md')).toBeVisible()
+})
+
+test('an untouched new document goes when another one is created in another folder', async ({
+  page,
+}) => {
+  await startDocument(page)
+  await openDocumentsScreen(page)
+  await goToFolder(page, 'Research')
+  await newDocument(page).click()
+  await expect(editorOf(page)).toBeFocused()
+  await openDocumentsScreen(page)
+  await expect(itemAt(page, 'Research/Untitled.md')).toBeFocused()
+  await goToFolder(page, 'Drafts')
+  await expect(itemAt(page, 'Drafts/A portable chapter.md')).toBeVisible()
+  await expect(itemAt(page, 'Drafts/Untitled.md')).toHaveCount(0)
 })
 
 test('a new document is named while the writer goes on typing', async ({ page }) => {
@@ -62,8 +86,8 @@ test('a new document is named while the writer goes on typing', async ({ page })
   await expect(titleBar).toHaveCSS('opacity', '0')
   await page.keyboard.press('Enter')
   await page.keyboard.type('It rain')
-  await expect(nameOf(page)).toHaveText('Chapter 1 - The Storm.md')
-  await expect(page).toHaveTitle('Chapter 1 - The Storm.md — Manuscript — Wordyful')
+  await expect(nameOf(page)).toHaveText('Chapter 1 - The Storm')
+  await expect(page).toHaveTitle('Chapter 1 - The Storm — Manuscript — Wordyful')
   await expect(titleBar).toHaveCSS('opacity', '0')
 
   await page.keyboard.type('ed.')
@@ -73,28 +97,46 @@ test('a new document is named while the writer goes on typing', async ({ page })
   await expect(editorOf(page)).toHaveText('')
   // It stays what it was named.
   await expect(page.getByText('Saved', { exact: true })).toBeAttached({ timeout: 3_000 })
-  await expect(nameOf(page)).toHaveText('Chapter 1 - The Storm.md')
+  await expect(nameOf(page)).toHaveText('Chapter 1 - The Storm')
 })
 
-test('the navigator follows a document that is named while it is open', async ({ page }) => {
+test('the documents screen does not name a document whose opening is not complete', async ({
+  page,
+}) => {
+  await startDocument(page)
+  await page.keyboard.type('Shopp')
+  await page.keyboard.press('Meta+Shift+o')
+  await expect(itemAt(page, 'Drafts/Untitled.md')).toBeFocused()
+  // Longer than it takes to save, and to name what was left.
+  await page.waitForTimeout(1_200)
+  await expect(itemAt(page, 'Drafts/Untitled.md')).toBeFocused()
+
+  await page.keyboard.press('Escape')
+  await page.keyboard.type('ing list')
+  await page.keyboard.press('Enter')
+  await expect(nameOf(page)).toHaveText('Shopping list')
+})
+
+test('the focus follows a document that gets its name on the documents screen', async ({
+  page,
+}) => {
   await startDocument(page)
   await page.keyboard.type('Shopping list')
   await page.keyboard.press('Enter')
   await page.keyboard.press('Meta+Shift+o')
-  await expect(entry(page, 'Drafts/Untitled.md')).toBeFocused()
-  await expect(entry(page, 'Drafts/Shopping list.md')).toHaveAttribute('aria-selected', 'true')
-  await expect(entry(page, 'Drafts/Shopping list.md')).toBeFocused()
+  const named = itemAt(page, 'Drafts/Shopping list.md')
+  await expect(named).toHaveAttribute('aria-current', 'true')
+  await expect(named).toBeFocused()
   await page.keyboard.press('ArrowUp')
-  await expect(entry(page, 'Drafts/Long-form notes.md')).toBeFocused()
+  await expect(itemAt(page, 'Drafts/Long-form notes.md')).toBeFocused()
 })
 
 test('a new document that stays empty goes when another one opens', async ({ page }) => {
   await startDocument(page)
-  await openNavigator(page)
-  await entry(page, 'Drafts/Long-form notes.md').click()
-  await expect(nameOf(page)).toHaveText('Long-form notes.md')
-  await openNavigator(page)
-  await expect(entry(page, 'Drafts/Untitled.md')).toHaveCount(0)
+  await openDocument(page, 'Drafts/Long-form notes.md')
+  await openDocumentsScreen(page)
+  await expect(itemAt(page, 'Drafts/Long-form notes.md')).toBeFocused()
+  await expect(itemAt(page, 'Drafts/Untitled.md')).toHaveCount(0)
 })
 
 test.describe('the shortcut', () => {
@@ -106,28 +148,28 @@ test.describe('the shortcut', () => {
   test('creates a document next to the open one, once', async ({ page }) => {
     await start(page)
     await page.keyboard.press('Meta+n')
-    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(nameOf(page)).toHaveText('Untitled')
     await expect(editorOf(page)).toBeFocused()
     await expect(editorOf(page)).toHaveText('')
     // This one is still empty, so it only keeps the caret.
     await page.keyboard.press('Meta+n')
     await page.keyboard.type('Ideas')
     await expect(editorOf(page)).toHaveText('Ideas')
-    await openNavigator(page)
-    await expect(entry(page, 'Drafts/Untitled.md')).toBeVisible()
+    await openDocumentsScreen(page)
+    await expect(itemAt(page, 'Drafts/Untitled.md')).toBeVisible()
     await expect(page.locator('[data-entry-path*="Untitled"]')).toHaveCount(1)
   })
 
-  test('uses the folder that is selected in the open navigator', async ({ page }) => {
+  test('uses the folder that the documents screen shows', async ({ page }) => {
     await start(page)
-    await openNavigator(page)
-    await entry(page, 'Research').click()
+    await openDocumentsScreen(page)
+    await goToFolder(page, 'Research')
     await page.keyboard.press('Meta+n')
-    await expect(navigator(page)).toHaveCount(0)
-    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(documentsScreen(page)).toHaveCount(0)
+    await expect(nameOf(page)).toHaveText('Untitled')
     await expect(editorOf(page)).toBeFocused()
-    await openNavigator(page)
-    await expect(selected(page)).toHaveAttribute('data-entry-path', 'Research/Untitled.md')
+    await openDocumentsScreen(page)
+    await expect(itemAt(page, 'Research/Untitled.md')).toBeFocused()
   })
 
   test('goes from the workspace settings to the new document', async ({ page }) => {
@@ -136,7 +178,7 @@ test.describe('the shortcut', () => {
     await page.keyboard.press('Meta+,')
     await expect(settings).toBeVisible()
     await page.keyboard.press('Meta+n')
-    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(nameOf(page)).toHaveText('Untitled')
     await expect(settings).toHaveCount(0)
     await expect(editorOf(page)).toBeFocused()
   })
@@ -149,7 +191,7 @@ test.describe('the shortcut', () => {
     await page.keyboard.press('Meta+k')
     await expect(page.getByLabel('Link destination')).toBeFocused()
     await page.keyboard.press('Meta+n')
-    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(nameOf(page)).toHaveText('Untitled')
     await expect(page.getByRole('dialog', { name: 'Link' })).toHaveCount(0)
     await expect(editorOf(page)).toBeFocused()
   })
@@ -164,19 +206,21 @@ test.describe('the shortcut', () => {
     await page.goto('/')
     await expect(page.getByRole('heading', { name: 'This document is protected' })).toBeVisible()
     await page.keyboard.press('Meta+n')
-    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(nameOf(page)).toHaveText('Untitled')
     await expect(editorOf(page)).toBeFocused()
-    await openNavigator(page)
-    await entry(page, 'Research').click()
-    await expect(entry(page, 'Research/Untitled.md')).toBeVisible()
+    await openDocumentsScreen(page)
+    await expect(itemAt(page, 'Research/Untitled.md')).toBeVisible()
   })
 
-  test('says in the navigator why it could not create one', async ({ page }) => {
+  test('says on the documents screen why it could not create one', async ({ page }) => {
     await refuseDocuments(page)
     await start(page)
     await page.keyboard.press('Meta+n')
-    await expect(navigator(page).getByRole('alert')).toHaveText(refusal)
-    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+    await expect(documentsScreen(page).getByRole('alert')).toHaveText(refusal)
+    await page.keyboard.press('Escape')
+    await expect(nameOf(page)).toHaveText('A portable chapter')
+    await openDocumentsScreen(page)
+    await expect(page.getByRole('alert')).toHaveCount(0)
   })
 
   test('takes the key of each system, on every keyboard layout', async ({ page }) => {
@@ -192,18 +236,18 @@ test.describe('the shortcut', () => {
     expect(await press({ key: 'n', keyCode: 78, ctrlKey: true })).toBe(false)
     expect(await press({ key: 'n', keyCode: 78, metaKey: true, shiftKey: true })).toBe(false)
     expect(await press({ key: 'n', keyCode: 78, metaKey: true, altKey: true })).toBe(false)
-    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+    await expect(nameOf(page)).toHaveText('A portable chapter')
     expect(await press({ key: 'т', keyCode: 78, metaKey: true })).toBe(true)
-    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(nameOf(page)).toHaveText('Untitled')
 
     await page.addInitScript(() =>
       Object.defineProperty(navigator, 'platform', { get: () => 'Win32' }),
     )
     await start(page)
     expect(await press({ key: 'n', keyCode: 78, metaKey: true })).toBe(false)
-    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+    await expect(nameOf(page)).toHaveText('A portable chapter')
     expect(await press({ key: 'n', keyCode: 78, ctrlKey: true })).toBe(true)
-    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await expect(nameOf(page)).toHaveText('Untitled')
   })
 
   test('does nothing on the welcome screen', async ({ page }) => {
@@ -236,7 +280,7 @@ test.describe('the shortcut', () => {
     await page.keyboard.press('Meta+n')
     await page.waitForTimeout(200)
     await expect(dialog).toBeVisible()
-    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+    await expect(nameOf(page)).toHaveText('A portable chapter')
   })
 
   test('leaves the dialog of a document that was still loading to the writer', async ({ page }) => {
@@ -255,8 +299,8 @@ test.describe('the shortcut', () => {
     await expect(dialog).toBeVisible()
     await page.waitForTimeout(200)
     await expect(dialog).toBeVisible()
-    await expect(nameOf(page)).toHaveText('A portable chapter.md')
-    await expect(navigator(page)).toHaveCount(0)
+    await expect(nameOf(page)).toHaveText('A portable chapter')
+    await expect(documentsScreen(page)).toHaveCount(0)
   })
 
   test('keeps what is typed while the new document is created', async ({ page }) => {
@@ -271,9 +315,8 @@ test.describe('the shortcut', () => {
     await page.waitForFunction(() => 'goOn' in window)
     await page.keyboard.type('TYPED_ON ')
     await page.evaluate(() => (window as unknown as { goOn: () => void }).goOn())
-    await expect(nameOf(page)).toHaveText('Untitled.md')
-    await openNavigator(page)
-    await entry(page, 'Drafts/A portable chapter.md').click()
+    await expect(nameOf(page)).toHaveText('Untitled')
+    await openDocument(page, 'Drafts/A portable chapter.md')
     await expect(editorOf(page)).toContainText('TYPED_ON')
   })
 
@@ -288,7 +331,7 @@ test.describe('the shortcut', () => {
 
     await page.keyboard.press('Meta+n')
     await expect(dialog).toBeVisible()
-    await expect(navigator(page)).toHaveCount(0)
+    await expect(documentsScreen(page)).toHaveCount(0)
     await expect(editorOf(page)).toContainText('LOCAL_WORDS')
   })
 })
@@ -299,40 +342,31 @@ test.describe('without an open document', () => {
       source.replace(/lastDocumentPath: "[^"]*"/, 'lastDocumentPath: "Drafts/Gone.md"'),
     ),
   )
-  const create = (page: Page) => page.getByRole('button', { name: 'New Document', exact: true })
 
-  test('the empty workspace creates one at the top, ready to type', async ({ page }) => {
-    await page.goto('/')
-    await create(page).click()
-    await expect(nameOf(page)).toHaveText('Untitled.md')
-    await expect(navigator(page)).toHaveCount(0)
-    await expect(editorOf(page)).toBeFocused()
-    await openNavigator(page)
-    await expect(entry(page, 'Untitled.md')).toHaveAttribute('aria-selected', 'true')
-  })
+  for (const [how, create] of [
+    ['the button', (page: Page) => newDocument(page).click()],
+    ['the shortcut', (page: Page) => page.keyboard.press('Meta+n')],
+  ] as const)
+    test(`${how} creates one at the top, ready to type`, async ({ page }) => {
+      await page.goto('/')
+      await expect(documentsScreen(page)).toBeVisible()
+      await create(page)
+      await expect(nameOf(page)).toHaveText('Untitled')
+      await expect(documentsScreen(page)).toHaveCount(0)
+      await expect(editorOf(page)).toBeFocused()
+      await openDocumentsScreen(page)
+      await expect(itemAt(page, 'Untitled.md')).toBeFocused()
+    })
 
-  test('the shortcut creates one at the top, too', async ({ page }) => {
-    await page.goto('/')
-    await expect(create(page)).toBeVisible()
-    await page.keyboard.press('Meta+n')
-    await expect(editorOf(page)).toBeFocused()
-    await openNavigator(page)
-    await expect(entry(page, 'Untitled.md')).toBeVisible()
-  })
-
-  test('both places say why one could not be created', async ({ page }) => {
+  test('the screen says why one could not be created', async ({ page }) => {
     await refuseDocuments(page)
     await page.goto('/')
-    await create(page).click()
+    await newDocument(page).click()
     await expect(page.getByRole('alert')).toHaveText(refusal)
-    await expect(create(page)).toBeFocused()
-
-    await openNavigator(page)
-    await page.getByRole('button', { name: 'New document', exact: true }).click()
-    await expect(navigator(page).getByRole('alert')).toHaveText(refusal)
+    await expect(newDocument(page)).toBeFocused()
 
     await page.evaluate(() => Object.assign(window, { allowed: true }))
-    await page.getByRole('button', { name: 'New document', exact: true }).click()
+    await newDocument(page).click()
     await expect(editorOf(page)).toBeFocused()
     await expect(page.getByRole('alert')).toHaveCount(0)
   })

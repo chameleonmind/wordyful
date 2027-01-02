@@ -11,6 +11,8 @@ const props = defineProps<{
   metadataDegraded: boolean
   liveUpdatesUnavailable: boolean
   conflictDialogOpen: boolean
+  /** The documents screen is in front of the text, and says itself what is wrong with the tree. */
+  documentsOpen: boolean
 }>()
 
 const emit = defineEmits<{ resolve: []; refresh: [] }>()
@@ -31,6 +33,7 @@ const needsAttention = computed(() => props.saveFailed || props.saveState === 'c
 <template>
   <!-- Not in the title bar element, because a failed save has to stay visible without it. -->
   <div
+    v-show="needsAttention || !documentsOpen"
     class="save-status"
     :class="{ 'needs-attention': needsAttention }"
     data-tauri-drag-region="deep"
@@ -48,7 +51,7 @@ const needsAttention = computed(() => props.saveFailed || props.saveState === 'c
   <div class="workspace-warnings">
     <p v-if="metadataDegraded">Metadata unavailable</p>
     <div class="live-updates-status" aria-live="polite">
-      <template v-if="liveUpdatesUnavailable">
+      <template v-if="liveUpdatesUnavailable && !documentsOpen">
         <p>Outside changes not tracked</p>
         <button type="button" @click="emit('refresh')">Refresh</button>
       </template>

@@ -1,22 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { createDocument, openNavigator } from './support'
-
-async function openDocument(page: import('@playwright/test').Page, name: string) {
-  await openNavigator(page)
-  const parent = new Map([
-    ['Imported document.md', 'Research'],
-    ['Project notes.md', 'Research'],
-    ['Full manuscript.md', 'Archive'],
-    ['Early fragment.md', 'Archive'],
-    ['Recovered notes.md', 'Archive'],
-  ]).get(name)
-  if (parent) {
-    const folder = page.getByRole('treeitem', { name: parent })
-    if ((await folder.getAttribute('aria-expanded')) === 'false') await folder.click()
-  }
-  await page.getByRole('treeitem', { name }).click()
-}
+import { createDocument, itemAt, openDocument, openDocumentsScreen } from './support'
 
 test('renders supported Markdown without source punctuation or prohibited UI', async ({ page }) => {
   await page.goto('/')
@@ -32,7 +16,7 @@ test('renders supported Markdown without source punctuation or prohibited UI', a
 
 test('unsupported input never creates an editable or saving session', async ({ page }) => {
   await page.goto('/')
-  await openDocument(page, 'Imported document.md')
+  await openDocument(page, 'Research/Imported document.md')
   await expect(page.locator('.unsupported-source')).toBeVisible()
   await expect(page.getByTestId('editor-root').locator('[contenteditable="true"]')).toHaveCount(0)
   await expect(page.getByText('Images are not editable yet.')).toBeVisible()
@@ -44,7 +28,7 @@ test('a read-only document can be opened in the default editor on the desktop on
   page,
 }) => {
   await page.goto('/')
-  await openDocument(page, 'Imported document.md')
+  await openDocument(page, 'Research/Imported document.md')
   const open = page.getByRole('button', { name: 'Open in Default Editor' })
   await expect(page.getByText('Images are not editable yet.')).toBeVisible()
   await expect(open).toHaveCount(0)
@@ -65,7 +49,7 @@ test('a read-only document can be opened in the default editor on the desktop on
   }, '/src/adapters/in-memory/workspace.ts')
   const error = page.getByText('No other app could open this document.')
 
-  await openDocument(page, 'Early fragment.md')
+  await openDocument(page, 'Archive/Early fragment.md')
   await open.click()
   await expect(error).toBeVisible()
 
@@ -74,7 +58,7 @@ test('a read-only document can be opened in the default editor on the desktop on
   await expect(error).toHaveCount(0)
 
   // An editable document has nothing to open elsewhere.
-  await openDocument(page, 'Project notes.md')
+  await openDocument(page, 'Research/Project notes.md')
   await expect(page.locator('.ProseMirror')).toBeEditable()
   await expect(open).toHaveCount(0)
 })
@@ -86,7 +70,7 @@ test('read-only source remains focusable and copyable at a constrained width', a
   await page.setViewportSize({ width: 640, height: 720 })
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   await page.goto('/')
-  await openDocument(page, 'Imported document.md')
+  await openDocument(page, 'Research/Imported document.md')
   const source = page.locator('.unsupported-source')
   await source.focus()
   await expect(source).toBeFocused()
@@ -102,7 +86,7 @@ test('read-only source remains focusable and copyable at a constrained width', a
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
     .toContain('This file stays read-only')
-  await expect(page.getByRole('button', { name: 'Browse files' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Documents', exact: true })).toBeVisible()
 })
 
 test('plain-text paste keeps Markdown punctuation literal and autosaves', async ({ page }) => {
@@ -178,9 +162,9 @@ test('switching documents flushes content and resets undo history', async ({ pag
   const editor = page.locator('.ProseMirror')
   await editor.click()
   await page.keyboard.type('SESSION_ONLY ')
-  await openDocument(page, 'Project notes.md')
+  await openDocument(page, 'Research/Project notes.md')
   await expect(page.locator('.ProseMirror')).toContainText('Frontmatter is isolated')
-  await openDocument(page, 'A portable chapter.md')
+  await openDocument(page, 'Drafts/A portable chapter.md')
   await expect(page.locator('.ProseMirror')).toContainText('SESSION_ONLY')
   await page.keyboard.press('Meta+z')
   await expect(page.locator('.ProseMirror')).toContainText('SESSION_ONLY')
@@ -210,19 +194,21 @@ test('text the editor cannot serialize is reported and blocks switching', async 
   await expect(page.getByText('Save failed', { exact: true })).toBeVisible({ timeout: 3_000 })
   await expect(panel).toContainText('could not turn this document into Markdown')
 
-  await openDocument(page, 'Project notes.md')
-  await expect(page.locator('.title-bar-name')).toHaveText('A portable chapter.md')
-  await expect(editor).toContainText('LATEST_WORDS')
+  await openDocumentsScreen(page)
+  await itemAt(page, 'Drafts/Long-form notes.md').click()
+  await expect(itemAt(page, 'Drafts/A portable chapter.md')).toHaveAttribute('aria-current', 'true')
   await page.keyboard.press('Escape')
+  await expect(page.locator('.title-bar-name')).toHaveText('A portable chapter')
+  await expect(editor).toContainText('LATEST_WORDS')
 
   await setParagraphsSerializable(true)
   await panel.getByRole('button', { name: 'Retry' }).click()
   await expect(page.getByText('Saved', { exact: true })).toBeVisible()
   await expect(panel).toHaveCount(0)
 
-  await openDocument(page, 'Project notes.md')
+  await openDocument(page, 'Research/Project notes.md')
   await expect(editor).toContainText('Frontmatter is isolated')
-  await openDocument(page, 'A portable chapter.md')
+  await openDocument(page, 'Drafts/A portable chapter.md')
   await expect(editor).toContainText('LATEST_WORDS')
   expect(pageErrors).toEqual([])
 })
@@ -269,36 +255,6 @@ test('Command+E turns inline code on and off, and the shortcut for switching win
   await expect(code).toHaveCount(0)
 })
 
-test('navigator creates a document and opens it again', async ({ page }) => {
-  await page.goto('/')
-  await createDocument(page)
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Untitled.md' }).click()
-  await expect(page.locator('.ProseMirror')).toBeFocused()
-})
-
-test('navigator rejects names that start with a dot', async ({ page }) => {
-  const error = page.getByText('Names cannot start with a dot, because Wordyful hides those items.')
-  await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-
-  await page.getByRole('button', { name: 'File management options' }).click()
-  await page.getByRole('menuitem', { name: 'Rename' }).click()
-  await page.getByLabel('Rename').fill('.ideas')
-  await page.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(error).toBeVisible()
-
-  await page.getByRole('button', { name: 'New folder' }).click()
-  await expect(error).toHaveCount(0)
-  await page.getByLabel('New folder').fill(' .ideas')
-  await page.getByRole('button', { name: 'Create' }).click()
-  await expect(error).toBeVisible()
-
-  await page.getByLabel('New folder').fill('ideas')
-  await page.getByRole('button', { name: 'Create' }).click()
-  await expect(page.getByRole('treeitem', { name: 'ideas' })).toBeVisible()
-})
-
 test('a new document with an empty paragraph remains editable after reopening', async ({
   page,
 }) => {
@@ -313,8 +269,8 @@ test('a new document with an empty paragraph remains editable after reopening', 
   await page.keyboard.type('Second paragraph')
   await expect(page.getByText('Saved', { exact: true })).toBeVisible({ timeout: 3_000 })
 
-  await openDocument(page, 'Project notes.md')
-  await openDocument(page, 'First paragraph.md')
+  await openDocument(page, 'Research/Project notes.md')
+  await openDocument(page, 'Drafts/First paragraph.md')
 
   await expect(page.locator('.unsupported-source')).toHaveCount(0)
   await expect(page.getByText('Raw HTML is not editable.')).toHaveCount(0)
@@ -360,8 +316,8 @@ test('Backspace removes an empty Markdown heading after reopening', async ({ pag
   await expect(editor.locator('h2')).toHaveCount(1)
   await expect(page.getByText('Saved', { exact: true })).toBeVisible({ timeout: 3_000 })
 
-  await openDocument(page, 'Project notes.md')
-  await openDocument(page, 'Heading test.md')
+  await openDocument(page, 'Research/Project notes.md')
+  await openDocument(page, 'Drafts/Heading test.md')
   await expect(editor).toContainText('Body paragraph')
   await page.evaluate(() => {
     const editor = document.querySelector<HTMLElement>('.ProseMirror')!
@@ -509,7 +465,7 @@ test('no space is left between lines of text, which WebKit would add to the care
   page,
 }) => {
   await page.goto('/')
-  await openDocument(page, 'Long-form notes.md')
+  await openDocument(page, 'Drafts/Long-form notes.md')
   const editor = page.locator('.ProseMirror')
   await expect(editor.locator('p')).toHaveCount(38)
   await editor.locator('p').first().click()

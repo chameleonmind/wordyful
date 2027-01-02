@@ -15,6 +15,7 @@ import { connectMenuBar } from './application/menu-bar'
 import { createApplicationRuntime } from './application/runtime'
 import { WorkspaceController } from './application/workspace-controller'
 import ConflictDialog from './components/ConflictDialog.vue'
+import DocumentsScreen from './components/DocumentsScreen.vue'
 import FormattingBar from './components/FormattingBar.vue'
 import LinkPopover from './components/LinkPopover.vue'
 import RecoveryDialog from './components/RecoveryDialog.vue'
@@ -22,21 +23,28 @@ import ReloadConfirmDialog from './components/ReloadConfirmDialog.vue'
 import SaveErrorPanel from './components/SaveErrorPanel.vue'
 import TitleBar from './components/TitleBar.vue'
 import WelcomeState from './components/WelcomeState.vue'
-import WorkspaceNavigator from './components/WorkspaceNavigator.vue'
 import WorkspaceSettings from './components/WorkspaceSettings.vue'
+import WorkspaceSidebar from './components/WorkspaceSidebar.vue'
 import { useFormattingBar } from './components/formatting-bar'
-import { isNewDocumentShortcut } from './components/keyboard'
+import { isNewDocumentShortcut, isSidebarShortcut } from './components/keyboard'
 import { useTitleBarFade } from './components/title-bar-fade'
 import { useDragBehindOverlay, useWindowControls } from './components/title-bar-window'
 
+import { displayName } from './domain/entry-names'
+
 import type { ApplicationState } from './application/workspace-controller'
-import type { LinkRequest, MenuState } from './domain/contracts'
+import type { LinkRequest, MenuState, RelativePath } from './domain/contracts'
 
 const editorRoot = ref<HTMLElement>()
 const titleBar = ref<InstanceType<typeof TitleBar>>()
 const formattingBar = ref<InstanceType<typeof FormattingBar>>()
-const workspaceNavigator = ref<InstanceType<typeof WorkspaceNavigator>>()
-const navigatorOpen = ref(false)
+const workspaceSidebar = ref<InstanceType<typeof WorkspaceSidebar>>()
+const documentsScreen = ref<InstanceType<typeof DocumentsScreen>>()
+/** The documents screen is in front of the text. Without a document it always is. */
+const documentsOpen = ref(false)
+/** The writer chose a document, and did not ask for the documents screen since. */
+let textWanted = false
+const sidebarOpen = ref(false)
 const settingsOpen = ref(false)
 const reloadConfirmation = ref(false)
 const defaultEditorError = ref('')
@@ -84,13 +92,25 @@ const editorFailed = computed(() =>
 const conflictOpen = computed(
   () => state.value.saveState === 'conflicted' && state.value.conflictDialogOpen,
 )
+/** There is no text to go to, because no document is open or about to be. */
+const withoutDocument = computed(
+  () =>
+    !state.value.activePath &&
+    ['workspace-empty', 'fatal-workspace-error'].includes(state.value.screen),
+)
 const workspaceShown = computed(
   () => state.value.screen !== 'welcome' && state.value.screen !== 'workspace-opening',
 )
-const hasDocuments = computed(() => state.value.entries.some(({ kind }) => kind === 'document'))
-const modalOpen = computed(
+/** A dialog about the open document, which can come up at any time. */
+const documentDialogOpen = computed(
   () => conflictOpen.value || reloadConfirmation.value || Boolean(state.value.recoveryDraft),
 )
+const modalOpen = computed(
+  () => documentDialogOpen.value || Boolean(documentsScreen.value?.dialogOpen),
+)
+const drawerOpen = computed(() => sidebarOpen.value || settingsOpen.value)
+/** Whether nothing is in front of the text, so that it may have the focus. */
+const textInFront = computed(() => !documentsOpen.value && !drawerOpen.value && !modalOpen.value)
 const canCreateDocument = computed(() => workspaceShown.value && !modalOpen.value)
 
 const {
@@ -103,16 +123,14 @@ const {
   allowed: () =>
     state.value.titleBarFadeEnabled &&
     ['document-editable', 'document-conflicted'].includes(state.value.screen) &&
-    !navigatorOpen.value &&
-    !settingsOpen.value &&
-    !modalOpen.value &&
+    textInFront.value &&
     !state.value.closeBlocked,
 })
 
 const { shown: formattingBarShown, close: closeFormattingBar } = useFormattingBar({
   editor: port,
   bar: formattingBar,
-  allowed: () => !navigatorOpen.value && !settingsOpen.value && !modalOpen.value,
+  allowed: () => textInFront.value,
   refresh: menuBar.refresh,
 })
 
@@ -124,13 +142,22 @@ useDragBehindOverlay(runtime.window, () => titleBar.value?.bottom() ?? 0)
 
 watch([() => state.value.screen, canCreateDocument], menuBar.update)
 
+// At once, so that the text of a document that was trashed is never to be seen.
+watch(
+  withoutDocument,
+  (without) => {
+    if (without) documentsOpen.value = true
+  },
+  { flush: 'sync' },
+)
+
 // The editor cannot take focus while a modal is open, so it does once the last one is gone.
-// With a drawer open, focus goes back to the control in it that had it.
+// In a drawer and on the documents screen, focus goes back to the control that had it.
 watch(
   modalOpen,
   (open) => {
     if (open) port.cancelLinkRequest()
-    else if (!navigatorOpen.value && !settingsOpen.value) port.focus()
+    else if (textInFront.value) port.focus()
   },
   { flush: 'post' },
 )
@@ -139,7 +166,7 @@ watch(
 watch(
   linkRequest,
   (request) => {
-    if (!request && document.activeElement === document.body) port.focus()
+    if (!request && textInFront.value && document.activeElement === document.body) port.focus()
   },
   { flush: 'post' },
 )
@@ -164,30 +191,85 @@ function applyLink(href: string) {
   linkError.value = port.execute({ type: 'set-link', href }).reason ?? ''
 }
 
-/** A drawer may have been opened while the document was loading. It keeps focus then. */
+/** Something may have been opened in front of the text while the document was loading. */
 function focusOpenedDocument() {
-  if (!settingsOpen.value && !navigatorOpen.value) port.focus()
+  if (textInFront.value) port.focus()
 }
 
-/** What **New Document** does, in the menu and the empty workspace, and the shortcut. */
-async function createDocument() {
-  if (navigatorOpen.value) {
-    await workspaceNavigator.value?.createDocument()
+function closeDrawers() {
+  sidebarOpen.value = false
+  settingsOpen.value = false
+}
+
+function showDocuments() {
+  closeDrawers()
+  if (documentsOpen.value) {
+    void documentsScreen.value?.focusItem()
     return
   }
-  if (settingsOpen.value) await closeSettings()
+  port.cancelLinkRequest()
+  textWanted = false
+  documentsOpen.value = true
+  void controller.saveForDocumentsScreen()
+}
+
+/** Shows the open document again, as it was. */
+async function showText() {
+  documentsOpen.value = false
   newDocumentError.value = ''
-  if (await controller.createDocument()) return
+  await nextTick()
+  focusOpenedDocument()
+  // A read-only document has no text that could take focus.
+  if (document.activeElement === document.body) titleBar.value?.focusDocumentsButton()
+}
+
+/** Shows a document that was just opened, unless the writer went on to something else. */
+async function showOpenedDocument() {
+  if (textWanted && !documentsScreen.value?.dialogOpen) await showText()
+}
+
+function toggleDocuments() {
+  if (!documentsOpen.value || !controller.hasOpenText) {
+    showDocuments()
+    return
+  }
+  closeDrawers()
+  void showText()
+}
+
+/** Opens a document from the documents screen or the sidebar. */
+async function openDocument(path: RelativePath) {
+  const fromSidebar = sidebarOpen.value
+  textWanted = true
+  if (await controller.openDocument(path, false)) {
+    if (fromSidebar) sidebarOpen.value = false
+    await showOpenedDocument()
+  }
+  // The open document has to be saved first. The dialog that says so may have been dismissed.
+  else controller.showConflict()
+}
+
+/** What **New Document** does, in the menu and on the documents screen, and the shortcut. */
+async function createDocument() {
+  closeDrawers()
+  newDocumentError.value = ''
+  textWanted = true
+  const folder = documentsOpen.value ? documentsScreen.value?.folder : undefined
+  if (await controller.createDocument(folder)) {
+    await showOpenedDocument()
+    return
+  }
   // A dialog that came up in the meantime says why.
   if (modalOpen.value) return
   const { screen, saveState, error } = controller.current
-  const message = error?.message ?? 'The document could not be created.'
-  if (screen === 'workspace-empty') newDocumentError.value = message
   // The open document could not be saved. That has a dialog, which may have been dismissed.
-  else if (saveState === 'conflicted') controller.showConflict()
+  if (saveState === 'conflicted') controller.showConflict()
   // These show the reason themselves.
-  else if (saveState !== 'failed' && screen !== 'fatal-workspace-error')
-    workspaceNavigator.value?.showNewDocumentError(message)
+  else if (saveState !== 'failed' && screen !== 'fatal-workspace-error') {
+    // There, the focus stays on the button.
+    if (!documentsOpen.value) showDocuments()
+    newDocumentError.value = error?.message ?? 'The document could not be created.'
+  }
 }
 
 async function openWorkspace(path?: string) {
@@ -195,37 +277,33 @@ async function openWorkspace(path?: string) {
   focusOpenedDocument()
 }
 
+/** If the workspace was unavailable at the start, its last used document only opens now. */
+async function refreshWorkspace(read: () => Promise<void>) {
+  const hadText = controller.hasOpenText
+  await read()
+  if (documentsOpen.value && !hadText && controller.hasOpenText) await showText()
+}
+
 async function retryWorkspace() {
-  await controller.refreshTree()
+  await refreshWorkspace(() => controller.refreshTree())
   // Otherwise focus stays on the button, to try once more.
-  if (state.value.screen !== 'fatal-workspace-error') focusOpenedDocument()
+  if (state.value.screen === 'fatal-workspace-error') return
+  if (documentsOpen.value) void documentsScreen.value?.focusItem()
+  else focusOpenedDocument()
 }
 
-/** The button in the empty workspace that opened the navigator, if it did. */
-let navigatorInvoker: HTMLElement | undefined
-
-function browseDocuments(event: MouseEvent) {
-  navigatorInvoker = event.currentTarget as HTMLElement
-  workspaceNavigator.value?.show()
+function openSidebar() {
+  settingsOpen.value = false
+  sidebarOpen.value = true
 }
 
-function restoreNavigatorFocus() {
-  const invoker = navigatorInvoker
-  void nextTick(() => {
-    // It is gone once a document was opened.
-    if (invoker?.isConnected) invoker.focus()
-    else titleBar.value?.focusNavigatorButton()
-  })
+function toggleSidebar() {
+  if (sidebarOpen.value) workspaceSidebar.value?.close()
+  else openSidebar()
 }
-
-// Only one drawer is open at a time.
-watch(navigatorOpen, (open) => {
-  if (open) settingsOpen.value = false
-  else navigatorInvoker = undefined
-})
 
 function openSettings() {
-  workspaceNavigator.value?.close(false)
+  sidebarOpen.value = false
   settingsOpen.value = true
 }
 
@@ -233,8 +311,8 @@ async function closeSettings() {
   settingsOpen.value = false
   await nextTick()
   // The previous text is still there while a document loads, or once the open one was trashed.
-  if (state.value.activePath && state.value.screen !== 'document-loading') port.focus()
-  // An empty workspace or a read-only document has no text that could take focus.
+  if (!documentsOpen.value && controller.hasOpenText) port.focus()
+  // The documents screen and a read-only document have no text that could take focus.
   if (!editorRoot.value?.contains(document.activeElement)) titleBar.value?.focusSettingsButton()
 }
 
@@ -251,6 +329,11 @@ function onWindowKeydown(event: KeyboardEvent) {
     menuBar.choose('new-document')
     return
   }
+  if (isSidebarShortcut(event)) {
+    event.preventDefault()
+    if (workspaceShown.value && !modalOpen.value) toggleSidebar()
+    return
+  }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
     if (!modalOpen.value) void controller.manualSave()
@@ -258,7 +341,7 @@ function onWindowKeydown(event: KeyboardEvent) {
   }
   if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'o') {
     event.preventDefault()
-    if (!modalOpen.value) workspaceNavigator.value?.toggle()
+    if (workspaceShown.value && !modalOpen.value) toggleDocuments()
     return
   }
   if ((event.metaKey || event.ctrlKey) && event.key === ',') {
@@ -283,7 +366,6 @@ onMounted(async () => {
   })
   window.addEventListener('keydown', onWindowKeydown)
   await controller.start()
-  workspaceNavigator.value?.expandFirstFolders()
   focusOpenedDocument()
 })
 
@@ -305,9 +387,11 @@ onBeforeUnmount(async () => {
       :workspace-shown="workspaceShown"
       :hidden="titleBarHidden"
       :fade-ms="titleBarFadeMs"
-      :navigator-open="navigatorOpen"
+      :sidebar-open="sidebarOpen"
+      :documents-open="documentsOpen"
       :settings-open="settingsOpen"
-      @open-navigator="workspaceNavigator?.show()"
+      @open-sidebar="openSidebar"
+      @toggle-documents="toggleDocuments"
       @open-settings="openSettings"
       @resolve-conflict="controller.showConflict()"
       @refresh="controller.refreshWorkspace()"
@@ -323,29 +407,13 @@ onBeforeUnmount(async () => {
     />
 
     <div v-show="workspaceShown" class="workspace-surface">
-      <section class="writing-stage" aria-label="Document editor" data-typewriter-scroll-viewport>
-        <div v-if="state.screen === 'workspace-empty'" class="empty-workspace">
-          <h1>This workspace is ready.</h1>
-          <div v-if="state.openFailure" class="open-failure" role="alert">
-            {{ state.openFailure }}
-          </div>
-          <div v-if="newDocumentError" class="open-failure" role="alert">
-            {{ newDocumentError }}
-          </div>
-          <p v-if="hasDocuments">Open a document, or create one to begin writing.</p>
-          <p v-else>Create a Markdown document to begin writing.</p>
-          <div class="empty-workspace-actions">
-            <button type="button" @click="createDocument">New Document</button>
-            <button
-              v-if="hasDocuments"
-              class="browse-documents"
-              type="button"
-              @click="browseDocuments"
-            >
-              Browse Documents
-            </button>
-          </div>
-        </div>
+      <!-- It keeps its size behind the documents screen, and with it the scroll position. -->
+      <section
+        class="writing-stage"
+        aria-label="Document editor"
+        data-typewriter-scroll-viewport
+        :inert="documentsOpen"
+      >
         <div ref="editorRoot" class="editor-root" data-testid="editor-root" />
 
         <section v-if="state.diagnostics.length" class="unsupported-diagnostics" aria-live="polite">
@@ -374,33 +442,44 @@ onBeforeUnmount(async () => {
         <p v-if="state.externalReloaded" class="reload-notice" role="status">
           Reloaded the version saved on disk.
         </p>
-        <section
-          v-if="state.screen === 'fatal-workspace-error'"
-          class="workspace-error"
-          role="alert"
-        >
-          <h2>The workspace is unavailable</h2>
-          <p>
-            {{ state.error?.message }}
-            <template v-if="state.activePath">Your open text remains in this window.</template>
-          </p>
-          <div>
-            <button type="button" @click="retryWorkspace">Retry</button>
-            <button v-if="state.activePath" type="button" @click="controller.saveLocalCopy()">
-              Save Copy…
-            </button>
-          </div>
-        </section>
       </section>
 
-      <WorkspaceNavigator
-        ref="workspaceNavigator"
-        v-model:open="navigatorOpen"
+      <DocumentsScreen
+        v-if="documentsOpen"
+        ref="documentsScreen"
+        v-model:new-document-error="newDocumentError"
+        :state="state"
+        :controller="controller"
+        :covered="drawerOpen || documentDialogOpen"
+        @open="openDocument"
+        @create-document="createDocument"
+        @refresh="refreshWorkspace(() => controller.refreshWorkspace())"
+        @leave="controller.hasOpenText && showText()"
+      />
+
+      <section v-if="state.screen === 'fatal-workspace-error'" class="workspace-error" role="alert">
+        <h2>The workspace is unavailable</h2>
+        <p>
+          {{ state.error?.message }}
+          <template v-if="state.activePath">Your open text remains in this window.</template>
+        </p>
+        <div>
+          <button type="button" @click="retryWorkspace">Retry</button>
+          <button v-if="state.activePath" type="button" @click="controller.saveLocalCopy()">
+            Save Copy…
+          </button>
+        </div>
+      </section>
+
+      <WorkspaceSidebar
+        ref="workspaceSidebar"
+        v-model:open="sidebarOpen"
         :state="state"
         :controller="controller"
         :modal-open="modalOpen"
-        @document-opened="focusOpenedDocument"
-        @restore-focus="restoreNavigatorFocus"
+        @open="openDocument"
+        @all-documents="showDocuments"
+        @restore-focus="nextTick(() => titleBar?.focusSidebarButton())"
       />
       <WorkspaceSettings
         v-if="settingsOpen"
@@ -439,7 +518,7 @@ onBeforeUnmount(async () => {
       />
       <ReloadConfirmDialog
         v-if="reloadConfirmation"
-        :document-name="activeDocument?.name"
+        :document-name="activeDocument && displayName(activeDocument)"
         @cancel="reloadConfirmation = false"
         @confirm="confirmReload"
       />

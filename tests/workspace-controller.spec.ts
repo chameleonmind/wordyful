@@ -5,6 +5,7 @@ import { InMemoryMetadataRepository } from '../src/adapters/in-memory/metadata'
 import { InMemoryScheduler } from '../src/adapters/in-memory/scheduler'
 import { InMemoryWorkspaceFilesystem } from '../src/adapters/in-memory/workspace'
 import { WorkspaceController } from '../src/application/workspace-controller'
+import { defaultWorkspaceSettings } from '../src/domain/contracts'
 import { selection, settle, stubEditor, stubWindow } from './application-support'
 
 import type {
@@ -120,7 +121,7 @@ function launch({
   })
   const metadata = new InMemoryMetadataRepository({
     workspaceId: filesystem.descriptor.id,
-    state: { lastDocumentPath, typewriterEnabled: true, titleBarFadeEnabled: true },
+    state: { ...defaultWorkspaceSettings, lastDocumentPath },
     recent,
   })
   return { ...launchOn({ filesystem, metadata }, autoOpen), filesystem, metadata }
@@ -493,7 +494,7 @@ describe('WorkspaceController with a last used document', () => {
     expect(controller.current).toMatchObject({
       screen: 'workspace-empty',
       openFailure:
-        '“Part/Draft.md” could not be opened. Wordyful no longer has permission to access this item.',
+        '“Part/Draft” could not be opened. Wordyful no longer has permission to access this item.',
     })
 
     expect(controller.current.activePath).toBeUndefined()
@@ -512,7 +513,7 @@ describe('WorkspaceController with a last used document', () => {
     })
     await controller.start()
     expect(controller.current.screen).toBe('workspace-empty')
-    expect(controller.current.openFailure).toMatch('“Part/Draft.md” could not be opened.')
+    expect(controller.current.openFailure).toMatch('“Part/Draft” could not be opened.')
     controller.dispose()
   })
 
@@ -906,9 +907,8 @@ describe('WorkspaceController typewriter mode', () => {
     async (step) => {
       const metadata = new InMemoryMetadataRepository()
       metadata.getWorkspaceState = async () => ({
+        ...defaultWorkspaceSettings,
         lastDocumentPath: null,
-        typewriterEnabled: true,
-        titleBarFadeEnabled: true,
       })
       const run = metadata[step].bind(metadata) as () => Promise<never>
       let finish = () => {}
@@ -1037,7 +1037,7 @@ describe('WorkspaceController fading title bar', () => {
     let finish = () => {}
     metadata.getWorkspaceState = async () => {
       await new Promise<void>((resolve) => (finish = resolve))
-      return { lastDocumentPath: null, typewriterEnabled: false, titleBarFadeEnabled: true }
+      return { ...defaultWorkspaceSettings, lastDocumentPath: null, typewriterEnabled: false }
     }
     const controller = new WorkspaceController({
       filesystem: new InMemoryWorkspaceFilesystem({ documents: {} }),
@@ -1061,6 +1061,181 @@ describe('WorkspaceController fading title bar', () => {
     })
     controller.dispose()
   })
+})
+
+describe('WorkspaceController sorting the documents', () => {
+  it('is by name, until a change that is kept for the next time the workspace opens', async () => {
+    const metadata = new InMemoryMetadataRepository()
+    const { controller } = await openWorkspace({ metadata })
+    expect(controller.current.documentSort).toBe('name')
+
+    const stored = controller.setDocumentSort('changed')
+    expect(controller.current.documentSort).toBe('changed')
+    await stored
+    controller.dispose()
+
+    const { controller: reopened } = await openWorkspace({ metadata })
+    expect(reopened.current).toMatchObject({ documentSort: 'changed', typewriterEnabled: true })
+    reopened.dispose()
+  })
+})
+
+describe('WorkspaceController knowing when documents were last changed', () => {
+  const changed = ({ current }: WorkspaceController, path: string) =>
+    current.entries.find((entry) => entry.path === path)?.modifiedNs
+
+  it('has the date of its own save, which no scan follows', async () => {
+    const { controller, filesystem, input } = await openWithInput()
+    const scan = vi.spyOn(filesystem, 'scan')
+    const before = changed(controller, 'Draft.md')
+    input.edit()
+    expect(await controller.manualSave()).toBe(true)
+
+    const { modifiedNs } = await filesystem.readDocument('memory-workspace', 'Draft.md')
+    expect(modifiedNs).not.toBe(before)
+    expect(changed(controller, 'Draft.md')).toBe(modifiedNs)
+    expect(scan).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it('keeps that date when a scan from before the save finishes after it', async () => {
+    const { controller, filesystem, input } = await openWithInput()
+    const older = await filesystem.scan('memory-workspace')
+    let finish = () => {}
+    vi.spyOn(filesystem, 'scan').mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => (finish = resolve))
+      return older
+    })
+    const scanned = controller.refreshTree()
+    input.edit()
+    await controller.manualSave()
+    const saved = changed(controller, 'Draft.md')
+    finish()
+    await scanned
+    expect(changed(controller, 'Draft.md')).toBe(saved)
+    controller.dispose()
+  })
+})
+
+describe('WorkspaceController having the text of the open document', () => {
+  it('has it while the document is open, and not once it was trashed', async () => {
+    const { controller } = await openWorkspace()
+    expect(controller.hasOpenText).toBe(true)
+    await controller.renameEntry('Draft.md', 'Chapter.md')
+    expect(controller.hasOpenText).toBe(true)
+    await controller.trashEntry('Chapter.md')
+    expect(controller.hasOpenText).toBe(false)
+    controller.dispose()
+  })
+
+  it('has it while the workspace is unavailable', async () => {
+    const { controller, scan } = await openWorkspace()
+    scan.mockRejectedValueOnce({ code: 'NOT_FOUND', message: 'The workspace was moved.' })
+    await controller.refreshTree()
+    expect(controller.current.screen).toBe('fatal-workspace-error')
+    expect(controller.hasOpenText).toBe(true)
+    controller.dispose()
+  })
+
+  it('does not have it while the next document loads, whatever changes meanwhile', async () => {
+    const { controller, filesystem } = await openWorkspace()
+    const read = filesystem.readDocument.bind(filesystem)
+    let finish = () => {}
+    vi.spyOn(filesystem, 'readDocument').mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => (finish = resolve))
+      return read(...args)
+    })
+    const opened = controller.openDocument('Other.md')
+    await settle()
+    await controller.refreshTree()
+    expect(controller.current.screen).toBe('document-loading')
+    expect(controller.hasOpenText).toBe(false)
+    finish()
+    await opened
+    expect(controller.hasOpenText).toBe(true)
+    controller.dispose()
+  })
+
+  it('goes back to the document before one that could not be read', async () => {
+    const { controller } = await openWorkspace()
+    expect(await controller.openDocument('Missing.md')).toBe(false)
+    expect(controller.current).toMatchObject({
+      screen: 'fatal-workspace-error',
+      activePath: 'Draft.md',
+    })
+    expect(controller.hasOpenText).toBe(true)
+    await controller.refreshTree()
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Draft.md',
+    })
+    controller.dispose()
+  })
+
+  it('does not load that document again when it is chosen', async () => {
+    const { controller, filesystem } = await openWorkspace()
+    await controller.openDocument('Missing.md')
+    const read = vi.spyOn(filesystem, 'readDocument')
+    expect(await controller.openDocument('Draft.md', false)).toBe(true)
+    expect(read).not.toHaveBeenCalled()
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Draft.md',
+    })
+    controller.dispose()
+  })
+
+  it('follows that document when it is renamed, and lets go of it in the Trash', async () => {
+    const { controller } = await openWorkspace()
+    await controller.openDocument('Missing.md')
+    expect(await controller.renameEntry('Draft.md', 'Chapter.md')).toBe(true)
+    expect(controller.current.activePath).toBe('Chapter.md')
+
+    await controller.openDocument('Missing.md')
+    expect(await controller.trashEntry('Chapter.md')).toBe(true)
+    await controller.refreshTree()
+    expect(controller.current).toMatchObject({ screen: 'workspace-empty', activePath: undefined })
+    expect(controller.hasOpenText).toBe(false)
+    controller.dispose()
+  })
+
+  it('does not have it once it was trashed while the next document failed to load', async () => {
+    const { controller, filesystem } = await openWorkspace()
+    let fail = () => {}
+    vi.spyOn(filesystem, 'readDocument').mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => (fail = resolve))
+      throw { code: 'PERMISSION_DENIED', message: 'It may not be read.' }
+    })
+    const opened = controller.openDocument('Other.md')
+    await settle()
+    const trashed = controller.trashEntry('Draft.md')
+    await settle()
+    fail()
+    expect(await opened).toBe(false)
+    expect(await trashed).toBe(true)
+    await controller.refreshTree()
+    expect(controller.hasOpenText).toBe(false)
+    expect(controller.current).toMatchObject({ screen: 'workspace-empty', activePath: undefined })
+    controller.dispose()
+  })
+
+  it('goes back to no document if the one before was trashed', async () => {
+    const { controller } = await openWorkspace()
+    await controller.trashEntry('Draft.md')
+    expect(await controller.openDocument('Missing.md')).toBe(false)
+    await controller.refreshTree()
+    expect(controller.current).toMatchObject({ screen: 'workspace-empty', activePath: undefined })
+    controller.dispose()
+  })
+})
+
+it('names the open document in the window title, and only the workspace without one', async () => {
+  const window = { ...stubWindow(), setTitle: vi.fn(async () => {}) }
+  const { controller } = await openWorkspace({ window })
+  expect(window.setTitle).toHaveBeenLastCalledWith('Draft — Manuscript — Wordyful')
+  await controller.trashEntry('Draft.md')
+  expect(window.setTitle).toHaveBeenLastCalledWith('Manuscript — Wordyful')
+  controller.dispose()
 })
 
 describe('WorkspaceController watcher events', () => {
@@ -1985,7 +2160,7 @@ describe('WorkspaceController opening the document that is already open', () => 
         message: 'The document could not be read.',
       })
       expect(await controller.openDocument('Other.md')).toBe(false)
-      expect(controller.current.activePath).toBe('Other.md')
+      expect(controller.current.activePath).toBe('Draft.md')
       // The refresh replaces the error screen although the document never loaded.
       if (refreshed) await controller.refreshTree()
 

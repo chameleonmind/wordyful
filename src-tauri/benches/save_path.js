@@ -69,8 +69,10 @@
   }
 
   async function open(path, title) {
-    document.querySelector('.navigator-trigger').click()
-    const entry = await until(`${path} in the navigator`, () =>
+    // Without an open document it is there already.
+    if (!document.querySelector('.documents-screen'))
+      document.querySelector('.documents-trigger').click()
+    const entry = await until(`${path} on the documents screen`, () =>
       document.querySelector(`[data-entry-path="${path}"]`),
     )
     const startedAt = performance.now()
@@ -137,7 +139,7 @@
 
   async function run() {
     // It has no last used document, so the app starts without one.
-    await until('the workspace to open', () => document.querySelector('.empty-workspace'))
+    await until('the workspace to open', () => document.querySelector('.documents-screen'))
     await pause(300)
 
     const rounds = []

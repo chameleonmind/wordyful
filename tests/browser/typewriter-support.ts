@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test'
 
-import { createDocument as createEmptyDocument } from './support'
+import { createDocument as createEmptyDocument, openDocument } from './support'
 
 import type { Page } from '@playwright/test'
 
@@ -43,8 +43,7 @@ export async function turnModeOff(page: Page) {
 
 export async function openLongDocument(page: Page) {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
+  await openDocument(page, 'Drafts/Long-form notes.md')
   await expect(paragraphsOf(page)).toHaveCount(38)
   await settle(page)
 }
@@ -181,12 +180,4 @@ export async function dragTo(page: Page, { width, height }: Size) {
     // Otherwise the next step comes before this one is drawn.
     await drawFrames(page, 2)
   }
-}
-
-export async function openAnother(page: Page, name: string) {
-  // Typing hides the title bar until the pointer is near it.
-  await page.mouse.move(600, 10)
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name }).click()
-  await expect(page.locator('.title-bar-name')).toHaveText(name)
 }

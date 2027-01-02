@@ -1,6 +1,6 @@
 import { PersistenceCoordinator } from './persistence-coordinator'
 import { automaticName, numberedName, temporaryName } from '../domain/automatic-name'
-import { joinPath, nameOf, parentOf } from '../domain/entry-names'
+import { displayPath, isWithin, joinPath, nameOf, parentOf } from '../domain/entry-names'
 import {
   hashBytes,
   prepareDocument,
@@ -11,6 +11,7 @@ import {
 import type {
   AppError,
   DocumentMetadata,
+  DocumentSort,
   EditorPort,
   FileSnapshot,
   MetadataRepository,
@@ -36,6 +37,7 @@ export type ApplicationScreen =
   | 'welcome'
   /** The window stays blank until the workspace is there. */
   | 'workspace-opening'
+  /** No document is open. */
   | 'workspace-empty'
   | 'document-loading'
   | 'document-editable'
@@ -180,6 +182,7 @@ export class WorkspaceController {
   private readonly settingChanges: Record<keyof WorkspaceSettings, Promise<void>> = {
     typewriterEnabled: Promise.resolve(),
     titleBarFadeEnabled: Promise.resolve(),
+    documentSort: Promise.resolve(),
   }
   private readonly unstoredSettings = new Set<keyof WorkspaceSettings>()
 
@@ -220,7 +223,10 @@ export class WorkspaceController {
                 : this.state.conflictDialogOpen,
         })
       },
-      onSaved: () => void this.nameDocument({ leaving: false }),
+      onSaved: () => {
+        this.patch({ entries: this.withDateOfOpenDocument(this.state.entries) })
+        void this.nameDocument({ leaving: false })
+      },
     })
   }
 
@@ -236,6 +242,19 @@ export class WorkspaceController {
       entries: [...this.state.entries],
       recentWorkspaces: [...this.state.recentWorkspaces],
     }
+  }
+
+  /**
+   * Whether the editor has the text of the open document. It does not while that loads, and has the
+   * text of an earlier one once that was trashed, or when the next one could not be read.
+   */
+  get hasOpenText(): boolean {
+    const { activePath, screen } = this.state
+    return (
+      activePath !== undefined &&
+      activePath === this.snapshot?.path &&
+      screen !== 'document-loading'
+    )
   }
 
   async start(): Promise<void> {
@@ -311,6 +330,10 @@ export class WorkspaceController {
     await this.changeSetting('titleBarFadeEnabled', enabled)
   }
 
+  async setDocumentSort(sort: DocumentSort): Promise<void> {
+    await this.changeSetting('documentSort', sort)
+  }
+
   /**
    * Returns the failure instead of storing it in the state, where it would replace the reason
    * shown for a failed save or an unavailable workspace.
@@ -349,6 +372,8 @@ export class WorkspaceController {
   }
 
   private async switchDocument(path: string, focus: boolean): Promise<boolean> {
+    // After a document that could not be read, the one before it is still there.
+    if (this.workspaceUnavailable && path === this.snapshot?.path) await this.refreshTree()
     if (this.isShown(path)) {
       // Loading it again would reset the undo history, cursor, and scroll position.
       if (focus) this.editor.focus()
@@ -371,6 +396,11 @@ export class WorkspaceController {
     return this.coordinator.flush('manual')
   }
 
+  /** Saves the open document. It stays open behind the documents screen, so it is not left. */
+  async saveForDocumentsScreen(): Promise<boolean> {
+    return this.coordinator.flush('documents-screen')
+  }
+
   async retrySave(): Promise<boolean> {
     const saved = await this.coordinator.retry()
     if (saved && this.state.closeBlocked) {
@@ -383,7 +413,8 @@ export class WorkspaceController {
 
   /**
    * Creates an empty document and opens it, in `folder`, or next to the open document if there is
-   * none. `null` is the top of the workspace.
+   * none. `null` is the top of the workspace. If an untouched new document is open there, it only
+   * gets the caret.
    */
   async createDocument(folder?: RelativePath | null): Promise<boolean> {
     // A double click asks twice, and wants one document.
@@ -405,21 +436,28 @@ export class WorkspaceController {
   }
 
   async renameEntry(from: string, to: string): Promise<boolean> {
-    return this.afterEntryChanges(() => this.relocateEntry('rename', from, to))
+    return this.organize(() => this.relocateEntry('rename', from, to))
   }
 
   async moveEntry(from: string, to: string): Promise<boolean> {
-    return this.afterEntryChanges(() => this.relocateEntry('move', from, to))
+    return this.organize(() => this.relocateEntry('move', from, to))
   }
 
   async trashEntry(path: string): Promise<boolean> {
-    return this.afterEntryChanges(() => this.moveToTrash(path))
+    return this.organize(() => this.moveToTrash(path))
+  }
+
+  /** Waits for a document that is loading. If that fails, the one before it stays open. */
+  private async organize(change: () => Promise<boolean>): Promise<boolean> {
+    await this.documentLoad
+    return this.afterEntryChanges(change)
   }
 
   private async moveToTrash(path: string): Promise<boolean> {
     const workspace = this.state.workspace
     if (!workspace) return false
-    const affectsActive = this.pathContains(path, this.state.activePath)
+    const { activePath } = this.state
+    const affectsActive = Boolean(activePath && isWithin(activePath, path))
     if (affectsActive && !(await this.coordinator.flush('trash'))) return false
     try {
       this.mutationInProgress = true
@@ -430,9 +468,7 @@ export class WorkspaceController {
         } catch (error) {
           this.patch({ metadataDegraded: true, error: normalizeAppError(error, 'DATABASE_FAILED') })
         }
-        if (affectsActive) {
-          this.closeDocument()
-        }
+        if (affectsActive) await this.closeDocument()
       })
       await this.readRecentPaths(workspace)
       await this.refreshTree()
@@ -591,7 +627,7 @@ export class WorkspaceController {
   private async loadWorkspace(workspace: WorkspaceDescriptor): Promise<void> {
     this.workspaceLoad = 'pending'
     try {
-      await this.window.setTitle(`${workspace.displayName} — Wordyful`)
+      await this.showTitle(workspace)
       this.watchWorkspace(workspace)
       // Before the metadata, which is in the workspace too: if that failed first and the scan
       // then worked, the last used document would be taken for one that never existed.
@@ -631,7 +667,7 @@ export class WorkspaceController {
     for (const setting of settingNames) {
       // A change made in the meantime, or never stored, is newer than what was read.
       if (this.settingChanges[setting] !== lastChanges[setting]) continue
-      if (!this.unstoredSettings.has(setting)) this.applySetting(setting, stored[setting])
+      if (!this.unstoredSettings.has(setting)) this.applySettings({ [setting]: stored[setting] })
     }
     return stored.lastDocumentPath
   }
@@ -645,17 +681,12 @@ export class WorkspaceController {
       if (request < this.scanApplied) return
       this.scanApplied = request
       const { saveState, error } = this.coordinator.snapshot
+      const entries = this.withDateOfOpenDocument(snapshot.entries)
       this.patch({
-        entries: snapshot.entries,
+        entries,
         skippedPaths: snapshot.skipped,
-        recentDocuments: this.recentDocumentsIn(snapshot.entries),
-        screen: this.state.activePath
-          ? this.prepared?.mode === 'read-only-unsupported'
-            ? 'document-read-only'
-            : 'document-editable'
-          : this.workspaceLoad === 'done'
-            ? 'workspace-empty'
-            : 'workspace-opening',
+        recentDocuments: this.recentDocumentsIn(entries),
+        screen: this.screenAfterScan(),
         // The tree says nothing about why the text could not be saved.
         error: saveState === 'failed' || saveState === 'conflicted' ? error : undefined,
       })
@@ -664,6 +695,27 @@ export class WorkspaceController {
       this.scanApplied = request
       this.patch({ screen: 'fatal-workspace-error', error: normalizeAppError(error) })
     }
+  }
+
+  private screenAfterScan(): ApplicationScreen {
+    const { activePath, screen } = this.state
+    if (!activePath) return this.workspaceLoad === 'done' ? 'workspace-empty' : 'workspace-opening'
+    if (screen === 'document-loading') return screen
+    return this.prepared?.mode === 'read-only-unsupported'
+      ? 'document-read-only'
+      : 'document-editable'
+  }
+
+  /** The watcher does not report a window's own saves, so its entry can have an older date. */
+  private withDateOfOpenDocument(entries: TreeEntry[]): TreeEntry[] {
+    const { clean } = this.coordinator
+    if (!clean) return entries
+    const { modifiedNs } = clean.snapshot
+    return entries.map((entry) =>
+      entry.path === clean.path && BigInt(entry.modifiedNs ?? 0) < BigInt(modifiedNs)
+        ? { ...entry, modifiedNs }
+        : entry,
+    )
   }
 
   /** Opens the workspace without a document if the last used one is gone or cannot be read. */
@@ -679,7 +731,7 @@ export class WorkspaceController {
         snapshot = await this.filesystem.readDocument(workspace.id, path)
       } catch (reason) {
         const error = normalizeAppError(reason, 'READ_FAILED')
-        if (error.code !== 'NOT_FOUND') openFailure = couldNotOpen(`“${path}”`, error)
+        if (error.code !== 'NOT_FOUND') openFailure = couldNotOpen(`“${displayPath(path)}”`, error)
       }
     }
     // It may have become unavailable meanwhile, and the screen says so.
@@ -708,7 +760,10 @@ export class WorkspaceController {
     if (!workspace) return false
     // It came with the document that was loading, and the writer has to decide about it first.
     if (recoveryDraft && recoveryDraft !== known) return false
-    if (activePath && this.unnamed?.hadText === false && this.isShown(activePath)) {
+    const { unnamed } = this
+    const untouched =
+      unnamed?.hadText === false && activePath && this.isShown(activePath) ? activePath : undefined
+    if (untouched && (folder === undefined || folder === parentOf(untouched))) {
       this.editor.focus()
       return true
     }
@@ -720,7 +775,10 @@ export class WorkspaceController {
       )
       await this.storeTemporaryName(snapshot.path, snapshot, false)
       await this.refreshTree()
-      if (await this.loadSnapshot(snapshot, true, { hadText: false, ours: true })) return true
+      if (await this.loadSnapshot(snapshot, true, { hadText: false, ours: true })) {
+        if (untouched && unnamed?.hadText === false) await this.removeUntouched(untouched)
+        return true
+      }
       await this.removeUntouched(snapshot.path)
     } catch (error) {
       // That screen already says what is wrong with the workspace.
@@ -742,10 +800,12 @@ export class WorkspaceController {
     try {
       return await this.loadSnapshot(await this.filesystem.readDocument(workspace.id, path), focus)
     } catch (error) {
+      // The document before it is still there, and can be saved, renamed or trashed.
       this.patch({
         screen: 'fatal-workspace-error',
         error: normalizeAppError(error),
-        activePath: path,
+        activePath: this.snapshot?.path,
+        diagnostics: this.prepared?.mode === 'editable' ? [] : (this.prepared?.diagnostics ?? []),
       })
       return false
     }
@@ -847,17 +907,20 @@ export class WorkspaceController {
     return true
   }
 
-  private async showTitle(workspace: WorkspaceDescriptor, path: RelativePath): Promise<void> {
-    await this.window.setTitle(`${nameOf(path)} — ${workspace.displayName} — Wordyful`)
+  /** Names the document at `path` in the window title, or only the workspace without one. */
+  private async showTitle(workspace: WorkspaceDescriptor, path?: RelativePath): Promise<void> {
+    const document = path === undefined ? [] : [displayPath(nameOf(path))]
+    await this.window.setTitle([...document, workspace.displayName, 'Wordyful'].join(' — '))
   }
 
   /** Leaves the window without a document. */
-  private closeDocument(): void {
+  private async closeDocument(): Promise<void> {
     this.coordinator.deactivate()
     this.prepared = undefined
     this.snapshot = undefined
     this.unnamed = undefined
     this.patch({ activePath: undefined, screen: 'workspace-empty', diagnostics: [] })
+    if (this.state.workspace) await this.showTitle(this.state.workspace)
   }
 
   /** Saves the open document and names it. False if its text could not be saved. */
@@ -1028,7 +1091,8 @@ export class WorkspaceController {
   private async relocateEntry(kind: 'rename' | 'move', from: string, to: string): Promise<boolean> {
     const workspace = this.state.workspace
     if (!workspace) return false
-    if (this.pathContains(from, this.state.activePath) && !(await this.coordinator.flush(kind)))
+    const { activePath } = this.state
+    if (activePath && isWithin(activePath, from) && !(await this.coordinator.flush(kind)))
       return false
     try {
       await this.relocate(workspace, from, async () => {
@@ -1063,7 +1127,7 @@ export class WorkspaceController {
         } catch {
           this.patch({ metadataDegraded: true })
         }
-        if (activePath && this.pathContains(from, activePath)) {
+        if (activePath && isWithin(activePath, from)) {
           const path = `${to}${activePath.slice(from.length)}`
           this.coordinator.updatePath(path)
           if (this.snapshot) this.snapshot.path = path
@@ -1083,14 +1147,17 @@ export class WorkspaceController {
    * Changes a setting of the open workspace, now and for when it is next opened. If the change
    * cannot be stored, it lasts until the window closes and metadata shows as degraded.
    */
-  private async changeSetting(setting: keyof WorkspaceSettings, enabled: boolean): Promise<void> {
+  private async changeSetting<Setting extends keyof WorkspaceSettings>(
+    setting: Setting,
+    value: WorkspaceSettings[Setting],
+  ): Promise<void> {
     const workspace = this.state.workspace
     if (!workspace) return
-    this.applySetting(setting, enabled)
+    this.applySettings({ [setting]: value })
     // Changes are stored one after another, so that the last one made is the one that stays.
     this.settingChanges[setting] = this.settingChanges[setting].then(async () => {
       try {
-        await this.metadata.setWorkspaceState(workspace.id, { [setting]: enabled })
+        await this.metadata.setWorkspaceState(workspace.id, { [setting]: value })
         if (!this.unstoredSettings.delete(setting) || this.unstoredSettings.size > 0) return
         this.patch({ metadataDegraded: this.coordinator.snapshot.metadataDegraded })
       } catch {
@@ -1101,9 +1168,10 @@ export class WorkspaceController {
     await this.settingChanges[setting]
   }
 
-  private applySetting(setting: keyof WorkspaceSettings, enabled: boolean): void {
-    if (setting === 'typewriterEnabled') this.editor.setTypewriterMode(enabled)
-    this.patch({ [setting]: enabled })
+  private applySettings(settings: Partial<WorkspaceSettings>): void {
+    if (settings.typewriterEnabled !== undefined)
+      this.editor.setTypewriterMode(settings.typewriterEnabled)
+    this.patch(settings)
   }
 
   private watchWorkspace(workspace: WorkspaceDescriptor): void {
@@ -1120,7 +1188,7 @@ export class WorkspaceController {
     if (reconciliation.kind === 'reload') {
       await this.loadSnapshot(reconciliation.snapshot, false)
       this.patch({ externalReloaded: true })
-    } else if (reconciliation.kind === 'gone') this.closeDocument()
+    } else if (reconciliation.kind === 'gone') await this.closeDocument()
     else return false
     return true
   }
@@ -1170,8 +1238,8 @@ export class WorkspaceController {
     ) {
       await this.reconcileActiveDocument()
     }
-    // A content change never alters the tree; the watcher reports tree changes as their own
-    // events, and pairs every content-changed with a rescan-required from the same batch.
+    // A content change only alters a date in the tree; the watcher reports other changes as their
+    // own events, and pairs every content-changed with a rescan-required from the same batch.
     if (event.type !== 'content-changed' && !this.scanQueued) {
       this.scanQueued = true
       queueMicrotask(() => {
@@ -1204,10 +1272,6 @@ export class WorkspaceController {
       this.state.screen !== 'fatal-workspace-error' &&
       !this.state.diagnostics.some(({ category }) => category === 'editor-failure')
     )
-  }
-
-  private pathContains(parent: string, child?: string): boolean {
-    return child === parent || Boolean(child?.startsWith(`${parent}/`))
   }
 
   private patch(patch: Partial<ApplicationState>): void {

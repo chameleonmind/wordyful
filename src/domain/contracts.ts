@@ -37,6 +37,11 @@ export interface TreeEntry {
   kind: EntryKind
   name: string
   parentPath: RelativePath | null
+  /**
+   * When a document was last changed, as in `FileSnapshot`. Folders have none, and neither does a
+   * document that could only be listed.
+   */
+  modifiedNs: string | null
 }
 
 export interface TreeSnapshot {
@@ -126,12 +131,17 @@ export interface WorkspaceSettings {
   typewriterEnabled: boolean
   /** The title bar fades out while the writer types. */
   titleBarFadeEnabled: boolean
+  documentSort: DocumentSort
 }
+
+/** How the documents in a folder are sorted: by name, or with the last changed one first. */
+export type DocumentSort = 'name' | 'changed'
 
 /** What applies until the writer chooses otherwise, or when the settings cannot be read. */
 export const defaultWorkspaceSettings: Readonly<WorkspaceSettings> = {
   typewriterEnabled: true,
   titleBarFadeEnabled: true,
+  documentSort: 'name',
 }
 
 export interface WorkspaceState extends WorkspaceSettings {

@@ -3,6 +3,9 @@ import { computed, ref } from 'vue'
 
 import DocumentStatus from './DocumentStatus.vue'
 
+import { displayPath, nameOf } from '../domain/entry-names'
+import { documentsShortcut, onMac, settingsShortcut, sidebarShortcut } from './keyboard'
+
 import type { ApplicationState } from '../application/workspace-controller'
 
 /**
@@ -17,12 +20,14 @@ const props = defineProps<{
   hidden: boolean
   /** How long it takes to go or to come back. */
   fadeMs: number
-  navigatorOpen: boolean
+  sidebarOpen: boolean
+  documentsOpen: boolean
   settingsOpen: boolean
 }>()
 
 const emit = defineEmits<{
-  'open-navigator': []
+  'open-sidebar': []
+  'toggle-documents': []
   'open-settings': []
   'resolve-conflict': []
   refresh: []
@@ -31,12 +36,16 @@ const emit = defineEmits<{
 }>()
 
 const bar = ref<HTMLElement>()
-const navigatorButton = ref<HTMLButtonElement>()
+const sidebarButton = ref<HTMLButtonElement>()
+const documentsButton = ref<HTMLButtonElement>()
 const settingsButton = ref<HTMLButtonElement>()
 
-const name = computed(
-  () => props.state.activePath?.split('/').pop() ?? props.state.workspace?.displayName,
-)
+const name = computed(() => {
+  const { activePath, workspace } = props.state
+  return activePath && !props.documentsOpen
+    ? displayPath(nameOf(activePath))
+    : workspace?.displayName
+})
 
 /** Pressing anything but a button would take the focus, and with it the caret, from the text. */
 function keepFocus(event: MouseEvent) {
@@ -46,7 +55,8 @@ function keepFocus(event: MouseEvent) {
 defineExpose({
   /** Where it ends in the window. */
   bottom: () => bar.value?.getBoundingClientRect().bottom ?? 0,
-  focusNavigatorButton: () => navigatorButton.value?.focus(),
+  focusSidebarButton: () => sidebarButton.value?.focus(),
+  focusDocumentsButton: () => documentsButton.value?.focus(),
   focusSettingsButton: () => settingsButton.value?.focus(),
 })
 </script>
@@ -67,13 +77,28 @@ defineExpose({
     >
       <template v-if="workspaceShown">
         <button
-          ref="navigatorButton"
-          class="navigator-trigger"
+          ref="sidebarButton"
+          class="sidebar-trigger"
           type="button"
-          aria-label="Browse files"
-          :aria-expanded="navigatorOpen"
-          aria-controls="workspace-navigator"
-          @click="emit('open-navigator')"
+          aria-label="Sidebar"
+          :title="onMac ? `Sidebar (${sidebarShortcut})` : 'Sidebar'"
+          :aria-expanded="sidebarOpen"
+          aria-controls="workspace-sidebar"
+          @click="emit('open-sidebar')"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3.75" y="4.75" width="16.5" height="14.5" rx="2" />
+            <path d="M9.5 4.75v14.5" />
+          </svg>
+        </button>
+        <button
+          ref="documentsButton"
+          class="documents-trigger"
+          type="button"
+          aria-label="Documents"
+          :title="`Documents (${documentsShortcut})`"
+          :aria-pressed="documentsOpen"
+          @click="emit('toggle-documents')"
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3.75 6.75h5l1.5 1.5h10v9a1.5 1.5 0 0 1-1.5 1.5h-15v-12Z" />
@@ -85,6 +110,7 @@ defineExpose({
           class="settings-trigger"
           type="button"
           aria-label="Workspace settings"
+          :title="`Workspace settings (${settingsShortcut})`"
           :aria-expanded="settingsOpen"
           aria-controls="workspace-settings"
           @click="emit('open-settings')"
@@ -107,6 +133,7 @@ defineExpose({
       :metadata-degraded="state.metadataDegraded"
       :live-updates-unavailable="state.liveUpdatesUnavailable"
       :conflict-dialog-open="state.conflictDialogOpen"
+      :documents-open="documentsOpen"
       @resolve="emit('resolve-conflict')"
       @refresh="emit('refresh')"
     />

@@ -27,7 +27,12 @@ describe('setWorkspaceState', () => {
   it('keeps both of two updates made together in memory', async () => {
     const repository = new InMemoryMetadataRepository({
       workspaceId: 'workspace',
-      state: { lastDocumentPath: null, typewriterEnabled: false, titleBarFadeEnabled: false },
+      state: {
+        lastDocumentPath: null,
+        typewriterEnabled: false,
+        titleBarFadeEnabled: false,
+        documentSort: 'changed',
+      },
     })
 
     await Promise.all([
@@ -39,6 +44,7 @@ describe('setWorkspaceState', () => {
       lastDocumentPath: 'A.md',
       typewriterEnabled: true,
       titleBarFadeEnabled: false,
+      documentSort: 'changed',
     })
   })
 })

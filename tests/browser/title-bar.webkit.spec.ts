@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import { openDocument } from './support'
+
 import type { Page } from '@playwright/test'
 
 // Runs in the engine of the desktop app, which has its own way to scroll to a caret that moves.
@@ -21,14 +23,13 @@ const caretBox = (page: Page) =>
 
 async function open(page: Page, typewriterMode: 'on' | 'off') {
   await page.goto('/')
-  await expect(page).toHaveTitle('A portable chapter.md — Manuscript — Wordyful')
+  await expect(page).toHaveTitle('A portable chapter — Manuscript — Wordyful')
   if (typewriterMode === 'off') {
     await page.keyboard.press('Meta+,')
     await page.getByRole('switch', { name: 'Typewriter mode' }).click()
     await page.keyboard.press('Escape')
   }
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
+  await openDocument(page, 'Drafts/Long-form notes.md')
   await expect(editorOf(page).locator('h1')).toHaveText('Typewriter positioning')
 }
 

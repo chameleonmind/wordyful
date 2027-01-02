@@ -225,6 +225,9 @@ pub struct TreeEntry {
     pub kind: EntryKind,
     pub name: String,
     pub parent_path: Option<String>,
+    /// When a document was last changed, as in `FileSnapshot`. Folders have none, and neither does a
+    /// document that could only be listed.
+    pub modified_ns: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1088,6 +1091,15 @@ fn scan_directory(root: &Path, directory: &Path, tree: &mut TreeSnapshot) -> io:
         if !is_directory && !(file_type.is_file() && is_markdown(&absolute)) {
             continue;
         }
+        let modified_ns = if is_directory {
+            None
+        } else {
+            match child.metadata() {
+                Ok(metadata) => Some(metadata_modified_ns(&metadata)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => None,
+            }
+        };
         let Ok(path) = transport_path(relative) else {
             tree.skipped.push(display_path(relative));
             continue;
@@ -1101,6 +1113,7 @@ fn scan_directory(root: &Path, directory: &Path, tree: &mut TreeSnapshot) -> io:
             },
             name,
             path,
+            modified_ns,
         });
         if is_directory {
             match scan_directory(root, &absolute, tree) {
@@ -1221,7 +1234,7 @@ fn resolve_destination(root: &Path, relative: &str) -> Result<PathBuf, AppError>
 fn destination_path(root: &Path, relative: &str) -> Result<PathBuf, AppError> {
     let parts = validate_relative(relative)?;
     // The scan and the watcher skip dot-prefixed entries, so anything placed at such a path
-    // would exist on disk but never appear in the navigator.
+    // would exist on disk but never appear in the window.
     if parts.iter().any(|part| part.starts_with('.')) {
         return Err(AppError::new(
             ErrorCode::InvalidPath,
@@ -1318,7 +1331,7 @@ fn is_markdown(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
-/// Whether a path is hidden from the navigator: it or a folder it is in starts with a dot, as
+/// Whether a path is hidden from the writer: it or a folder it is in starts with a dot, as
 /// `.wordyful` does.
 fn ignored_path(path: &Path) -> bool {
     path.components()
@@ -1504,6 +1517,30 @@ mod tests {
         assert!(!paths.iter().any(|path| path.contains("hidden")
             || path.contains("wordyful")
             || path.ends_with(".txt")));
+    }
+
+    #[test]
+    fn scanning_tells_when_documents_were_last_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        fs::create_dir(root.join("Part")).unwrap();
+        let document = fs::File::create(root.join("Part/Draft.md")).unwrap();
+        document
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+
+        let entries = scan_tree(&root).unwrap().entries;
+        let changed: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.modified_ns.as_deref()))
+            .collect();
+        assert_eq!(
+            changed,
+            [
+                ("Part", None),
+                ("Part/Draft.md", Some("1700000000000000000"))
+            ]
+        );
     }
 
     #[test]

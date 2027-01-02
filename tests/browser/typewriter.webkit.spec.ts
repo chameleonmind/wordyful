@@ -1,11 +1,11 @@
 import { expect, test } from '@playwright/test'
 
+import { openDocument } from './support'
 import {
   createDocument,
   dragTo,
   drawFrames,
   expectNoJump,
-  openAnother,
   openLongDocument,
   paragraphsOf,
   paste,
@@ -323,8 +323,8 @@ test.describe('while the window is resized', () => {
     [
       'in a document that was only opened',
       async (page: Page) => {
-        await openAnother(page, 'A portable chapter.md')
-        await openAnother(page, 'Long-form notes.md')
+        await openDocument(page, 'Drafts/A portable chapter.md')
+        await openDocument(page, 'Drafts/Long-form notes.md')
         await expect(paragraphsOf(page)).toHaveCount(38)
       },
     ],
@@ -425,8 +425,7 @@ test('the line being typed stays in its place when fonts finish loading', async 
   })
   await page.setViewportSize({ width: 1200, height: 800 })
   await page.goto('/', { waitUntil: 'commit' })
-  await page.getByRole('button', { name: 'Browse files' }).click()
-  await page.getByRole('treeitem', { name: 'Long-form notes.md' }).click()
+  await openDocument(page, 'Drafts/Long-form notes.md')
   await expect(paragraphsOf(page)).toHaveCount(38)
   await drawFrames(page, 4)
   await paragraphsOf(page).nth(20).click()
