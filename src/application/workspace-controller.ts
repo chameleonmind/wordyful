@@ -366,7 +366,8 @@ export class WorkspaceController {
     const saved = await this.coordinator.retry()
     if (saved && this.state.closeBlocked) {
       await this.nameDocument({ leaving: true })
-      await this.window.close()
+      // Typing during the rename gives up the close, which would lose that text.
+      if (this.state.closeBlocked) await this.window.close()
     }
     return saved
   }

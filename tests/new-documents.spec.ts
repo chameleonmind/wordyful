@@ -427,6 +427,34 @@ describe('leaving a new document', () => {
     controller.dispose()
   })
 
+  it('keeps the window open for text that is typed during the rename', async () => {
+    const { controller, filesystem, window, write, close, pause, textOf } = await startDocument()
+    vi.spyOn(filesystem, 'atomicWrite').mockRejectedValueOnce({
+      code: 'WRITE_FAILED',
+      message: 'The disk is full.',
+    })
+    write('Shopping list')
+    expect(await close()).toBe('cancel')
+
+    const rename = filesystem.renameEntry.bind(filesystem)
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const renaming = vi.spyOn(filesystem, 'renameEntry').mockImplementation(async (...args) => {
+      await held
+      await rename(...args)
+    })
+    const retrying = controller.retrySave()
+    await vi.waitFor(() => expect(renaming).toHaveBeenCalledOnce(), { interval: 1 })
+    write('Shopping list for Sunday')
+    release()
+    expect(await retrying).toBe(true)
+
+    expect(window.close).not.toHaveBeenCalled()
+    await pause()
+    expect(await textOf('Shopping list.md')).toBe('Shopping list for Sunday\n')
+    controller.dispose()
+  })
+
   it('names one that the app could not name before it closed', async () => {
     const first = await startDocument()
     vi.spyOn(first.filesystem, 'renameEntry').mockRejectedValueOnce(new Error('Disk failure.'))
