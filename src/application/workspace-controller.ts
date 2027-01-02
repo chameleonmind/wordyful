@@ -644,6 +644,7 @@ export class WorkspaceController {
       const snapshot = await this.filesystem.scan(workspace.id)
       if (request < this.scanApplied) return
       this.scanApplied = request
+      const { saveState, error } = this.coordinator.snapshot
       this.patch({
         entries: snapshot.entries,
         skippedPaths: snapshot.skipped,
@@ -655,7 +656,8 @@ export class WorkspaceController {
           : this.workspaceLoad === 'done'
             ? 'workspace-empty'
             : 'workspace-opening',
-        error: undefined,
+        // The tree says nothing about why the text could not be saved.
+        error: saveState === 'failed' || saveState === 'conflicted' ? error : undefined,
       })
     } catch (error) {
       if (request < this.scanApplied) return

@@ -975,6 +975,29 @@ describe('WorkspaceController failed saves', () => {
     expect(controller.current.saveFailed).toBe(false)
     controller.dispose()
   })
+
+  it('keeps saying why after something else changes in the workspace', async () => {
+    const { controller, filesystem, input } = await openWithInput()
+    const error = { code: 'WRITE_FAILED', message: 'The disk is full.' } as const
+    filesystem.atomicWrite = () => Promise.reject(error)
+    input.edit()
+    input.blur()
+    await vi.waitFor(() => expect(controller.current.saveState).toBe('failed'))
+
+    await filesystem.createDocument('memory-workspace', 'From elsewhere.md')
+    await controller.refreshTree()
+    expect(paths(controller)).toContain('From elsewhere.md')
+    expect(controller.current).toMatchObject({ saveState: 'failed', error })
+
+    // Once the workspace is back, its own error is gone, but this one is not.
+    const scan = vi.spyOn(filesystem, 'scan')
+    scan.mockRejectedValueOnce({ code: 'NOT_FOUND', message: 'The workspace was moved.' })
+    await controller.refreshTree()
+    expect(controller.current.error?.code).toBe('NOT_FOUND')
+    await controller.refreshTree()
+    expect(controller.current).toMatchObject({ saveState: 'failed', error })
+    controller.dispose()
+  })
 })
 
 describe('WorkspaceController fading title bar', () => {

@@ -215,9 +215,14 @@ describe('creating a document', () => {
 
     it('stays there if that text cannot be saved, and leaves no empty document', async () => {
       const { controller, filesystem, editor, documents } = await createWhileTyping()
-      vi.spyOn(filesystem, 'atomicWrite').mockRejectedValue({ code: 'WRITE_FAILED', message: '' })
+      const error = { code: 'WRITE_FAILED', message: 'The disk is full.' } as const
+      vi.spyOn(filesystem, 'atomicWrite').mockRejectedValue(error)
       expect(await controller.createDocument()).toBe(false)
-      expect(controller.current).toMatchObject({ activePath: 'Other.md', saveState: 'failed' })
+      expect(controller.current).toMatchObject({
+        activePath: 'Other.md',
+        saveState: 'failed',
+        error,
+      })
       expect(editor.serialize()).toEqual({ ok: true, markdown: 'Typed on\n' })
       expect(await documents()).toEqual(['Other.md'])
       controller.dispose()
