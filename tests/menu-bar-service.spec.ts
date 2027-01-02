@@ -22,6 +22,8 @@ describe('connectMenuBar without a page', () => {
     run: vi.fn<FieldHistory['run']>(),
     onChange: vi.fn<FieldHistory['onChange']>(() => () => undefined),
   }
+  const canCreateDocument = vi.fn(() => true)
+  const createDocument = vi.fn()
   let menu: InMemoryMenuBar
   let scheduler: InMemoryScheduler
   let connection: ReturnType<typeof connectMenuBar>
@@ -36,6 +38,8 @@ describe('connectMenuBar without a page', () => {
       menu,
       scheduler,
       readOnly: () => false,
+      canCreateDocument,
+      createDocument,
       onShow: () => {},
     })
   })
@@ -90,5 +94,26 @@ describe('connectMenuBar without a page', () => {
     expect(menu.shown.at(-1)!.undo).toEqual({ enabled: true, state: 'inactive', tooltip: null })
     expect(menu.shown.at(-1)!.redo.enabled).toBe(false)
     expect(menu.shown.at(-1)!.bold.enabled).toBe(false)
+  })
+
+  it('offers a new document also without the focus in the text', () => {
+    editor.acceptsCommands.mockReturnValue(false)
+    connection.update()
+    scheduler.runFrame()
+    expect(menu.shown.at(-1)!['new-document']).toEqual({
+      enabled: true,
+      state: 'inactive',
+      tooltip: null,
+    })
+    menu.choose('new-document')
+    expect(createDocument).toHaveBeenCalledOnce()
+
+    canCreateDocument.mockReturnValue(false)
+    connection.update()
+    scheduler.runFrame()
+    expect(menu.shown.at(-1)!['new-document'].enabled).toBe(false)
+    // The menu can be a moment behind.
+    menu.choose('new-document')
+    expect(createDocument).toHaveBeenCalledOnce()
   })
 })

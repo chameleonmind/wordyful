@@ -167,6 +167,28 @@ describe('WorkspaceController starting the app', () => {
     controller.dispose()
   })
 
+  it('creates a new document after the last used one has loaded, not in the middle', async () => {
+    const { controller, metadata } = launch()
+    const { getDocumentState } = metadata
+    let goOn = () => {}
+    const load = vi.spyOn(metadata, 'getDocumentState')
+    load.mockImplementationOnce(async (...document) => {
+      await new Promise<void>((resolve) => (goOn = resolve))
+      return getDocumentState.apply(metadata, document)
+    })
+    const started = controller.start()
+    await vi.waitFor(() => expect(load).toHaveBeenCalled())
+    expect(controller.current.screen).toBe('document-loading')
+    const created = controller.createDocument()
+    // Long enough to create one, if it does not wait.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    goOn()
+    await started
+    expect(await created).toBe(true)
+    expect(controller.current.activePath).toBe('Part/Untitled.md')
+    controller.dispose()
+  })
+
   it('shows the welcome screen when no workspace was used yet', async () => {
     const { controller } = launch({ recent: [] })
     const screens = screensOf(controller)

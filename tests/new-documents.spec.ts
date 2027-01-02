@@ -191,6 +191,30 @@ describe('creating a document', () => {
     expect(await documents()).toEqual(['Untitled.md'])
     controller.dispose()
   })
+
+  // Otherwise the one that was loading would take its place, with what was typed by then.
+  it('waits for a document that is still loading', async () => {
+    const { controller, filesystem } = await openWindow({ files: ['Part/Other.md'] })
+    const { readDocument } = filesystem
+    let goOn = () => {}
+    const read = vi.spyOn(filesystem, 'readDocument')
+    read.mockImplementationOnce(async (...file) => {
+      await new Promise<void>((resolve) => (goOn = resolve))
+      return readDocument.apply(filesystem, file)
+    })
+    const opened = controller.openDocument('Part/Other.md')
+    await vi.waitFor(() => expect(read).toHaveBeenCalled())
+    const created = controller.createDocument()
+    // Long enough to create one, if it does not wait.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    goOn()
+    expect(await Promise.all([opened, created])).toEqual([true, true])
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Part/Untitled.md',
+    })
+    controller.dispose()
+  })
 })
 
 describe('naming a new document', () => {

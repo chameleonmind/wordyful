@@ -1,8 +1,9 @@
-//! The Format menu in the macOS menu bar, and Undo and Redo in its Edit menu.
+//! The items of our own in the macOS menu bar: the Format menu, Undo and Redo in the Edit menu, and
+//! New Document in the File menu.
 //!
-//! There is one menu for the whole app, but what applies to the text belongs to a window. So every
-//! page says how the items should look for its text, and the menu shows that for the window in
-//! front. A chosen item goes to the page of that window, which runs the command.
+//! There is one menu bar for the whole app, but what the items do belongs to a window. So every page
+//! says how they should look for it, and the menus show that for the window in front. A chosen item
+//! goes to the page of that window, which runs the command.
 //!
 //! Undo and Redo are here because the system's own only know what was typed, not what a command did
 //! to the text. A system dialog has no page, so they stay the system's while one is in front.
@@ -17,7 +18,7 @@ use std::{
 };
 use tauri::{ipc::Channel, menu::MenuEvent, AppHandle, Manager, State, Window, WindowEvent};
 
-/// An item of the menu.
+/// An item that the system does not have, or that does something else there.
 struct OwnItem {
     /// The `MenuItemId` of the page.
     id: &'static str,
@@ -65,6 +66,9 @@ const HISTORY: [OwnItem; 2] = [
     item("undo", "Undo", Some("Cmd+Z")),
     item("redo", "Redo", Some("Cmd+Shift+Z")),
 ];
+
+/// The first item of the File menu.
+const NEW_DOCUMENT: OwnItem = item("new-document", "New Document", Some("Cmd+N"));
 
 fn format_items() -> impl Iterator<Item = &'static OwnItem> {
     GROUPS.into_iter().flatten()
@@ -140,6 +144,11 @@ impl Pages {
         self.pages.get(self.focused.as_deref()?)
     }
 
+    /// What hears of a chosen item.
+    fn handler(&self) -> Option<Channel<String>> {
+        self.in_front()?.on_choose.clone()
+    }
+
     /// How the menu looks now. Items that are not in here are dimmed.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn menu(&self) -> MenuState {
@@ -205,6 +214,7 @@ pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
 pub(crate) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
     let Some(item) = format_items()
         .chain(&HISTORY)
+        .chain([&NEW_DOCUMENT])
         .find(|item| event.id() == item.id)
     else {
         return;
@@ -212,8 +222,7 @@ pub(crate) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
     let manager = app.state::<MenuManager>();
     let (no_window, on_choose) = {
         let pages = manager.pages();
-        let on_choose = pages.in_front().and_then(|page| page.on_choose.clone());
-        (pages.focused.is_none(), on_choose)
+        (pages.focused.is_none(), pages.handler())
     };
     if let Some(on_choose) = on_choose {
         let _ = on_choose.send(item.id.to_owned());
@@ -241,7 +250,10 @@ fn refresh(app: &AppHandle) {
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos {
-    use super::{format_items, FormattingState, MenuItemLook, MenuState, OwnItem, GROUPS, HISTORY};
+    use super::{
+        format_items, FormattingState, MenuItemLook, MenuState, OwnItem, GROUPS, HISTORY,
+        NEW_DOCUMENT,
+    };
     use objc2::{rc::Retained, runtime::Sel, sel, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSAccessibility, NSApplication, NSControlStateValueMixed, NSControlStateValueOff,
@@ -255,6 +267,7 @@ pub(crate) mod macos {
 
     const TITLE: &str = "Format";
     const EDIT_TITLE: &str = "Edit";
+    const FILE_TITLE: &str = "File";
 
     /// An item that is dimmed until a page says how it looks.
     fn menu_item(app: &AppHandle, item: &OwnItem) -> tauri::Result<MenuItem<Wry>> {
@@ -262,8 +275,8 @@ pub(crate) mod macos {
         MenuItem::with_id(app, item.id, item.name, false, item.shortcut)
     }
 
-    /// The menu bar that Tauri gives an app without one, with the Format menu after Edit, and with
-    /// Undo and Redo of our own.
+    /// The menu bar that Tauri gives an app without one, with the Format menu after Edit, with Undo
+    /// and Redo of our own, and with New Document at the top of File.
     pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         let format = Submenu::new(app, TITLE, true)?;
         for (index, group) in GROUPS.iter().enumerate() {
@@ -277,10 +290,17 @@ pub(crate) mod macos {
 
         let menu_bar = Menu::default(app)?;
         let menus = menu_bar.items()?;
-        let is_edit = |menu: &Submenu<Wry>| menu.text().is_ok_and(|title| title == EDIT_TITLE);
-        let edit = menus
-            .iter()
-            .position(|menu| menu.as_submenu().is_some_and(is_edit));
+        let position = |title: &str| {
+            let has_title = |menu: &Submenu<Wry>| menu.text().is_ok_and(|text| text == title);
+            menus
+                .iter()
+                .position(|menu| menu.as_submenu().is_some_and(has_title))
+        };
+        if let Some(file) = position(FILE_TITLE).and_then(|index| menus[index].as_submenu()) {
+            file.prepend(&PredefinedMenuItem::separator(app)?)?;
+            file.prepend(&menu_item(app, &NEW_DOCUMENT)?)?;
+        }
+        let edit = position(EDIT_TITLE);
         if let Some(edit) = edit.and_then(|index| menus[index].as_submenu()) {
             for item in &HISTORY {
                 replace(edit, item)?;
@@ -325,26 +345,29 @@ pub(crate) mod macos {
         };
     }
 
-    /// Gives Undo and Redo the icons of the system's own items, which macOS chooses by what an item
-    /// does. Before macOS 26 there are none.
+    /// Gives Undo, Redo and New Document the icons of the system's own items, which macOS chooses by
+    /// what an item does. Before macOS 26 there are none.
     pub(crate) fn add_icons() {
         let Some(main_thread) = MainThreadMarker::new() else {
             return;
         };
-        let Some(edit) = menu(main_thread, EDIT_TITLE) else {
-            return;
-        };
-        for item in &HISTORY {
-            // SAFETY: Both selectors exist. The item is never shown, so it cannot be chosen.
+        let history = HISTORY
+            .iter()
+            .map(|item| (EDIT_TITLE, item, system_action(item.id)));
+        let new_document = (FILE_TITLE, &NEW_DOCUMENT, Some(sel!(newDocument:)));
+        for (title, item, action) in history.chain([new_document]) {
+            // SAFETY: The selectors exist. The item is never shown, so it cannot be chosen.
             let system_item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(main_thread),
                     &NSString::from_str(item.name),
-                    system_action(item.id),
+                    action,
                     &NSString::new(),
                 )
             };
-            if let Some(menu_item) = edit.itemWithTitle(&NSString::from_str(item.name)) {
+            let menu_item = menu(main_thread, title)
+                .and_then(|menu| menu.itemWithTitle(&NSString::from_str(item.name)));
+            if let Some(menu_item) = menu_item {
                 menu_item.setImage(system_item.image().as_deref());
             }
         }
@@ -363,6 +386,9 @@ pub(crate) mod macos {
         let Some(main_thread) = MainThreadMarker::new() else {
             return;
         };
+        if let Some(file) = menu(main_thread, FILE_TITLE) {
+            show_item(&file, &NEW_DOCUMENT, state.get(NEW_DOCUMENT.id));
+        }
         if let Some(format) = menu(main_thread, TITLE) {
             format_items().for_each(|item| show_item(&format, item, state.get(item.id)));
         }
@@ -394,7 +420,7 @@ pub(crate) mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::{collections::HashSet, sync::Arc};
 
     fn bold(state: FormattingState) -> MenuState {
         let look = MenuItemLook {
@@ -457,6 +483,43 @@ mod tests {
         assert_eq!(pages.menu(), bold(FormattingState::Mixed));
     }
 
+    /// A page that writes down what was chosen in it.
+    fn page_with(chosen: &Arc<Mutex<Vec<String>>>, name: &'static str) -> Channel<String> {
+        let chosen = chosen.clone();
+        Channel::new(move |body| {
+            let id: String = body.deserialize()?;
+            chosen.lock().unwrap().push(format!("{id} in {name}"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tells_only_the_window_in_front_what_was_chosen() {
+        let chosen = Arc::new(Mutex::new(Vec::new()));
+        let mut pages = Pages::default();
+        pages.register("main", page_with(&chosen, "main"));
+        pages.register("workspace-1", page_with(&chosen, "workspace-1"));
+        let choose = |pages: &Pages, item: &OwnItem| {
+            let Some(page) = pages.handler() else {
+                return false;
+            };
+            page.send(item.id.to_owned()).is_ok()
+        };
+        assert!(!choose(&pages, &NEW_DOCUMENT));
+
+        pages.focus("workspace-1", true);
+        assert!(choose(&pages, &NEW_DOCUMENT));
+        pages.focus("main", true);
+        pages.focus("workspace-1", false);
+        assert!(choose(&pages, &NEW_DOCUMENT));
+        pages.release("main");
+        assert!(!choose(&pages, &NEW_DOCUMENT));
+        assert_eq!(
+            *chosen.lock().unwrap(),
+            ["new-document in workspace-1", "new-document in main"]
+        );
+    }
+
     /// The page writes `Mod-Shift-p` for `Cmd+Shift+P`.
     fn as_on_page(shortcut: &str) -> String {
         let (modifiers, key) = shortcut
@@ -494,6 +557,8 @@ mod tests {
         let contracts = include_str!("../../src/domain/contracts.ts");
         let [undo, redo] = HISTORY.map(|item| item.id);
         let ids = format!("export type HistoryId = '{undo}' | '{redo}'\n");
+        assert!(contracts.contains(&ids));
+        let ids = format!("| 'formatting-bar' | '{}'\n", NEW_DOCUMENT.id);
         assert!(contracts.contains(&ids));
     }
 

@@ -44,6 +44,8 @@ describe('connectMenuBar', () => {
       menu,
       scheduler,
       readOnly: () => readOnly,
+      canCreateDocument: () => false,
+      createDocument: () => {},
       onShow,
     })
     await editor.mount(root)

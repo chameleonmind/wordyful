@@ -25,11 +25,12 @@ import WelcomeState from './components/WelcomeState.vue'
 import WorkspaceNavigator from './components/WorkspaceNavigator.vue'
 import WorkspaceSettings from './components/WorkspaceSettings.vue'
 import { useFormattingBar } from './components/formatting-bar'
+import { isNewDocumentShortcut } from './components/keyboard'
 import { useTitleBarFade } from './components/title-bar-fade'
 import { useDragBehindOverlay, useWindowControls } from './components/title-bar-window'
 
 import type { ApplicationState } from './application/workspace-controller'
-import type { MenuState, LinkRequest } from './domain/contracts'
+import type { LinkRequest, MenuState } from './domain/contracts'
 
 const editorRoot = ref<HTMLElement>()
 const titleBar = ref<InstanceType<typeof TitleBar>>()
@@ -63,6 +64,8 @@ const menuBar = connectMenuBar({
   menu: runtime.menuBar,
   scheduler: runtime.scheduler,
   readOnly: () => state.value.screen === 'document-read-only',
+  canCreateDocument: () => canCreateDocument.value,
+  createDocument: () => void createDocument(),
   onShow: (items) => {
     formatting.value = items
   },
@@ -88,6 +91,7 @@ const hasDocuments = computed(() => state.value.entries.some(({ kind }) => kind 
 const modalOpen = computed(
   () => conflictOpen.value || reloadConfirmation.value || Boolean(state.value.recoveryDraft),
 )
+const canCreateDocument = computed(() => workspaceShown.value && !modalOpen.value)
 
 const {
   hidden: titleBarHidden,
@@ -118,7 +122,7 @@ const hasWindowControls = useWindowControls(runtime.window, {
 })
 useDragBehindOverlay(runtime.window, () => titleBar.value?.bottom() ?? 0)
 
-watch(() => state.value.screen, menuBar.update)
+watch([() => state.value.screen, canCreateDocument], menuBar.update)
 
 // The editor cannot take focus while a modal is open, so it does once the last one is gone.
 // With a drawer open, focus goes back to the control in it that had it.
@@ -165,11 +169,23 @@ function focusOpenedDocument() {
   if (!settingsOpen.value && !navigatorOpen.value) port.focus()
 }
 
+/** What **New Document** does, in the menu and the empty workspace, and the shortcut. */
 async function createDocument() {
+  if (navigatorOpen.value) {
+    await workspaceNavigator.value?.createDocument()
+    return
+  }
+  if (settingsOpen.value) await closeSettings()
   newDocumentError.value = ''
-  if (!(await controller.createDocument()))
-    newDocumentError.value =
-      controller.current.error?.message ?? 'The document could not be created.'
+  if (await controller.createDocument()) return
+  const { screen, saveState, error } = controller.current
+  const message = error?.message ?? 'The document could not be created.'
+  if (screen === 'workspace-empty') newDocumentError.value = message
+  // The open document could not be saved. That has a dialog, which may have been dismissed.
+  else if (saveState === 'conflicted') controller.showConflict()
+  // These show the reason themselves.
+  else if (saveState !== 'failed' && screen !== 'fatal-workspace-error')
+    workspaceNavigator.value?.showNewDocumentError(message)
 }
 
 async function openWorkspace(path?: string) {
@@ -228,6 +244,11 @@ function toggleSettings() {
 // Window shortcuts still arrive while a modal is open. They do nothing then, but are still
 // consumed so that the webview does not act on them.
 function onWindowKeydown(event: KeyboardEvent) {
+  if (isNewDocumentShortcut(event)) {
+    event.preventDefault()
+    menuBar.choose('new-document')
+    return
+  }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
     if (!modalOpen.value) void controller.manualSave()

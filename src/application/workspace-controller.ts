@@ -172,6 +172,8 @@ export class WorkspaceController {
   /** Settles when the latest rename, move or trash is done. They run one after another. */
   private entryChanges: Promise<unknown> = Promise.resolve()
   private creating?: Promise<boolean>
+  /** Settles when the latest document to open is there, or could not be loaded. */
+  private opening: Promise<unknown> = Promise.resolve()
   /** Set while the open document has its temporary name. */
   private unnamed?: TemporarilyNamed
   /** Each settles once the latest change to the setting was stored, or could not be. */
@@ -340,6 +342,12 @@ export class WorkspaceController {
     if (!this.state.workspace) return false
     // Otherwise both would load at once, and an empty document could stay behind.
     if (this.creating) await this.creating
+    const opened = this.switchDocument(path, focus)
+    this.opening = opened.catch(() => {})
+    return opened
+  }
+
+  private async switchDocument(path: string, focus: boolean): Promise<boolean> {
     if (this.isShown(path)) {
       // Loading it again would reset the undo history, cursor, and scroll position.
       if (focus) this.editor.focus()
@@ -678,7 +686,9 @@ export class WorkspaceController {
     // name may only differ in letter case now, which many volumes ignore.
     if (snapshot && this.state.entries.some((entry) => entry.path === path)) {
       this.patch({ screen: 'document-loading', activePath: snapshot.path })
-      await this.loadSnapshot(snapshot, false)
+      const loaded = this.loadSnapshot(snapshot, false)
+      this.opening = loaded.catch(() => {})
+      await loaded
       // No other window had it before this one.
       if (this.autoOpen && this.unnamed) this.unnamed.ours = true
     } else {
@@ -688,6 +698,8 @@ export class WorkspaceController {
   }
 
   private async startDocument(folder?: RelativePath | null): Promise<boolean> {
+    // One that is still loading would take the place of the new one, with what is typed there.
+    await this.opening
     const { workspace, activePath } = this.state
     if (!workspace) return false
     if (activePath && this.unnamed?.hadText === false && this.isShown(activePath)) {

@@ -4,12 +4,12 @@ import type {
   EditorCommand,
   EditorPort,
   FieldHistory,
-  MenuBar,
-  MenuItemLook,
-  MenuItemId,
-  MenuState,
   FormattingId,
   HistoryId,
+  MenuBar,
+  MenuItemId,
+  MenuItemLook,
+  MenuState,
   Scheduler,
 } from '../domain/contracts'
 
@@ -21,6 +21,9 @@ interface MenuBarOptions {
   scheduler: Scheduler
   /** Whether the open document cannot be edited. Call `update` when this changes. */
   readOnly: () => boolean
+  /** Whether the window can have a new document now. Call `update` when this changes. */
+  canCreateDocument: () => boolean
+  createDocument: () => void
   /** Hears how the menu looks, for other controls that offer the same. */
   onShow: (state: MenuState) => void
 }
@@ -28,7 +31,7 @@ interface MenuBarOptions {
 const isHistoryId = (id: MenuItemId): id is HistoryId => id === 'undo' || id === 'redo'
 
 /**
- * Keeps the Format menu, and Undo and Redo in the Edit menu, up to date with the text, and runs what
+ * Keeps the items of our own in the menu bar up to date with the text and the window, and runs what
  * the writer chooses there.
  */
 export function connectMenuBar({
@@ -37,9 +40,11 @@ export function connectMenuBar({
   menu,
   scheduler,
   readOnly,
+  canCreateDocument,
+  createDocument,
   onShow,
 }: MenuBarOptions): {
-  /** Runs an item for the text, as if the writer chose it in the menu. */
+  /** Runs an item, as if the writer chose it in the menu. */
   choose: (id: MenuItemId) => void
   /** Has the next frame look at everything again. */
   update: () => void
@@ -85,6 +90,7 @@ export function connectMenuBar({
         state: 'inactive',
         tooltip: accepts ? null : formatting.paragraph.tooltip,
       },
+      'new-document': { enabled: canCreateDocument(), state: 'inactive', tooltip: null },
       undo: historyItemFor('undo'),
       redo: historyItemFor('redo'),
     }
@@ -103,6 +109,10 @@ export function connectMenuBar({
   }
 
   function choose(id: MenuItemId) {
+    if (id === 'new-document') {
+      if (canCreateDocument()) createDocument()
+      return
+    }
     // The controls can be a moment behind the text.
     if (!editor.acceptsCommands()) {
       if (isHistoryId(id)) fieldHistory.run(id)

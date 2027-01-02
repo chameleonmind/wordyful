@@ -4,6 +4,7 @@ import { choose, expectHistory, menu, openWithMenu } from './menu-bar-support'
 import { conflictOnNextSave } from './support'
 
 import type { Page } from '@playwright/test'
+import type { MenuItemId } from '../../src/domain/contracts'
 
 test.describe.configure({ mode: 'parallel' })
 
@@ -16,13 +17,17 @@ const enabledItems = async (page: Page) =>
     .filter(([, { enabled }]) => enabled)
     .map(([id]) => id)
 const tooltips = async (page: Page) => {
-  // These two never give a reason.
-  const { undo, redo, ...formatting } = await menu(page)
-  expect([undo.tooltip, redo.tooltip]).toEqual([null, null])
+  // These never give a reason.
+  const { undo, redo, 'new-document': newDocument, ...formatting } = await menu(page)
+  expect([undo.tooltip, redo.tooltip, newDocument.tooltip]).toEqual([null, null, null])
   return [...new Set(Object.values(formatting).map(({ tooltip }) => tooltip))]
 }
-const expectDimmed = async (page: Page, tooltip: string | null = null) => {
-  await expect.poll(() => enabledItems(page)).toEqual([])
+/** Waits until everything is dimmed, apart from what is listed. */
+const expectDimmed = async (
+  page: Page,
+  { except = [], tooltip = null }: { except?: MenuItemId[]; tooltip?: string | null } = {},
+) => {
+  await expect.poll(() => enabledItems(page)).toEqual(except)
   await expect.poll(() => tooltips(page)).toEqual([tooltip])
 }
 const expectAvailable = (page: Page) => expect.poll(() => enabledItems(page)).toContain('paragraph')
@@ -56,13 +61,13 @@ test('says that a document is read-only', async ({ page }) => {
     ),
   )
   await expect(page.getByRole('heading', { name: 'This document is protected' })).toBeVisible()
-  await expectDimmed(page, 'Document is read-only.')
+  await expectDimmed(page, { except: ['new-document'], tooltip: 'Document is read-only.' })
 })
 
 test('is dimmed while a dialog or a drawer is open', async ({ page }) => {
   await start(page)
   await page.keyboard.press('Meta+,')
-  await expectDimmed(page)
+  await expectDimmed(page, { except: ['new-document'] })
   await page.keyboard.press('Escape')
   await expectAvailable(page)
 
@@ -88,7 +93,7 @@ test('Link… opens the link popover, and the menu is dimmed until it closes', a
   await expect.poll(async () => (await menu(page)).link.enabled).toBe(true)
   await choose(page, 'link')
   await expect(page.getByLabel('Link destination')).toBeFocused()
-  await expectDimmed(page)
+  await expectDimmed(page, { except: ['new-document'] })
   // The shortcuts reach the menu from there, but it is dimmed and the page ignores them.
   await choose(page, 'bold')
 
@@ -117,6 +122,16 @@ test('a command keeps the selection and the focus, and shows in the menu', async
     .toEqual({ enabled: true, state: 'active', tooltip: null })
   expect(await selectedText(page)).toBe(selected)
   await expect(editorOf(page)).toBeFocused()
+})
+
+test('New Document does the same as its shortcut', async ({ page }) => {
+  await start(page)
+  await page.keyboard.press('Meta+,')
+  await expectDimmed(page, { except: ['new-document'] })
+  await choose(page, 'new-document')
+  await expect(page.locator('.title-bar-name')).toHaveText('Untitled.md')
+  await expect(editorOf(page)).toBeFocused()
+  await expectAvailable(page)
 })
 
 test('Undo and Redo go through typing and commands one step at a time', async ({ page }) => {
