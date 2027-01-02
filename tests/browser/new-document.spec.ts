@@ -239,6 +239,44 @@ test.describe('the shortcut', () => {
     await expect(nameOf(page)).toHaveText('A portable chapter.md')
   })
 
+  test('leaves the dialog of a document that was still loading to the writer', async ({ page }) => {
+    await serveWith(page, '/src/adapters/in-memory/metadata.ts', (source) =>
+      source.replace(
+        /async getRecoveryDraft\(_?workspaceId, path\) \{/,
+        (found) =>
+          `${found} if (path.startsWith('Drafts/A')) { await new Promise((resolve) => (window.goOn = resolve)); return { path, baseHash: '', markdownBytes: new TextEncoder().encode('Recovered'), createdAt: '', updatedAt: '' }; }`,
+      ),
+    )
+    await page.goto('/')
+    await page.waitForFunction(() => 'goOn' in window)
+    await page.keyboard.press('Meta+n')
+    await page.evaluate(() => (window as unknown as { goOn: () => void }).goOn())
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+    await page.waitForTimeout(200)
+    await expect(dialog).toBeVisible()
+    await expect(nameOf(page)).toHaveText('A portable chapter.md')
+    await expect(navigator(page)).toHaveCount(0)
+  })
+
+  test('keeps what is typed while the new document is created', async ({ page }) => {
+    await serveWith(page, '/src/adapters/in-memory/workspace.ts', (source) =>
+      source.replace(
+        /async createDocument\(workspaceId, path\) \{/,
+        (found) => `${found} await new Promise((resolve) => (window.goOn = resolve));`,
+      ),
+    )
+    await start(page)
+    await page.keyboard.press('Meta+n')
+    await page.waitForFunction(() => 'goOn' in window)
+    await page.keyboard.type('TYPED_ON ')
+    await page.evaluate(() => (window as unknown as { goOn: () => void }).goOn())
+    await expect(nameOf(page)).toHaveText('Untitled.md')
+    await openNavigator(page)
+    await entry(page, 'Drafts/A portable chapter.md').click()
+    await expect(editorOf(page)).toContainText('TYPED_ON')
+  })
+
   test('asks about an unresolved conflict again', async ({ page }) => {
     await start(page)
     await conflictOnNextSave(page)

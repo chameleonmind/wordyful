@@ -178,6 +178,8 @@ async function createDocument() {
   if (settingsOpen.value) await closeSettings()
   newDocumentError.value = ''
   if (await controller.createDocument()) return
+  // A dialog that came up in the meantime says why.
+  if (modalOpen.value) return
   const { screen, saveState, error } = controller.current
   const message = error?.message ?? 'The document could not be created.'
   if (screen === 'workspace-empty') newDocumentError.value = message

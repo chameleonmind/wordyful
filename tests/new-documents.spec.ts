@@ -192,6 +192,38 @@ describe('creating a document', () => {
     controller.dispose()
   })
 
+  describe('while the writer types on in the open document', () => {
+    async function createWhileTyping() {
+      const opened = await openWindow()
+      const { controller, filesystem, write } = opened
+      await controller.openDocument('Other.md')
+      const { scan } = filesystem
+      vi.spyOn(filesystem, 'scan').mockImplementationOnce(async (...workspace) => {
+        write('Typed on')
+        return scan.apply(filesystem, workspace)
+      })
+      return opened
+    }
+
+    it('saves that text there', async () => {
+      const { controller, textOf } = await createWhileTyping()
+      expect(await controller.createDocument()).toBe(true)
+      expect(controller.current.activePath).toBe('Untitled.md')
+      expect(await textOf('Other.md')).toBe('Typed on\n')
+      controller.dispose()
+    })
+
+    it('stays there if that text cannot be saved, and leaves no empty document', async () => {
+      const { controller, filesystem, editor, documents } = await createWhileTyping()
+      vi.spyOn(filesystem, 'atomicWrite').mockRejectedValue({ code: 'WRITE_FAILED', message: '' })
+      expect(await controller.createDocument()).toBe(false)
+      expect(controller.current).toMatchObject({ activePath: 'Other.md', saveState: 'failed' })
+      expect(editor.serialize()).toEqual({ ok: true, markdown: 'Typed on\n' })
+      expect(await documents()).toEqual(['Other.md'])
+      controller.dispose()
+    })
+  })
+
   // Otherwise the one that was loading would take its place, with what was typed by then.
   it('waits for a document that is still loading', async () => {
     const { controller, filesystem } = await openWindow({ files: ['Part/Other.md'] })
@@ -213,6 +245,27 @@ describe('creating a document', () => {
       screen: 'document-editable',
       activePath: 'Part/Untitled.md',
     })
+    controller.dispose()
+  })
+
+  it('waits for every document that is still loading, not only the latest', async () => {
+    const { controller, filesystem } = await openWindow({ files: ['Slow.md', 'Other.md'] })
+    const { readDocument } = filesystem
+    let goOn = () => {}
+    const read = vi.spyOn(filesystem, 'readDocument')
+    read.mockImplementationOnce(async (...file) => {
+      await new Promise<void>((resolve) => (goOn = resolve))
+      return readDocument.apply(filesystem, file)
+    })
+    const slow = controller.openDocument('Slow.md')
+    await vi.waitFor(() => expect(read).toHaveBeenCalled())
+    await controller.openDocument('Other.md')
+    const created = controller.createDocument()
+    // Long enough to create one, if it does not wait.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    goOn()
+    await Promise.all([slow, created])
+    expect(controller.current.activePath).toBe('Untitled.md')
     controller.dispose()
   })
 })

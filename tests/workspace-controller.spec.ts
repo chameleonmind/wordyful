@@ -167,8 +167,8 @@ describe('WorkspaceController starting the app', () => {
     controller.dispose()
   })
 
-  it('creates a new document after the last used one has loaded, not in the middle', async () => {
-    const { controller, metadata } = launch()
+  /** Asks for a new document while the last used one is loading. */
+  async function createWhileLoading({ controller, metadata }: ReturnType<typeof launch>) {
     const { getDocumentState } = metadata
     let goOn = () => {}
     const load = vi.spyOn(metadata, 'getDocumentState')
@@ -184,8 +184,45 @@ describe('WorkspaceController starting the app', () => {
     await new Promise((resolve) => setTimeout(resolve, 30))
     goOn()
     await started
-    expect(await created).toBe(true)
-    expect(controller.current.activePath).toBe('Part/Untitled.md')
+    return created
+  }
+
+  it('creates a new document after the last used one has loaded, not in the middle', async () => {
+    const launched = launch()
+    expect(await createWhileLoading(launched)).toBe(true)
+    expect(launched.controller.current.activePath).toBe('Part/Untitled.md')
+    launched.controller.dispose()
+  })
+
+  it('creates none when the last used document turns out to have a recovery draft', async () => {
+    const launched = launch()
+    const { controller, filesystem, metadata } = launched
+    await metadata.upsertRecoveryDraft(filesystem.descriptor.id, {
+      path: 'Part/Draft.md',
+      baseHash: '',
+      markdownBytes: encoder.encode('Recovered\n'),
+      createdAt: '',
+      updatedAt: '',
+    })
+    expect(await createWhileLoading(launched)).toBe(false)
+    expect(controller.current.activePath).toBe('Part/Draft.md')
+    expect(controller.current.recoveryDraft).toBeDefined()
+    expect(paths(controller)).not.toContain('Part/Untitled.md')
+    controller.dispose()
+  })
+
+  it('goes on saying why the workspace is unavailable when a new document is asked for', async () => {
+    const { controller, filesystem } = launch({ lastDocumentPath: null })
+    await controller.start()
+    const reason = { code: 'NOT_FOUND', message: 'The workspace was moved.' } as const
+    vi.spyOn(filesystem, 'scan').mockRejectedValue(reason)
+    await controller.refreshTree()
+    vi.spyOn(filesystem, 'createDocument').mockRejectedValue({
+      code: 'NOT_FOUND',
+      message: 'Gone.',
+    })
+    expect(await controller.createDocument()).toBe(false)
+    expect(controller.current).toMatchObject({ screen: 'fatal-workspace-error', error: reason })
     controller.dispose()
   })
 
