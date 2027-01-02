@@ -5,7 +5,7 @@ import CreateActions from './CreateActions.vue'
 import EntryMenu from './EntryMenu.vue'
 import OrganizeDialog from './OrganizeDialog.vue'
 
-import { displayName, nameOf, parentOf } from '../domain/entry-names'
+import { displayName, displayPath, nameOf, parentOf } from '../domain/entry-names'
 import { folderContents, foldersAbove, itemCounts, nearestFolder } from '../domain/folder-contents'
 import { lastChanged } from '../domain/last-changed'
 import { onMac } from './keyboard'
@@ -14,7 +14,7 @@ import { focusVisibly } from './move-focus'
 import type { ApplicationState, WorkspaceController } from '../application/workspace-controller'
 import type { DocumentSort, RelativePath, TreeEntry } from '../domain/contracts'
 import type { Folder } from '../domain/folder-contents'
-import type { EntryAction, EntryTask } from './entry-actions'
+import type { EntryAction, EntryTask, MenuAnchor } from './entry-actions'
 
 /**
  * The documents and folders of the workspace, one folder at a time. It starts in the folder of the
@@ -30,6 +30,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   open: [path: RelativePath]
   'create-document': []
+  refresh: []
   /** The writer wants to go back to the text. */
   leave: []
 }>()
@@ -47,7 +48,7 @@ const list = ref<HTMLElement>()
 const folder = ref<Folder>(folderOf(props.state.activePath))
 /** The item that has the focus, or gets it next. */
 const currentPath = ref(props.state.activePath)
-const menu = ref<{ entry: TreeEntry; at: HTMLElement | { x: number; y: number } }>()
+const menu = ref<{ entry: TreeEntry; at: MenuAnchor }>()
 /** What the open dialog is about. */
 const task = ref<EntryTask>()
 const now = ref(new Date())
@@ -92,8 +93,9 @@ watch(
   (next, previous) => {
     if (!next || !previous || props.state.entries.some(({ path }) => path === next)) return
     if (currentPath.value === previous) currentPath.value = next
-    if (task.value && 'entry' in task.value && task.value.entry.path === previous)
-      task.value.entry = { ...task.value.entry, path: next, name: nameOf(next) }
+    for (const about of [menu.value, task.value])
+      if (about && 'entry' in about && about.entry.path === previous)
+        about.entry = { ...about.entry, path: next, name: nameOf(next) }
   },
 )
 
@@ -162,7 +164,7 @@ function choose(entry: TreeEntry, event: MouseEvent) {
   else emit('open', entry.path)
 }
 
-function openMenu(entry: TreeEntry, at: HTMLElement | { x: number; y: number }) {
+function openMenu(entry: TreeEntry, at: MenuAnchor) {
   currentPath.value = entry.path
   menu.value = { entry, at }
 }
@@ -170,7 +172,8 @@ function openMenu(entry: TreeEntry, at: HTMLElement | { x: number; y: number }) 
 function closeMenu() {
   const at = menu.value?.at
   menu.value = undefined
-  if (at instanceof HTMLElement) focusVisibly(at)
+  // The button is another one once the item has another name.
+  if (at instanceof HTMLElement && at.isConnected) focusVisibly(at)
   else void focusItem()
 }
 
@@ -243,18 +246,20 @@ defineExpose({ folder, dialogOpen: computed(() => task.value !== undefined), foc
 
 <template>
   <section ref="screen" class="documents-screen" aria-labelledby="documents-title">
-    <div class="documents-page">
+    <div class="documents-content">
       <div v-if="state.openFailure" class="open-failure" role="alert">{{ state.openFailure }}</div>
       <div v-if="state.liveUpdatesUnavailable" class="documents-notice">
         <p>Changes made outside Wordyful will not appear here until you refresh.</p>
-        <button type="button" @click="controller.refreshWorkspace()">Refresh</button>
+        <button type="button" @click="emit('refresh')">Refresh</button>
       </div>
       <div v-if="state.skippedPaths.length" class="documents-notice">
         <p id="skipped-notice-title">
           Wordyful could not read these items, so what they contain is not shown:
         </p>
         <ul aria-labelledby="skipped-notice-title">
-          <li v-for="(skipped, index) in state.skippedPaths" :key="index">{{ skipped }}</li>
+          <li v-for="(skipped, index) in state.skippedPaths" :key="index">
+            {{ displayPath(skipped) }}
+          </li>
         </ul>
       </div>
 
@@ -358,7 +363,6 @@ defineExpose({ folder, dialogOpen: computed(() => task.value !== undefined), foc
     <Teleport to="body">
       <EntryMenu
         v-if="menu"
-        :key="menu.entry.path"
         :name="displayName(menu.entry)"
         :at="menu.at"
         @choose="ask"

@@ -1,4 +1,4 @@
-import { displayName, parentOf } from './entry-names'
+import { displayName, isWithin, parentOf } from './entry-names'
 
 import type { DocumentSort, RelativePath, TreeEntry } from './contracts'
 
@@ -56,4 +56,12 @@ export function foldersAbove(folder: Folder): Folder[] {
   if (folder === null) return []
   const parent = parentOf(folder)
   return [...foldersAbove(parent), parent]
+}
+
+/** Every folder that an entry can be moved to, which leaves out itself and what is in it. */
+export function moveDestinations(entries: TreeEntry[], moved: RelativePath): RelativePath[] {
+  return entries
+    .filter(({ kind, path }) => kind === 'directory' && !isWithin(path, moved))
+    .map(({ path }) => path)
+    .sort(names.compare)
 }

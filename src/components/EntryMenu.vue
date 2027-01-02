@@ -1,23 +1,21 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 
+import { GAP, WINDOW_MARGIN } from './beside-text'
 import { moveFocus } from './move-focus'
 
-import type { EntryAction } from './entry-actions'
-
-const GAP = 6
-const WINDOW_MARGIN = 8
+import type { EntryAction, MenuAnchor } from './entry-actions'
 
 /** What can be done to an item, next to the button or the point it was asked for at. */
 const props = defineProps<{
   /** What the item is called. */
   name: string
-  at: HTMLElement | { x: number; y: number }
+  at: MenuAnchor
 }>()
 
 const emit = defineEmits<{
   choose: [action: EntryAction]
-  /** Something else was clicked, or what the menu is next to may have moved. */
+  /** Something else was clicked, Tab was pressed, or what the menu is next to may have moved. */
   close: []
 }>()
 

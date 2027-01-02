@@ -157,9 +157,10 @@ test.describe('ways in and out', () => {
 
 test.describe('what it shows', () => {
   test('folders with their number of items, and documents with their date', async ({ page }) => {
+    await page.clock.setFixedTime(new Date(2026, 11, 12, 14, 5))
     await startOnScreen(page)
     await expect(documentsScreen(page).getByText('2 items')).toBeVisible()
-    await expect(itemAt(page, notes)).toHaveText(/Long-form notes\s*Today \d\d:\d\d/)
+    await expect(itemAt(page, notes)).toHaveText(/Long-form notes\s*Today 14:05/)
     await page.keyboard.press('Meta+ArrowUp')
     await expect(heading(page)).toHaveText('Manuscript')
     await expect(names(page)).toHaveText(['Archive', 'Drafts', 'Research'])
@@ -567,10 +568,7 @@ test.describe('when a save does not work', () => {
     }, '/src/adapters/in-memory/workspace.ts')
     await itemAt(page, notes).click()
     await expect(page.getByRole('alert')).toContainText('It may not be read.')
-    // The text of another document is behind the screen.
-    await page.keyboard.press('Escape')
-    await expect(documentsScreen(page)).toBeVisible()
-
+    await expect(itemAt(page, open)).toHaveAttribute('aria-current', 'true')
     await button(page, 'Retry').click()
     await expect(page.getByRole('alert')).toHaveCount(0)
     await expect(itemAt(page, notes)).toBeFocused()
@@ -579,6 +577,103 @@ test.describe('when a save does not work', () => {
     await expect(nameOf(page)).toHaveText('A portable chapter')
     await expect(editorOf(page)).toContainText('TYPED')
   })
+})
+
+test.describe('while something takes a moment', () => {
+  type Waiting = Window & { goOn: () => void }
+  /** Holds back a method of the in-memory filesystem from now on, until `goOn`. */
+  const holdBack = (page: Page, method: 'readDocument' | 'atomicWrite') =>
+    page.evaluate(
+      async ({ module, name }) => {
+        const { prototype } = (await import(module)).InMemoryWorkspaceFilesystem
+        const original = prototype[name]
+        prototype[name] = async function (...args: unknown[]) {
+          await new Promise<void>((resolve) => Object.assign(window, { goOn: resolve }))
+          return original.apply(this, args)
+        }
+      },
+      { module: '/src/adapters/in-memory/workspace.ts', name: method },
+    )
+  const goOn = async (page: Page) => {
+    await page.waitForFunction(() => 'goOn' in window)
+    await page.evaluate(() => (window as unknown as Waiting).goOn())
+  }
+
+  test('a document that finishes loading leaves an open dialog alone', async ({ page }) => {
+    await startOnScreen(page)
+    await holdBack(page, 'readDocument')
+    await itemAt(page, notes).click()
+    await button(page, 'New folder').click()
+    await page.keyboard.type('Ideas')
+    await goOn(page)
+    await expect(itemAt(page, notes)).toHaveAttribute('aria-current', 'true')
+    await expect(page.getByRole('textbox', { name: 'Folder name' })).toHaveValue('Ideas')
+    await page.keyboard.press('Enter')
+    await expect(itemAt(page, 'Drafts/Ideas')).toBeFocused()
+  })
+
+  test('a recent document that finishes loading leaves the screen open', async ({ page }) => {
+    await start(page)
+    await openDocumentsScreen(page)
+    await itemAt(page, notes).click()
+    await expect(editorOf(page)).toBeFocused()
+    await holdBack(page, 'readDocument')
+    await page.keyboard.press('Meta+Control+s')
+    await page
+      .getByRole('region', { name: 'Recent documents' })
+      .getByRole('button', { name: 'A portable chapter' })
+      .click()
+    await page.keyboard.press('Meta+Shift+o')
+    await goOn(page)
+    await expect(itemAt(page, open)).toHaveAttribute('aria-current', 'true')
+    await expect(documentsScreen(page)).toBeVisible()
+  })
+
+  for (const asked of ['the menu', 'the dialog'])
+    test(`${asked} follows a document that gets its name while it is open`, async ({ page }) => {
+      await startOnScreen(page)
+      await button(page, 'New document').click()
+      await expect(editorOf(page)).toBeFocused()
+      await holdBack(page, 'atomicWrite')
+      await page.keyboard.type('Shopping list')
+      await page.keyboard.press('Enter')
+      await page.keyboard.press('Meta+Shift+o')
+      await actionsOf(page, 'Untitled').click()
+      if (asked === 'the dialog') await page.getByRole('menuitem', { name: 'Rename' }).click()
+      await goOn(page)
+      await expect(itemAt(page, 'Drafts/Shopping list.md')).toBeVisible()
+      if (asked === 'the menu') await page.getByRole('menuitem', { name: 'Rename' }).click()
+      await expect(dialog(page).getByRole('heading')).toHaveText('Rename “Shopping list”')
+      await expect(page.getByRole('textbox', { name: 'Name' })).toHaveValue('Shopping list')
+      await page.keyboard.press('Enter')
+      await expect(dialog(page)).toHaveCount(0)
+      await expect(itemAt(page, 'Drafts/Shopping list.md')).toBeFocused()
+    })
+})
+
+test('the panel of a failed save covers no item for good', async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 480 })
+  await withDocuments(
+    page,
+    Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [`Chapter ${index + 1}.md`, 'Text\n']),
+    ),
+  )
+  await page.goto('/')
+  await itemAt(page, 'Chapter 1.md').click()
+  await expect(editorOf(page)).toBeFocused()
+  await page.evaluate(async (module) => {
+    const { InMemoryWorkspaceFilesystem } = await import(module)
+    InMemoryWorkspaceFilesystem.prototype.atomicWrite = () =>
+      Promise.reject({ code: 'DISK_FULL', message: 'The disk is full.' })
+  }, '/src/adapters/in-memory/workspace.ts')
+  await page.keyboard.type('UNSAVED ')
+  await page.keyboard.press('Meta+Shift+o')
+  const panel = (await page.getByRole('alertdialog').boundingBox())!
+  for (let step = 0; step < 30; step += 1) await page.keyboard.press('ArrowDown')
+  await expect(itemAt(page, 'Chapter 30.md')).toBeFocused()
+  const last = (await itemAt(page, 'Chapter 30.md').boundingBox())!
+  expect(last.y + last.height).toBeLessThanOrEqual(panel.y)
 })
 
 test('everything is within reach in the smallest window', async ({ page }) => {

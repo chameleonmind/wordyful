@@ -51,6 +51,7 @@ export function createApplicationRuntime(): ApplicationRuntime {
   }
   return {
     filesystem: new InMemoryWorkspaceFilesystem({
+      now: () => Date.now(),
       directories: ['Drafts', 'Research', 'Archive'],
       documents: {
         'Drafts/A portable chapter.md': fixtureBytes('supported'),

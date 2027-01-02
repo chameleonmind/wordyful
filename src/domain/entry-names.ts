@@ -16,6 +16,11 @@ export function joinPath(parent: RelativePath | null, name: string): RelativePat
   return parent ? `${parent}/${name}` : name
 }
 
+/** Whether a path is that of an entry itself, or of something in it. */
+export function isWithin(path: RelativePath, entry: RelativePath): boolean {
+  return path === entry || path.startsWith(`${entry}/`)
+}
+
 /** Whether every system allows this name. Rust has the same rules, and checks them again. */
 export function isPortableName(name: string): boolean {
   return !(/[\\/:*?"<>|\p{Cc}]/u.test(name) || /[. ]$/u.test(name) || reserved.test(name))

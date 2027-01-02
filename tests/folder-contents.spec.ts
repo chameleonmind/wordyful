@@ -5,6 +5,7 @@ import {
   folderContents,
   foldersAbove,
   itemCounts,
+  moveDestinations,
   nearestFolder,
 } from '../src/domain/folder-contents'
 import { nameOf, parentOf } from '../src/domain/entry-names'
@@ -118,4 +119,19 @@ it('names the folders above one, from the top of the workspace', () => {
   expect(foldersAbove('Drafts/Old/Older')).toEqual([null, 'Drafts', 'Drafts/Old'])
   expect(foldersAbove('Drafts')).toEqual([null])
   expect(foldersAbove(null)).toEqual([])
+})
+
+it('offers every folder to move something to, except itself and those in it', () => {
+  const entries = ['Part 10', 'Part 2', 'Part 2/Old', 'Part 2/Old/Older', 'Part 20', 'Archive']
+    .map(folder)
+    .concat(document('Notes.md'))
+  expect(moveDestinations(entries, 'Part 2')).toEqual(['Archive', 'Part 10', 'Part 20'])
+  expect(moveDestinations(entries, 'Notes.md')).toEqual([
+    'Archive',
+    'Part 2',
+    'Part 2/Old',
+    'Part 2/Old/Older',
+    'Part 10',
+    'Part 20',
+  ])
 })

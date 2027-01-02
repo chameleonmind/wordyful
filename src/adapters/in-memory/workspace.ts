@@ -53,6 +53,7 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   private readonly listeners = new Set<(event: WorkspaceEvent) => void>()
   /** The time of the last change, in nanoseconds. Each change is later than the one before. */
   private clock = 0n
+  private readonly now: () => number
 
   constructor(input?: {
     id?: string
@@ -60,7 +61,10 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
     displayPath?: string
     documents?: Record<string, Uint8Array>
     directories?: string[]
+    /** The time in milliseconds. It stands still unless this is given. */
+    now?: () => number
   }) {
+    this.now = input?.now ?? (() => 0)
     this.descriptor = {
       id: input?.id ?? 'memory-workspace',
       displayName: input?.displayName ?? 'Manuscript',
@@ -296,7 +300,7 @@ export class InMemoryWorkspaceFilesystem implements WorkspaceFilesystem {
   }
 
   private nextTimestamp(): string {
-    const now = BigInt(Date.now()) * 1_000_000n
+    const now = BigInt(this.now()) * 1_000_000n
     this.clock = now > this.clock ? now : this.clock + 1n
     return String(this.clock)
   }

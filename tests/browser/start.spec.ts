@@ -128,6 +128,24 @@ test('a workspace that disappears is reported over the documents screen', async 
   await expect(itemAt(page, 'Drafts/A portable chapter.md')).toBeFocused()
 })
 
+test('a workspace that is unavailable at the start shows the screen and its error', async ({
+  page,
+}) => {
+  await filesystemMethod(
+    page,
+    /async scan\(workspaceId\) \{/,
+    "if (!window.connected) throw { code: 'NOT_FOUND', message: 'It was moved.' }",
+  )
+  await page.goto('/')
+  await expect(unavailable(page)).toContainText('It was moved.')
+  await expect(documentsScreen(page).getByRole('heading')).toHaveText('Manuscript')
+  await expect(page.getByText(/is empty/)).toHaveCount(0)
+  // There is no text to go to.
+  await page.keyboard.press('Meta+Shift+o')
+  await page.keyboard.press('Escape')
+  await expect(documentsScreen(page)).toBeVisible()
+})
+
 test('Retry opens the last used document once the workspace can be read', async ({ page }) => {
   await filesystemMethod(
     page,

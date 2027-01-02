@@ -106,7 +106,7 @@ test('the sidebar says when a new window cannot be opened', async ({ page }) => 
   await expect(error).toHaveCount(0)
 })
 
-test('a long folder name and path stay inside the sidebar', async ({ page }) => {
+test('a long workspace name and path stay inside the sidebar', async ({ page }) => {
   const name = 'a-very-long-workspace-folder-name-without-any-spaces-in-it'
   const path = `/private/tmp/some-long-folder-name/another-folder/${name}`
   // The sample workspace opens on load, so its name and path are replaced as it is served.

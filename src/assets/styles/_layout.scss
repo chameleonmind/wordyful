@@ -28,7 +28,13 @@
   scroll-padding-block: calc(var(--title-bar-height) + 0.75rem) 1rem;
 }
 
-.documents-page {
+// The last items can be scrolled out from under a panel at the bottom of the window.
+body:has(.save-error-panel, .workspace-error) .documents-screen {
+  padding-bottom: 15rem;
+  scroll-padding-bottom: 14rem;
+}
+
+.documents-content {
   max-width: 74rem;
   margin-inline: auto;
 }

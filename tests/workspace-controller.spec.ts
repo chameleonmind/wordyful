@@ -1159,13 +1159,63 @@ describe('WorkspaceController having the text of the open document', () => {
   it('goes back to the document before one that could not be read', async () => {
     const { controller } = await openWorkspace()
     expect(await controller.openDocument('Missing.md')).toBe(false)
-    expect(controller.hasOpenText).toBe(false)
+    expect(controller.current).toMatchObject({
+      screen: 'fatal-workspace-error',
+      activePath: 'Draft.md',
+    })
+    expect(controller.hasOpenText).toBe(true)
     await controller.refreshTree()
     expect(controller.current).toMatchObject({
       screen: 'document-editable',
       activePath: 'Draft.md',
     })
-    expect(controller.hasOpenText).toBe(true)
+    controller.dispose()
+  })
+
+  it('does not load that document again when it is chosen', async () => {
+    const { controller, filesystem } = await openWorkspace()
+    await controller.openDocument('Missing.md')
+    const read = vi.spyOn(filesystem, 'readDocument')
+    expect(await controller.openDocument('Draft.md', false)).toBe(true)
+    expect(read).not.toHaveBeenCalled()
+    expect(controller.current).toMatchObject({
+      screen: 'document-editable',
+      activePath: 'Draft.md',
+    })
+    controller.dispose()
+  })
+
+  it('follows that document when it is renamed, and lets go of it in the Trash', async () => {
+    const { controller } = await openWorkspace()
+    await controller.openDocument('Missing.md')
+    expect(await controller.renameEntry('Draft.md', 'Chapter.md')).toBe(true)
+    expect(controller.current.activePath).toBe('Chapter.md')
+
+    await controller.openDocument('Missing.md')
+    expect(await controller.trashEntry('Chapter.md')).toBe(true)
+    await controller.refreshTree()
+    expect(controller.current).toMatchObject({ screen: 'workspace-empty', activePath: undefined })
+    expect(controller.hasOpenText).toBe(false)
+    controller.dispose()
+  })
+
+  it('does not have it once it was trashed while the next document failed to load', async () => {
+    const { controller, filesystem } = await openWorkspace()
+    let fail = () => {}
+    vi.spyOn(filesystem, 'readDocument').mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => (fail = resolve))
+      throw { code: 'PERMISSION_DENIED', message: 'It may not be read.' }
+    })
+    const opened = controller.openDocument('Other.md')
+    await settle()
+    const trashed = controller.trashEntry('Draft.md')
+    await settle()
+    fail()
+    expect(await opened).toBe(false)
+    expect(await trashed).toBe(true)
+    await controller.refreshTree()
+    expect(controller.hasOpenText).toBe(false)
+    expect(controller.current).toMatchObject({ screen: 'workspace-empty', activePath: undefined })
     controller.dispose()
   })
 
@@ -2110,7 +2160,7 @@ describe('WorkspaceController opening the document that is already open', () => 
         message: 'The document could not be read.',
       })
       expect(await controller.openDocument('Other.md')).toBe(false)
-      expect(controller.current.activePath).toBe('Other.md')
+      expect(controller.current.activePath).toBe('Draft.md')
       // The refresh replaces the error screen although the document never loaded.
       if (refreshed) await controller.refreshTree()
 

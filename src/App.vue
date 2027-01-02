@@ -42,6 +42,8 @@ const workspaceSidebar = ref<InstanceType<typeof WorkspaceSidebar>>()
 const documentsScreen = ref<InstanceType<typeof DocumentsScreen>>()
 /** The documents screen is in front of the text. Without a document it always is. */
 const documentsOpen = ref(false)
+/** The writer chose a document, and did not ask for the documents screen since. */
+let textWanted = false
 const sidebarOpen = ref(false)
 const settingsOpen = ref(false)
 const reloadConfirmation = ref(false)
@@ -90,6 +92,12 @@ const editorFailed = computed(() =>
 const conflictOpen = computed(
   () => state.value.saveState === 'conflicted' && state.value.conflictDialogOpen,
 )
+/** There is no text to go to, because no document is open or about to be. */
+const withoutDocument = computed(
+  () =>
+    !state.value.activePath &&
+    ['workspace-empty', 'fatal-workspace-error'].includes(state.value.screen),
+)
 const workspaceShown = computed(
   () => state.value.screen !== 'welcome' && state.value.screen !== 'workspace-opening',
 )
@@ -136,9 +144,9 @@ watch([() => state.value.screen, canCreateDocument], menuBar.update)
 
 // At once, so that the text of a document that was trashed is never to be seen.
 watch(
-  () => state.value.screen,
-  (screen) => {
-    if (screen === 'workspace-empty') documentsOpen.value = true
+  withoutDocument,
+  (without) => {
+    if (without) documentsOpen.value = true
   },
   { flush: 'sync' },
 )
@@ -200,6 +208,7 @@ function showDocuments() {
     return
   }
   port.cancelLinkRequest()
+  textWanted = false
   documentsOpen.value = true
   void controller.saveForDocumentsScreen()
 }
@@ -214,6 +223,11 @@ async function showText() {
   if (document.activeElement === document.body) titleBar.value?.focusDocumentsButton()
 }
 
+/** Shows a document that was just opened, unless the writer went on to something else. */
+async function showOpenedDocument() {
+  if (textWanted && !documentsScreen.value?.dialogOpen) await showText()
+}
+
 function toggleDocuments() {
   if (!documentsOpen.value || !controller.hasOpenText) {
     showDocuments()
@@ -225,9 +239,11 @@ function toggleDocuments() {
 
 /** Opens a document from the documents screen or the sidebar. */
 async function openDocument(path: RelativePath) {
+  const fromSidebar = sidebarOpen.value
+  textWanted = true
   if (await controller.openDocument(path, false)) {
-    sidebarOpen.value = false
-    await showText()
+    if (fromSidebar) sidebarOpen.value = false
+    await showOpenedDocument()
   }
   // The open document has to be saved first. The dialog that says so may have been dismissed.
   else controller.showConflict()
@@ -237,9 +253,10 @@ async function openDocument(path: RelativePath) {
 async function createDocument() {
   closeDrawers()
   newDocumentError.value = ''
+  textWanted = true
   const folder = documentsOpen.value ? documentsScreen.value?.folder : undefined
   if (await controller.createDocument(folder)) {
-    await showText()
+    await showOpenedDocument()
     return
   }
   // A dialog that came up in the meantime says why.
@@ -260,8 +277,15 @@ async function openWorkspace(path?: string) {
   focusOpenedDocument()
 }
 
+/** If the workspace was unavailable at the start, its last used document only opens now. */
+async function refreshWorkspace(read: () => Promise<void>) {
+  const hadText = controller.hasOpenText
+  await read()
+  if (documentsOpen.value && !hadText && controller.hasOpenText) await showText()
+}
+
 async function retryWorkspace() {
-  await controller.refreshTree()
+  await refreshWorkspace(() => controller.refreshTree())
   // Otherwise focus stays on the button, to try once more.
   if (state.value.screen === 'fatal-workspace-error') return
   if (documentsOpen.value) void documentsScreen.value?.focusItem()
@@ -429,6 +453,7 @@ onBeforeUnmount(async () => {
         :covered="drawerOpen || documentDialogOpen"
         @open="openDocument"
         @create-document="createDocument"
+        @refresh="refreshWorkspace(() => controller.refreshWorkspace())"
         @leave="controller.hasOpenText && showText()"
       />
 

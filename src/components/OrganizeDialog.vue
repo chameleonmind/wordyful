@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 
 import EntryDialog from './EntryDialog.vue'
 
 import { checkName, displayName, joinPath, nameOf } from '../domain/entry-names'
+import { moveDestinations } from '../domain/folder-contents'
 
 import type { ApplicationState, WorkspaceController } from '../application/workspace-controller'
 import type { RelativePath } from '../domain/contracts'
@@ -27,9 +28,22 @@ const emit = defineEmits<{
 
 const entry = computed(() => ('entry' in props.task ? props.task.entry : undefined))
 const enteredName = ref(entry.value ? displayName(entry.value) : '')
+const nameField = useTemplateRef('nameField')
 const destination = ref<Folder>(entry.value?.parentPath ?? null)
 
-const look = computed(() => {
+// The open document can get its name at any time, also while the writer is asked for another one.
+watch(
+  () => entry.value && displayName(entry.value),
+  async (next, previous) => {
+    if (next === undefined || enteredName.value !== previous) return
+    enteredName.value = next
+    await nextTick()
+    nameField.value?.select()
+  },
+)
+
+/** What the dialog says. */
+const wording = computed(() => {
   const name = entry.value && displayName(entry.value)
   switch (props.task.action) {
     case 'create-folder': {
@@ -46,17 +60,9 @@ const look = computed(() => {
   }
 })
 
-const paths = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true })
-/** Every folder that the item can be moved to. */
-const destinations = computed(() => {
-  const moved = entry.value?.path
-  return props.state.entries
-    .filter(
-      ({ kind, path }) => kind === 'directory' && path !== moved && !path.startsWith(`${moved}/`),
-    )
-    .map(({ path }) => path)
-    .sort(paths.compare)
-})
+const destinations = computed(() =>
+  entry.value ? moveDestinations(props.state.entries, entry.value.path) : [],
+)
 
 /** Returns why it could not be done. */
 async function submit(): Promise<string | undefined> {
@@ -86,7 +92,7 @@ async function submit(): Promise<string | undefined> {
 </script>
 
 <template>
-  <EntryDialog v-bind="look" :submit="submit" @cancel="emit('close')">
+  <EntryDialog v-bind="wording" :submit="submit" @cancel="emit('close')">
     <select v-if="task.action === 'move'" v-model="destination" autofocus aria-label="Folder">
       <option :value="null">{{ state.workspace?.displayName }}</option>
       <option v-for="path in destinations" :key="path" :value="path">{{ path }}</option>
@@ -100,6 +106,7 @@ async function submit(): Promise<string | undefined> {
     </p>
     <input
       v-else
+      ref="nameField"
       v-model="enteredName"
       autofocus
       type="text"

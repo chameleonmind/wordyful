@@ -1,6 +1,6 @@
 import { PersistenceCoordinator } from './persistence-coordinator'
 import { automaticName, numberedName, temporaryName } from '../domain/automatic-name'
-import { displayPath, joinPath, nameOf, parentOf } from '../domain/entry-names'
+import { displayPath, isWithin, joinPath, nameOf, parentOf } from '../domain/entry-names'
 import {
   hashBytes,
   prepareDocument,
@@ -372,6 +372,8 @@ export class WorkspaceController {
   }
 
   private async switchDocument(path: string, focus: boolean): Promise<boolean> {
+    // After a document that could not be read, the one before it is still there.
+    if (this.workspaceUnavailable && path === this.snapshot?.path) await this.refreshTree()
     if (this.isShown(path)) {
       // Loading it again would reset the undo history, cursor, and scroll position.
       if (focus) this.editor.focus()
@@ -434,21 +436,28 @@ export class WorkspaceController {
   }
 
   async renameEntry(from: string, to: string): Promise<boolean> {
-    return this.afterEntryChanges(() => this.relocateEntry('rename', from, to))
+    return this.organize(() => this.relocateEntry('rename', from, to))
   }
 
   async moveEntry(from: string, to: string): Promise<boolean> {
-    return this.afterEntryChanges(() => this.relocateEntry('move', from, to))
+    return this.organize(() => this.relocateEntry('move', from, to))
   }
 
   async trashEntry(path: string): Promise<boolean> {
-    return this.afterEntryChanges(() => this.moveToTrash(path))
+    return this.organize(() => this.moveToTrash(path))
+  }
+
+  /** Waits for a document that is loading. If that fails, the one before it stays open. */
+  private async organize(change: () => Promise<boolean>): Promise<boolean> {
+    await this.documentLoad
+    return this.afterEntryChanges(change)
   }
 
   private async moveToTrash(path: string): Promise<boolean> {
     const workspace = this.state.workspace
     if (!workspace) return false
-    const affectsActive = this.pathContains(path, this.state.activePath)
+    const { activePath } = this.state
+    const affectsActive = Boolean(activePath && isWithin(activePath, path))
     if (affectsActive && !(await this.coordinator.flush('trash'))) return false
     try {
       this.mutationInProgress = true
@@ -672,12 +681,6 @@ export class WorkspaceController {
       if (request < this.scanApplied) return
       this.scanApplied = request
       const { saveState, error } = this.coordinator.snapshot
-      // After a document that could not be read, the one before it is still there.
-      if (this.workspaceUnavailable && this.state.activePath !== this.snapshot?.path)
-        this.patch({
-          activePath: this.snapshot?.path,
-          diagnostics: this.prepared?.mode === 'editable' ? [] : (this.prepared?.diagnostics ?? []),
-        })
       const entries = this.withDateOfOpenDocument(snapshot.entries)
       this.patch({
         entries,
@@ -797,10 +800,12 @@ export class WorkspaceController {
     try {
       return await this.loadSnapshot(await this.filesystem.readDocument(workspace.id, path), focus)
     } catch (error) {
+      // The document before it is still there, and can be saved, renamed or trashed.
       this.patch({
         screen: 'fatal-workspace-error',
         error: normalizeAppError(error),
-        activePath: path,
+        activePath: this.snapshot?.path,
+        diagnostics: this.prepared?.mode === 'editable' ? [] : (this.prepared?.diagnostics ?? []),
       })
       return false
     }
@@ -1086,7 +1091,8 @@ export class WorkspaceController {
   private async relocateEntry(kind: 'rename' | 'move', from: string, to: string): Promise<boolean> {
     const workspace = this.state.workspace
     if (!workspace) return false
-    if (this.pathContains(from, this.state.activePath) && !(await this.coordinator.flush(kind)))
+    const { activePath } = this.state
+    if (activePath && isWithin(activePath, from) && !(await this.coordinator.flush(kind)))
       return false
     try {
       await this.relocate(workspace, from, async () => {
@@ -1121,7 +1127,7 @@ export class WorkspaceController {
         } catch {
           this.patch({ metadataDegraded: true })
         }
-        if (activePath && this.pathContains(from, activePath)) {
+        if (activePath && isWithin(activePath, from)) {
           const path = `${to}${activePath.slice(from.length)}`
           this.coordinator.updatePath(path)
           if (this.snapshot) this.snapshot.path = path
@@ -1266,10 +1272,6 @@ export class WorkspaceController {
       this.state.screen !== 'fatal-workspace-error' &&
       !this.state.diagnostics.some(({ category }) => category === 'editor-failure')
     )
-  }
-
-  private pathContains(parent: string, child?: string): boolean {
-    return child === parent || Boolean(child?.startsWith(`${parent}/`))
   }
 
   private patch(patch: Partial<ApplicationState>): void {
